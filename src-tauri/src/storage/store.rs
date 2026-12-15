@@ -23,6 +23,8 @@ pub struct AppStore {
     #[serde(default)]
     pub schema_version: u32,
     #[serde(default)]
+    pub user_rule_presets_initialized: bool,
+    #[serde(default)]
     pub subscriptions: Vec<Subscription>,
     #[serde(default)]
     pub nodes: Vec<StoredNode>,
@@ -123,6 +125,7 @@ impl AppStore {
         store.migrate_file_sources_to_copied_text();
         store.migrate_chain_feature();
         store.migrate_subscription_scoped_node_ids();
+        store.initialize_user_rule_presets();
         store.ensure_subscription_enable_policy();
         store.refresh_auto_chain_names();
         // Self-heal legacy stores that already contain colliding node ids
@@ -219,7 +222,9 @@ impl AppStore {
                                 "store.json was invalid ({primary_error}) and no valid backup was available; starting with defaults"
                             ),
                         );
-                        Ok((Self::with_builtin_sets(resource_dir), None))
+                        let mut recovered = Self::with_builtin_sets(resource_dir);
+                        recovered.user_rule_presets_initialized = true;
+                        Ok((recovered, None))
                     }
                 }
             },
@@ -231,11 +236,34 @@ impl AppStore {
                     );
                     Ok((store, Some(snapshot_raw)))
                 } else {
-                    Ok((Self::with_builtin_sets(resource_dir), None))
+                    let mut store = Self::with_builtin_sets(resource_dir);
+                    store.user_rule_presets_initialized =
+                        snapshot_candidates(path).iter().any(|p| p.exists());
+                    Ok((store, None))
                 }
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn initialize_user_rule_presets(&mut self) {
+        if self.user_rule_presets_initialized {
+            return;
+        }
+        self.user_rule_presets_initialized = true;
+        let mut presets = Vec::new();
+        for spec in crate::domain::USER_RULE_PRESET_SPECS {
+            if self.rule_sets.iter().any(|s| s.id == spec.id)
+                || self
+                    .retained_rule_sets
+                    .iter()
+                    .any(|s| s["id"].as_str() == Some(spec.id))
+            {
+                continue;
+            }
+            presets.push(crate::domain::build_user_rule_preset(spec));
+        }
+        self.rule_sets.splice(0..0, presets);
     }
 
     fn with_builtin_sets(_resource_dir: Option<&Path>) -> Self {
@@ -2354,7 +2382,45 @@ fn parse_store(raw: &str) -> Result<AppStore, serde_json::Error> {
 }
 
 fn store_from_json(value: Value) -> AppStore {
-    let mut store = AppStore::default();
+    // Inspect raw provenance before deserializing defaults. Unknown stores
+    // must not have previously deleted presets recreated.
+    let settings = &value["settings"];
+    let upstream = matches!(value["schema_version"].as_u64(), Some(11 | 12))
+        && settings["api_secret_enabled"].is_boolean()
+        && settings["mixed_port"].is_u64()
+        && settings["api_port"].is_u64()
+        && ["nodes", "subscriptions", "rule_sets", "chains", "pools"]
+            .iter()
+            .all(|key| value[*key].is_array())
+        && ![
+            "node_overrides",
+            "node_override_bases",
+            "deleted_node_ids",
+            "node_order",
+            "appended_node_ids",
+            "selected_nodes_by_subscription",
+            "mihomo_template",
+            "mihomo_group_order",
+            "mihomo_template_subscriptions",
+        ]
+        .iter()
+        .any(|key| value.get(*key).is_some())
+        && ![
+            "node_core_overrides",
+            "protocol_core_defaults",
+            "udp_tls_compat",
+            "direct_ip_strategy",
+            "preferred_core_type",
+        ]
+        .iter()
+        .any(|key| settings.get(*key).is_some());
+    let mut store = AppStore {
+        user_rule_presets_initialized: !upstream
+            || value
+                .get("user_rule_presets_initialized")
+                .is_some_and(|v| v.as_bool() != Some(false)),
+        ..Default::default()
+    };
     let Some(obj) = value.as_object() else {
         crate::app_log::warn(
             "storage",
@@ -2838,6 +2904,72 @@ mod tests {
         assert_eq!(s.chains[0].name, "legacy");
         assert_eq!(s.chains[1].name, "manual");
         assert_eq!(s.chains[2].name, "new → last");
+    }
+
+    #[test]
+    fn user_presets_first_install_restart_and_delete() {
+        let path = test_store_path("preset-first");
+        let store = AppStore::load(&path, None).unwrap();
+        let specs = crate::domain::USER_RULE_PRESET_SPECS;
+        assert!(store.user_rule_presets_initialized);
+        assert_eq!(specs.len(), 22);
+        for spec in specs {
+            assert_eq!(
+                store.rule_sets.iter().filter(|r| r.id == spec.id).count(),
+                1
+            );
+        }
+        store.save(&path).unwrap();
+        let mut second = AppStore::load(&path, None).unwrap();
+        assert_eq!(second.rule_sets.len(), store.rule_sets.len());
+        second.rule_sets.retain(|r| r.id != specs[0].id);
+        second.save(&path).unwrap();
+        let third = AppStore::load(&path, None).unwrap();
+        assert!(third.user_rule_presets_initialized);
+        assert!(!third.rule_sets.iter().any(|r| r.id == specs[0].id));
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn user_presets_upgrades_protect_forks_unknown_and_existing_rules() {
+        let spec = &crate::domain::USER_RULE_PRESET_SPECS[0];
+        let mut existing = crate::domain::build_user_rule_preset(spec);
+        existing.name = "custom".into();
+        existing.enabled = false;
+        existing.strategy = crate::domain::RuleSetStrategy::Proxy;
+        let original = serde_json::json!({"settings": AppSettings::default(), "nodes":[], "subscriptions":[], "chains":[], "pools":[], "rule_sets":[existing,RuleSet::new_remote("last", "https://example.invalid/list", crate::domain::RuleTarget::Direct)]});
+        for (version, kind) in [
+            (10, "legacy"),
+            (11, "original"),
+            (12, "original"),
+            (12, "fork"),
+            (12, "unknown"),
+            (12, "done"),
+        ] {
+            let mut raw = original.clone();
+            raw["schema_version"] = version.into();
+            match kind {
+                "fork" => raw["node_overrides"] = serde_json::json!({}),
+                "unknown" => raw["settings"]["api_secret_enabled"] = Value::Null,
+                "done" => raw["user_rule_presets_initialized"] = true.into(),
+                _ => (),
+            }
+            let mut s = store_from_json(raw);
+            let before = serde_json::json!(s.rule_sets);
+            s.initialize_user_rule_presets();
+            s.initialize_user_rule_presets();
+            assert!(s.user_rule_presets_initialized);
+            assert_eq!(s.schema_version, version);
+            assert_eq!(
+                s.rule_sets.len(),
+                if kind == "original" { 23 } else { 2 },
+                "{kind}"
+            );
+            assert_eq!(
+                serde_json::json!(&s.rule_sets[s.rule_sets.len() - 2..]),
+                before
+            );
+        }
     }
 
     fn test_store_path(name: &str) -> PathBuf {

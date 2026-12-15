@@ -1,5 +1,7 @@
 # AGENTS.md — Satelite Proxy 项目地图
 
+`feature-zn0wii-v1048` 规则预设由 `AppStore.user_rule_presets_initialized` 独立记录，不占用原版 schema。仅新安装和具备原版 v11/v12 特征的配置补齐 `domain/rule.rs` 中的 22 项用户规则，已知二开及来源不明的配置保留原有集合。`remote_rule_auto.rs` 将 Clash classical 列表转换为 source JSON，复用原版计数与 IP 分类。
+
 `feature-zn0wii-v1048` 配置兼容：沿用原版 v10→v11 节点 ID 算法，先去重再重映射普通引用及 AiLee77 的订阅内覆盖、排序和选中记录。`PoolMode::Subscription` 按启用的订阅节点解析，原有模式 wire 格式不变；`ProxyChain.name_manual` 缺失不写入，只有明确为 false 才自动跟随跳点名称。加载时仅对 sing-box + generated、且生成器可解析的链保留 `chain:` 选择。隔离夹具见 `src-tauri/tests/fixtures/legacy-ai-lee-store.json`。
 
 面向 AI agent 的项目速查文档。读完本文即可定位绝大多数代码，无需重复探索。
