@@ -333,6 +333,8 @@ pub struct AppSettings {
     /// node i listens on `base + i` (127.0.0.1 only).
     #[serde(default = "default_sidecar_port")]
     pub sidecar_port: u16,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub node_core_overrides: std::collections::BTreeMap<String, String>,
 
     /// TLS ClientHello fragmentation (anti-SNI-DPI, Karing's "TLS 分段"):
     /// sing-box generator emits `tls.fragment` on TLS-bearing node outbounds.
@@ -502,6 +504,7 @@ impl Default for AppSettings {
             multi_core_enabled: false,
             protocol_cores: Vec::new(),
             sidecar_port: default_sidecar_port(),
+            node_core_overrides: Default::default(),
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
         }

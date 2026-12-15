@@ -1,7 +1,7 @@
 use crate::domain::{
     build_builtin_remote_set, builtin_remote_spec, default_rules, is_builtin_remote_id,
     is_factory_set_id, sanitize_rules, AppSettings, ChainHop, DnsAction, DnsRuleSetKind,
-    DnsSettings, DomainMatcher, PoolMode, ProxyNode, Rule, RuleSet, RuleSetDnsStrategy,
+    DnsSettings, DomainMatcher, PoolMode, ProxyChain, ProxyNode, Rule, RuleSet, RuleSetDnsStrategy,
     RuleSetOwnership, RuleSetStrategy, RuleSetSummary, RuleTarget, RuleType, Subscription,
     BUILTIN_REMOTE_RULE_SETS, BUILTIN_SET_ID, BUILTIN_SET_NAME, GENERAL_SET_ID, GENERAL_SET_NAME,
     LEGACY_BUILTIN_REMOTE_IDS,
@@ -43,6 +43,23 @@ pub struct AppStore {
     /// Named, ordered multi-hop chains (built into sing-box `detour` chains).
     #[serde(default)]
     pub chains: Vec<crate::domain::ProxyChain>,
+    /// Per-node edits and their original source snapshots, keyed by subscription/node identity.
+    #[serde(default)]
+    pub node_overrides: std::collections::BTreeMap<String, ProxyNode>,
+    #[serde(default)]
+    pub node_override_bases: std::collections::BTreeMap<String, ProxyNode>,
+    #[serde(default)]
+    pub deleted_node_ids: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub node_order: Vec<String>,
+    #[serde(default)]
+    pub appended_node_ids: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    pub selected_nodes_by_subscription: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub mihomo_group_order: Vec<String>,
+    #[serde(default)]
+    pub mihomo_template_subscriptions: std::collections::BTreeSet<String>,
     /// Legacy single-active field; migrated into `RuleSet.enabled`.
     #[serde(default)]
     pub active_rule_set_id: Option<String>,
@@ -107,6 +124,7 @@ impl AppStore {
         store.migrate_chain_feature();
         store.migrate_subscription_scoped_node_ids();
         store.ensure_subscription_enable_policy();
+        store.refresh_auto_chain_names();
         // Self-heal legacy stores that already contain colliding node ids
         // (same name/server/port/protocol, different credentials) — they
         // produce `duplicate outbound/endpoint tag` at config generation.
@@ -742,25 +760,59 @@ impl AppStore {
         // store could briefly hold the same old id under two subscriptions
         // (same backend served by two airports); first occurrence wins, the
         // reference keeps pointing at one concrete copy.
-        let mut remap: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-        for n in &self.nodes {
-            let new_id = n.node.scoped_id(&n.subscription_id);
-            if new_id != n.node.id {
-                remap.entry(n.node.id.clone()).or_insert(new_id);
-            }
-        }
-        if remap.is_empty() {
-            return;
-        }
-        let count = remap.len();
-        for n in self.nodes.iter_mut() {
+        // Capture the final IDs after the original collision repair, so clones
+        // with the same backend retain distinct references.
+        let old_ids: Vec<_> = self.nodes.iter().map(|n| n.node.id.clone()).collect();
+        for n in &mut self.nodes {
             n.node.id = n.node.scoped_id(&n.subscription_id);
         }
-        self.remap_node_refs(&remap);
-        crate::app_log::info(
-            "storage",
-            format!("v11 迁移：{count} 个节点 id 已按订阅作用域重算，引用已随行重映射"),
-        );
+        ProxyNode::ensure_unique_ids(self.nodes.iter_mut().map(|n| &mut n.node));
+        let mut map = std::collections::HashMap::new();
+        let mut scoped = std::collections::HashMap::new();
+        for (old, n) in old_ids.into_iter().zip(&self.nodes) {
+            map.entry(old.clone()).or_insert_with(|| n.node.id.clone());
+            scoped
+                .entry((n.subscription_id.clone(), old))
+                .or_insert_with(|| n.node.id.clone());
+        }
+        self.remap_node_refs(&map);
+        let scoped_key = |key: &str| {
+            let (sub, old) = key.split_once('|')?;
+            scoped
+                .get(&(sub.to_owned(), old.to_owned()))
+                .map(|new| (format!("{sub}|{new}"), new))
+        };
+        for table in [&mut self.node_overrides, &mut self.node_override_bases] {
+            for (key, mut node) in std::mem::take(table) {
+                let key = if let Some((key, id)) = scoped_key(&key) {
+                    node.id.clone_from(id);
+                    key
+                } else {
+                    key
+                };
+                table.insert(key, node);
+            }
+        }
+        for set in [&mut self.appended_node_ids, &mut self.deleted_node_ids] {
+            *set = std::mem::take(set)
+                .into_iter()
+                .map(|key| scoped_key(&key).map_or(key.clone(), |(new, _)| new))
+                .collect();
+        }
+        for (sub, id) in &mut self.selected_nodes_by_subscription {
+            if let Some(new) = scoped.get(&(sub.clone(), id.clone())) {
+                id.clone_from(new);
+            }
+        }
+        for id in &mut self.node_order {
+            if let Some(new) = map.get(id) {
+                id.clone_from(new);
+            }
+        }
+        self.settings.node_core_overrides = std::mem::take(&mut self.settings.node_core_overrides)
+            .into_iter()
+            .map(|(id, core)| (map.get(&id).cloned().unwrap_or(id), core))
+            .collect();
     }
 
     /// v12: fold the proxy-server resolvers a Clash subscription declares
@@ -908,6 +960,7 @@ impl AppStore {
             });
         }
         self.gc_favorite_nodes();
+        self.refresh_auto_chain_names();
         Ok(())
     }
 
@@ -1132,13 +1185,30 @@ impl AppStore {
     /// Drop current_node if it is not in any enabled subscription.
     pub fn ensure_current_node_valid(&mut self) {
         if let Some(ref cur) = self.settings.current_node_id {
-            let still = self.nodes.iter().any(|n| {
-                &n.node.id == cur && {
-                    self.subscriptions
+            let still = if let Some(chain_id) = cur.strip_prefix("chain:") {
+                self.settings.core_type == "singbox"
+                    && !self.settings.runtime_source().is_custom()
+                    && self
+                        .chains
                         .iter()
-                        .any(|s| s.enabled && s.id == n.subscription_id)
-                }
-            });
+                        .find(|chain| chain.id == chain_id)
+                        .is_some_and(|chain| {
+                            crate::config::chain_resolves(
+                                chain,
+                                &self.pools,
+                                &self.enabled_nodes(),
+                                &self.enabled_node_subscriptions(),
+                            )
+                        })
+            } else {
+                self.nodes.iter().any(|n| {
+                    &n.node.id == cur
+                        && self
+                            .subscriptions
+                            .iter()
+                            .any(|s| s.enabled && s.id == n.subscription_id)
+                })
+            };
             if !still {
                 self.settings.current_node_id = self.enabled_nodes().first().map(|n| n.id.clone());
             }
@@ -1234,7 +1304,9 @@ impl AppStore {
             .unwrap_or(parsed_key);
         node.node.name = name.clone();
         self.node_aliases.insert(source_key, name);
-        Ok(node.node.clone())
+        let result = node.node.clone();
+        self.refresh_auto_chain_names();
+        Ok(result)
     }
 
     /// Replace a stored node's parameters from an edited manual draft
@@ -1314,7 +1386,9 @@ impl AppStore {
             map.insert(old.id.clone(), new_id);
             self.remap_node_refs(&map);
         }
-        Ok(self.nodes[idx].node.clone())
+        let result = self.nodes[idx].node.clone();
+        self.refresh_auto_chain_names();
+        Ok(result)
     }
 
     /// Record a probe result under the real-vs-ping priority rule:
@@ -1841,7 +1915,9 @@ impl AppStore {
             .ok_or_else(|| AppError::NotFound(id.to_string()))?;
         pool.name = n.to_string();
         pool.mode = mode;
-        Ok(pool.clone())
+        let result = pool.clone();
+        self.refresh_auto_chain_names();
+        Ok(result)
     }
 
     pub fn delete_pool(&mut self, id: &str) -> AppResult<()> {
@@ -1900,6 +1976,11 @@ impl AppStore {
                     )));
                 }
             }
+            PoolMode::Subscription { subscription_id } => {
+                if subscription_id.trim().is_empty() {
+                    return Err(AppError::Config("订阅节点池必须选择一个订阅".into()));
+                }
+            }
         }
         Ok(())
     }
@@ -1913,6 +1994,57 @@ impl AppStore {
     }
 
     // ---- Proxy chains -----------------------------------------------------
+
+    fn refresh_auto_chain_names(&mut self) {
+        for index in 0..self.chains.len() {
+            let chain = &self.chains[index];
+            if chain.name_manual != Some(false) || chain.hops.len() < 2 {
+                continue;
+            }
+            let labels: Option<Vec<&str>> = chain
+                .hops
+                .iter()
+                .map(|hop| match hop {
+                    ChainHop::Node { node_id } => self.find_node(node_id).map(|n| n.name.as_str()),
+                    ChainHop::Pool { pool_id } => self
+                        .pools
+                        .iter()
+                        .find(|pool| &pool.id == pool_id)
+                        .map(|pool| pool.name.as_str()),
+                })
+                .collect();
+            let Some(labels) = labels else {
+                continue;
+            };
+            let name: String = labels.join(" → ").chars().take(64).collect();
+            if self
+                .chains
+                .iter()
+                .enumerate()
+                .any(|(other, chain)| other != index && chain.name.eq_ignore_ascii_case(&name))
+            {
+                continue;
+            }
+            self.chains[index].name = name;
+        }
+    }
+
+    pub fn set_chain_naming(
+        &mut self,
+        chain: ProxyChain,
+        name_manual: Option<bool>,
+    ) -> AppResult<ProxyChain> {
+        let index = self
+            .chains
+            .iter()
+            .position(|entry| entry.id == chain.id)
+            .ok_or_else(|| AppError::NotFound(chain.id.clone()))?;
+        if let Some(manual) = name_manual {
+            self.chains[index].name_manual = Some(manual);
+        }
+        self.refresh_auto_chain_names();
+        Ok(self.chains[index].clone())
+    }
 
     pub fn create_chain(
         &mut self,
@@ -2303,6 +2435,71 @@ fn store_from_json(value: Value) -> AppStore {
             ),
         }
     }
+    if let Some(value) = obj.get("node_overrides") {
+        match serde_json::from_value(value.clone()) {
+            Ok(parsed) => store.node_overrides = parsed,
+            Err(error) => crate::app_log::warn(
+                "storage",
+                format!("ignored unreadable node_overrides ({error})"),
+            ),
+        }
+    }
+    if let Some(value) = obj.get("node_override_bases") {
+        match serde_json::from_value(value.clone()) {
+            Ok(parsed) => store.node_override_bases = parsed,
+            Err(error) => crate::app_log::warn(
+                "storage",
+                format!("ignored unreadable node_override_bases ({error})"),
+            ),
+        }
+    }
+    if let Some(value) = obj.get("deleted_node_ids") {
+        match serde_json::from_value(value.clone()) {
+            Ok(parsed) => store.deleted_node_ids = parsed,
+            Err(error) => crate::app_log::warn(
+                "storage",
+                format!("ignored unreadable deleted_node_ids ({error})"),
+            ),
+        }
+    }
+    if let Some(value) = obj.get("node_order") {
+        match serde_json::from_value(value.clone()) {
+            Ok(parsed) => store.node_order = parsed,
+            Err(error) => crate::app_log::warn(
+                "storage",
+                format!("ignored unreadable node_order ({error})"),
+            ),
+        }
+    }
+    if let Some(value) = obj.get("appended_node_ids") {
+        match serde_json::from_value(value.clone()) {
+            Ok(parsed) => store.appended_node_ids = parsed,
+            Err(error) => crate::app_log::warn(
+                "storage",
+                format!("ignored unreadable appended_node_ids ({error})"),
+            ),
+        }
+    }
+    if let Some(value) = obj.get("selected_nodes_by_subscription") {
+        match serde_json::from_value(value.clone()) {
+            Ok(parsed) => store.selected_nodes_by_subscription = parsed,
+            Err(error) => crate::app_log::warn(
+                "storage",
+                format!("ignored unreadable selected_nodes_by_subscription ({error})"),
+            ),
+        }
+    }
+    if let Some(value) = obj.get("mihomo_group_order") {
+        if let Ok(parsed) = serde_json::from_value(value.clone()) {
+            store.mihomo_group_order = parsed;
+        }
+    }
+    if let Some(value) = obj.get("mihomo_template_subscriptions") {
+        if let Ok(parsed) = serde_json::from_value(value.clone()) {
+            store.mihomo_template_subscriptions = parsed;
+        }
+    }
+
     store.active_rule_set_id = obj
         .get("active_rule_set_id")
         .and_then(Value::as_str)
@@ -2477,6 +2674,171 @@ pub fn default_store_path(app_data_dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
     use crate::domain::RuleType;
+
+    #[test]
+    fn legacy_ai_lee_fixture_round_trips_chain_selection_and_personal_store_fields() {
+        let path = test_store_path("legacy-ai-lee-fixture");
+        let mut fixture: Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/legacy-ai-lee-store.json"
+        ))
+        .unwrap();
+        let mut settings = serde_json::to_value(AppSettings::default()).unwrap();
+        if let (Some(defaults), Some(overrides)) =
+            (settings.as_object_mut(), fixture["settings"].as_object())
+        {
+            defaults.extend(overrides.clone());
+        }
+        fixture["settings"] = settings;
+        let entry = stored_node("sub-legacy", "node-entry");
+        let mut exit = stored_node("sub-exit", "node-exit");
+        exit.node.server = "exit.example.invalid".into();
+        let entry_id = entry.node.scoped_id("sub-legacy");
+        let exit_id = exit.node.scoped_id("sub-exit");
+        fixture["node_override_bases"]["sub-legacy|node-entry"] = serde_json::json!(entry.node);
+        fixture["node_overrides"]["sub-legacy|node-entry"] = serde_json::json!(entry.node);
+        fixture["node_overrides"]["sub-legacy|node-entry"]["name"] = serde_json::json!("edited");
+        fixture["nodes"] = serde_json::json!([entry, exit]);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
+
+        let loaded = AppStore::load(&path, None).unwrap();
+        assert_eq!(
+            loaded.settings.current_node_id.as_deref(),
+            Some("chain:legacy-chain")
+        );
+        assert_eq!(
+            loaded
+                .chains
+                .iter()
+                .map(|chain| chain.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["legacy-chain"]
+        );
+        assert_eq!(loaded.pools.len(), 2);
+        assert!(
+            matches!(&loaded.pools[1].mode, PoolMode::Subscription { subscription_id } if subscription_id == "sub-legacy")
+        );
+        assert!(loaded.chains[0].hops.iter().any(
+            |hop| matches!(hop, ChainHop::Pool { pool_id } if pool_id == "pool-subscription")
+        ));
+        assert!(loaded.deleted_node_ids.contains("sub-old|node-removed"));
+        let check = |s: &AppStore| {
+            assert_eq!(s.schema_version, 11);
+            assert_eq!(s.node_order, [entry_id.clone(), exit_id.clone()]);
+            assert_eq!(s.nodes[0].node.id, entry_id);
+            assert_eq!(s.nodes[1].node.id, exit_id);
+            let key = format!("sub-legacy|{entry_id}");
+            assert_eq!(s.node_overrides[&key].id, entry_id);
+            assert_eq!(s.node_overrides[&key].name, "edited");
+            assert_eq!(s.node_override_bases[&key].id, entry_id);
+            assert_eq!(s.node_override_bases[&key].name, "node-entry");
+            assert!(s.favorite_nodes.contains(&entry_id));
+            assert_eq!(s.settings.node_core_overrides[&entry_id], "singbox");
+            assert_eq!(s.selected_nodes_by_subscription["sub-legacy"], entry_id);
+            assert_eq!(s.selected_nodes_by_subscription["sub-exit"], exit_id);
+            assert!(s.appended_node_ids.contains(&format!("sub-exit|{exit_id}")));
+            assert_eq!(s.chains[0].name_manual, Some(true));
+            assert!(
+                matches!(&s.chains[0].hops[1], ChainHop::Node { node_id } if node_id == &exit_id)
+            );
+            assert!(
+                matches!(&s.pools[0].mode, PoolMode::Explicit { node_ids } if node_ids == std::slice::from_ref(&entry_id))
+            );
+        };
+        check(&loaded);
+
+        loaded.save(&path).unwrap();
+        let reloaded = AppStore::load(&path, None).unwrap();
+        assert_eq!(
+            reloaded.settings.current_node_id.as_deref(),
+            Some("chain:legacy-chain")
+        );
+        assert_eq!(reloaded.chains.len(), 1);
+        assert_eq!(reloaded.pools.len(), 2);
+        assert!(
+            matches!(&reloaded.pools[1].mode, PoolMode::Subscription { subscription_id } if subscription_id == "sub-legacy")
+        );
+        assert!(reloaded.chains[0].hops.iter().any(
+            |hop| matches!(hop, ChainHop::Pool { pool_id } if pool_id == "pool-subscription")
+        ));
+        assert!(reloaded.deleted_node_ids.contains("sub-old|node-removed"));
+        check(&reloaded);
+        for case in ["xray", "mihomo", "custom", "missing", "disabled"] {
+            let mut s = reloaded.clone();
+            match case {
+                "custom" => s.settings.runtime_source = "singbox:custom".into(),
+                "missing" => s.chains.clear(),
+                "disabled" => s.subscriptions[0].enabled = false,
+                _ => s.settings.core_type = case.into(),
+            }
+            s.ensure_current_node_valid();
+            assert_eq!(
+                s.settings.current_node_id,
+                Some(if case == "disabled" {
+                    exit_id.clone()
+                } else {
+                    entry_id.clone()
+                }),
+                "{case}"
+            );
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn legacy_ai_lee_collisions_keep_subscription_and_clone_refs() {
+        let mut s = AppStore::default();
+        s.schema_version = 10;
+        s.nodes = vec![
+            stored_node("a", "same"),
+            stored_node("b", "same"),
+            stored_node("b", "clone"),
+        ];
+        for n in &s.nodes {
+            let key = format!("{}|{}", n.subscription_id, n.node.id);
+            s.node_overrides.insert(key.clone(), n.node.clone());
+            s.appended_node_ids.insert(key);
+        }
+        s.selected_nodes_by_subscription
+            .insert("b".into(), "same".into());
+        s.node_order = vec!["clone".into(), "same".into()];
+        s.migrate_subscription_scoped_node_ids();
+        assert_ne!(s.nodes[1].node.id, s.nodes[2].node.id);
+        assert_eq!(s.selected_nodes_by_subscription["b"], s.nodes[1].node.id);
+        assert_eq!(s.node_order[0], s.nodes[2].node.id);
+        for n in &s.nodes {
+            let key = format!("{}|{}", n.subscription_id, n.node.id);
+            assert_eq!(s.node_overrides[&key].id, n.node.id);
+            assert!(s.appended_node_ids.contains(&key));
+        }
+    }
+
+    #[test]
+    fn legacy_ai_lee_chain_naming_requires_explicit_opt_in() {
+        let mut s = AppStore::default();
+        s.nodes = vec![stored_node("a", "first"), stored_node("a", "last")];
+        let hops = vec![
+            ChainHop::Node {
+                node_id: "first".into(),
+            },
+            ChainHop::Node {
+                node_id: "last".into(),
+            },
+        ];
+        let legacy = s.create_chain("legacy", hops.clone()).unwrap();
+        assert!(serde_json::to_value(&legacy)
+            .unwrap()
+            .get("name_manual")
+            .is_none());
+        let manual = s.create_chain("manual", hops.clone()).unwrap();
+        s.set_chain_naming(manual, Some(true)).unwrap();
+        let auto = s.create_chain("auto", hops).unwrap();
+        s.set_chain_naming(auto, Some(false)).unwrap();
+        s.rename_node("first", "new".into()).unwrap();
+        assert_eq!(s.chains[0].name, "legacy");
+        assert_eq!(s.chains[1].name, "manual");
+        assert_eq!(s.chains[2].name, "new → last");
+    }
 
     fn test_store_path(name: &str) -> PathBuf {
         let nonce = SystemTime::now()

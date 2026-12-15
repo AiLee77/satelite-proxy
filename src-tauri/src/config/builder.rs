@@ -350,10 +350,20 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
     ));
     // Named node pools (Proxy Chain feature) — selectors must precede the
     // chain outbounds below, which detour into them by tag.
-    outbounds.extend(build_pool_selectors(&opts.pools, nodes, &tags));
+    outbounds.extend(build_pool_selectors_with_subscriptions(
+        &opts.pools,
+        nodes,
+        &tags,
+        &opts.node_subscriptions,
+    ));
     // Named multi-hop chains: per-hop outbounds wired together via `detour`.
-    let (chain_outbounds, chain_entry_tags) =
-        build_chain_outbounds(&opts.chains, &opts.pools, nodes, &tags);
+    let (chain_outbounds, chain_entry_tags) = build_chain_outbounds_with_subscriptions(
+        &opts.chains,
+        &opts.pools,
+        nodes,
+        &tags,
+        &opts.node_subscriptions,
+    );
     outbounds.extend(chain_outbounds);
     // Diagnostics egress (Proxy Chain feature): a loopback-only mixed inbound
     // plus an app-owned selector over every chain's exit tag. `diagnose_chain`
@@ -1450,6 +1460,7 @@ fn pool_member_tags(
     pool: &crate::domain::NodePool,
     nodes: &[ProxyNode],
     tags: &[String],
+    node_subscriptions: &std::collections::HashMap<String, String>,
 ) -> Vec<String> {
     use crate::domain::PoolMode;
     match &pool.mode {
@@ -1460,6 +1471,10 @@ fn pool_member_tags(
             .filter(|tag| tags.iter().any(|t| t == tag))
             .collect(),
         PoolMode::Keyword { include, exclude } => filter_pool_tags(include, exclude, nodes, tags),
+        PoolMode::Subscription { .. } => pool_member_nodes(pool, nodes, tags, node_subscriptions)
+            .into_iter()
+            .map(outbound_tag)
+            .collect(),
     }
 }
 
@@ -1467,14 +1482,24 @@ fn pool_member_tags(
 /// skipped (a selector with an empty `outbounds` list is invalid sing-box
 /// config) — chain hops referencing an empty pool fall back to `direct` at
 /// resolution time, mirroring the empty-Smart-pool fallback.
+#[cfg(test)]
 fn build_pool_selectors(
     pools: &[crate::domain::NodePool],
     nodes: &[ProxyNode],
     tags: &[String],
 ) -> Vec<Value> {
+    build_pool_selectors_with_subscriptions(pools, nodes, tags, &std::collections::HashMap::new())
+}
+
+fn build_pool_selectors_with_subscriptions(
+    pools: &[crate::domain::NodePool],
+    nodes: &[ProxyNode],
+    tags: &[String],
+    node_subscriptions: &std::collections::HashMap<String, String>,
+) -> Vec<Value> {
     let mut out = Vec::new();
     for pool in pools {
-        let members = pool_member_tags(pool, nodes, tags);
+        let members = pool_member_tags(pool, nodes, tags, node_subscriptions);
         if members.is_empty() {
             continue;
         }
@@ -1497,6 +1522,7 @@ fn pool_member_nodes<'a>(
     pool: &crate::domain::NodePool,
     nodes: &'a [ProxyNode],
     tags: &[String],
+    node_subscriptions: &std::collections::HashMap<String, String>,
 ) -> Vec<&'a ProxyNode> {
     use crate::domain::PoolMode;
     let live = |n: &ProxyNode| tags.iter().any(|t| t == &outbound_tag(n));
@@ -1515,6 +1541,11 @@ fn pool_member_nodes<'a>(
             members.sort_by_key(|n| n.latency_ms.unwrap_or(u32::MAX / 4));
             members
         }
+        PoolMode::Subscription { subscription_id } => nodes
+            .iter()
+            .filter(|node| node_subscriptions.get(&node.id) == Some(subscription_id))
+            .filter(|node| live(node))
+            .collect(),
     }
 }
 
@@ -1559,6 +1590,7 @@ fn build_chain_outbounds_for(
     nodes: &[ProxyNode],
     tags: &[String],
     live_pool_ids: &std::collections::HashSet<&str>,
+    node_subscriptions: &std::collections::HashMap<String, String>,
 ) -> Option<(Vec<Value>, String)> {
     use crate::domain::ChainHop;
 
@@ -1614,7 +1646,7 @@ fn build_chain_outbounds_for(
                     .iter()
                     .find(|p| &p.id == pool_id)
                     .expect("liveness checked in the tag pass");
-                let members = pool_member_nodes(pool, nodes, tags);
+                let members = pool_member_nodes(pool, nodes, tags, node_subscriptions);
                 let mut clone_tags = Vec::with_capacity(members.len());
                 for (j, node) in members.into_iter().enumerate() {
                     let clone_tag = format!("{}-m{j}", hop_tags[i]);
@@ -1672,23 +1704,70 @@ fn build_chain_outbounds_for(
 /// One resolved chain's outbounds + its route-facing entry tag, or `None` if
 /// the chain is currently broken (stale hop). Skips chains whose id doesn't
 /// resolve to anything — same as an orphaned pool/node pin elsewhere.
+#[cfg(test)]
 fn build_chain_outbounds(
     chains: &[crate::domain::ProxyChain],
     pools: &[crate::domain::NodePool],
     nodes: &[ProxyNode],
     tags: &[String],
 ) -> (Vec<Value>, std::collections::HashMap<String, String>) {
+    build_chain_outbounds_with_subscriptions(
+        chains,
+        pools,
+        nodes,
+        tags,
+        &std::collections::HashMap::new(),
+    )
+}
+
+/// Check the stored selection against the same live outbounds used for generation.
+pub(crate) fn chain_resolves(
+    chain: &crate::domain::ProxyChain,
+    pools: &[crate::domain::NodePool],
+    nodes: &[ProxyNode],
+    owners: &NodeSubscriptions,
+) -> bool {
+    if chain.hops.len() < 2 {
+        return false;
+    }
+    let tags: Vec<_> = nodes
+        .iter()
+        .filter_map(|n| node_to_outbound(n).ok().map(|(tag, _, _)| tag))
+        .collect();
+    build_chain_outbounds_with_subscriptions(
+        std::slice::from_ref(chain),
+        pools,
+        nodes,
+        &tags,
+        owners,
+    )
+    .1
+    .contains_key(&chain.id)
+}
+
+fn build_chain_outbounds_with_subscriptions(
+    chains: &[crate::domain::ProxyChain],
+    pools: &[crate::domain::NodePool],
+    nodes: &[ProxyNode],
+    tags: &[String],
+    node_subscriptions: &std::collections::HashMap<String, String>,
+) -> (Vec<Value>, std::collections::HashMap<String, String>) {
     let live_pool_ids: std::collections::HashSet<&str> = pools
         .iter()
-        .filter(|p| !pool_member_tags(p, nodes, tags).is_empty())
+        .filter(|p| !pool_member_tags(p, nodes, tags, node_subscriptions).is_empty())
         .map(|p| p.id.as_str())
         .collect();
     let mut outbounds = Vec::new();
     let mut entry_tags = std::collections::HashMap::new();
     for chain in chains {
-        if let Some((chain_outbounds, entry_tag)) =
-            build_chain_outbounds_for(chain, pools, nodes, tags, &live_pool_ids)
-        {
+        if let Some((chain_outbounds, entry_tag)) = build_chain_outbounds_for(
+            chain,
+            pools,
+            nodes,
+            tags,
+            &live_pool_ids,
+            node_subscriptions,
+        ) {
             outbounds.extend(chain_outbounds);
             entry_tags.insert(chain.id.clone(), entry_tag);
         }
@@ -5093,6 +5172,28 @@ mod tests {
             selectors[0]["outbounds"],
             json!([outbound_tag(&nodes[1]), outbound_tag(&nodes[0])])
         );
+        assert_eq!(selectors[0]["tag"], pool.outbound_tag());
+    }
+
+    #[test]
+    fn subscription_pool_selector_uses_current_subscription_members() {
+        use crate::domain::{NodePool, PoolMode};
+        let nodes = vec![sample_node("n1", "one"), sample_node("n2", "two")];
+        let tags: Vec<String> = nodes.iter().map(outbound_tag).collect();
+        let pool = NodePool::new(
+            "订阅池",
+            PoolMode::Subscription {
+                subscription_id: "sub-a".into(),
+            },
+        );
+        let owners = std::collections::HashMap::from([
+            ("n1".to_string(), "sub-a".to_string()),
+            ("n2".to_string(), "sub-b".to_string()),
+        ]);
+        let selectors =
+            build_pool_selectors_with_subscriptions(&[pool.clone()], &nodes, &tags, &owners);
+        assert_eq!(selectors.len(), 1);
+        assert_eq!(selectors[0]["outbounds"], json!([outbound_tag(&nodes[0])]));
         assert_eq!(selectors[0]["tag"], pool.outbound_tag());
     }
 

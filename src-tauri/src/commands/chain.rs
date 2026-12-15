@@ -81,9 +81,13 @@ pub fn create_chain(
     state: State<'_, AppState>,
     name: String,
     hops: Vec<ChainHop>,
+    name_manual: Option<bool>,
 ) -> Result<ProxyChain, String> {
     state
-        .with_store_mut(|store| store.create_chain(&name, hops))
+        .with_store_mut(|store| {
+            let chain = store.create_chain(&name, hops)?;
+            store.set_chain_naming(chain, name_manual)
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -94,9 +98,13 @@ pub fn update_chain(
     id: String,
     name: String,
     hops: Vec<ChainHop>,
+    name_manual: Option<bool>,
 ) -> Result<ProxyChain, String> {
     let chain = state
-        .with_store_mut(|store| store.update_chain(&id, &name, hops))
+        .with_store_mut(|store| {
+            let chain = store.update_chain(&id, &name, hops)?;
+            store.set_chain_naming(chain, name_manual)
+        })
         .map_err(|e| e.to_string())?;
     apply_running(&app);
     Ok(chain)

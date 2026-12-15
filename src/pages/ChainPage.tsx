@@ -28,11 +28,13 @@ import {
   listChainUsage,
   listChains,
   listPools,
+  listSubscriptions,
   updateChain,
   updatePool,
 } from "../api";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
+import { SolidSelect } from "../components/SolidSelect";
 import { ErrorModal } from "../components/ErrorModal";
 import { useI18n } from "../i18n";
 import type {
@@ -42,6 +44,7 @@ import type {
   PoolMode,
   ProxyChain,
   ProxyNode,
+  SubscriptionView,
 } from "../types";
 
 /** Display label for one hop, resolved against the current node/pool lists
@@ -135,6 +138,16 @@ function hopCardData(
       overflow: Math.max(0, ids.length - MAX_POOL_DOTS),
     };
   }
+  if (p.mode.mode === "subscription") {
+    const { subscription_id } = p.mode;
+    const matched = Array.from(nodeById.values()).filter((node) => node.subscription_id === subscription_id);
+    return {
+      kind: "pool", label: p.name, stale: false, poolMode: "subscription" as const,
+      memberCount: matched.length,
+      dots: matched.slice(0, MAX_POOL_DOTS).map(() => true),
+      overflow: Math.max(0, matched.length - MAX_POOL_DOTS),
+    };
+  }
   const { include, exclude } = p.mode;
   const matched = Array.from(nodeById.values()).filter((n) =>
     poolKeywordMatch(n.name, include, exclude),
@@ -179,7 +192,7 @@ function HopNode({ data }: NodeProps) {
   if (stale) {
     sub = <span className="chain-hop-sub">{t("rules.nodeStale")}</span>;
   } else if (kind === "pool") {
-    const poolMode = data.poolMode as "explicit" | "keyword" | undefined;
+    const poolMode = data.poolMode as "explicit" | "keyword" | "subscription" | undefined;
     const memberCount = (data.memberCount as number | undefined) ?? 0;
     const include = (data.include as string[] | undefined) ?? [];
     const exclude = (data.exclude as string[] | undefined) ?? [];
@@ -187,7 +200,9 @@ function HopNode({ data }: NodeProps) {
     const modeText =
       poolMode === "keyword"
         ? kws || t("chain.poolKeywordAll")
-        : t("chain.poolModeExplicit");
+        : poolMode === "subscription"
+          ? t("chain.poolModeSubscription")
+          : t("chain.poolModeExplicit");
     sub = (
       <span className="chain-hop-sub">
         {modeText} · {memberCount} {t("chain.poolMembersSuffix")}
@@ -435,6 +450,10 @@ function PoolRow({
   if (pool.mode.mode === "explicit") {
     memberCount = pool.mode.node_ids.length;
     keywords = null;
+  } else if (pool.mode.mode === "subscription") {
+    const { subscription_id } = pool.mode;
+    memberCount = nodes.filter((node) => node.subscription_id === subscription_id).length;
+    keywords = null;
   } else {
     const { include, exclude } = pool.mode;
     memberCount = nodes.filter((n) => poolKeywordMatch(n.name, include, exclude)).length;
@@ -453,7 +472,7 @@ function PoolRow({
       </span>
       {keywords && <span className="chain-pool-row-kw">{keywords}</span>}
       <span className={`pill ${pool.mode.mode === "explicit" ? "target-node" : "target-smart"}`}>
-        {pool.mode.mode === "explicit" ? t("chain.poolModeExplicit") : t("chain.poolModeKeyword")}
+        {pool.mode.mode === "explicit" ? t("chain.poolModeExplicit") : pool.mode.mode === "keyword" ? t("chain.poolModeKeyword") : t("chain.poolModeSubscription")}
       </span>
       <span className="chain-row-meta">
         {memberCount} {t("chain.poolMembersSuffix")}
@@ -491,7 +510,22 @@ function PoolEditorModal({
 }) {
   const { t } = useI18n();
   const [name, setName] = useState(pool?.name ?? "");
-  const [mode, setMode] = useState<"explicit" | "keyword">(pool?.mode.mode ?? "explicit");
+  const [mode, setMode] = useState<PoolMode["mode"]>(pool?.mode.mode ?? "explicit");
+  const [subscriptionId, setSubscriptionId] = useState(
+    pool?.mode.mode === "subscription" ? pool.mode.subscription_id : "",
+  );
+  const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([]);
+  const [subscriptionsError, setSubscriptionsError] = useState<string | null>(null);
+  useEffect(() => {
+    if (mode !== "subscription") return;
+    let active = true;
+    setSubscriptionsError(null);
+    void listSubscriptions().then(
+      (profiles) => { if (active) setSubscriptions(profiles.filter((profile) => !profile.custom_kind && profile.source_kind !== "custom")); },
+      (error) => { if (active) setSubscriptionsError(String(error)); },
+    );
+    return () => { active = false; };
+  }, [mode]);
   const [nodeIds, setNodeIds] = useState<Set<string>>(
     new Set(pool?.mode.mode === "explicit" ? pool.mode.node_ids : []),
   );
@@ -536,9 +570,15 @@ function PoolEditorModal({
     const poolMode: PoolMode =
       mode === "explicit"
         ? { mode: "explicit", node_ids: Array.from(nodeIds) }
-        : { mode: "keyword", include: parseKeywords(include), exclude: parseKeywords(exclude) };
+        : mode === "keyword"
+          ? { mode: "keyword", include: parseKeywords(include), exclude: parseKeywords(exclude) }
+          : { mode: "subscription", subscription_id: subscriptionId };
     if (poolMode.mode === "explicit" && poolMode.node_ids.length === 0) {
       setError(t("chain.needPoolNodes"));
+      return;
+    }
+    if (poolMode.mode === "subscription" && !poolMode.subscription_id) {
+      setError(t("chain.needPoolSubscription"));
       return;
     }
     setBusy(true);
@@ -585,14 +625,27 @@ function PoolEditorModal({
             <GlassSeg
               value={mode}
               ariaLabel={t("chain.poolMode")}
-              onChange={(v) => setMode(v as "explicit" | "keyword")}
+              onChange={(v) => setMode(v as PoolMode["mode"])}
               options={[
                 { value: "explicit", label: t("chain.poolModeExplicit") },
                 { value: "keyword", label: t("chain.poolModeKeyword") },
+                { value: "subscription", label: t("chain.poolModeSubscription") },
               ]}
             />
           </label>
-          {mode === "explicit" ? (
+          {mode === "subscription" ? (
+            <div className="field">
+              <span>{t("chain.poolSubscription")}</span>
+              <SolidSelect
+                value={subscriptionId}
+                onChange={setSubscriptionId}
+                aria-label={t("chain.poolSubscription")}
+                placeholder={subscriptionId || t("chain.poolSubscriptionPlaceholder")}
+                options={subscriptions.map(({ id, name }) => ({ value: id, label: name }))}
+              />
+              {subscriptionsError && <p role="alert">{subscriptionsError}</p>}
+            </div>
+          ) : mode === "explicit" ? (
             <div className="field rule-node-pick">
               <span>{t("chain.poolPickNodes")}</span>
               {nodes.length === 0 ? (
@@ -1372,10 +1425,8 @@ function ChainEditorModal({
   // error modal, so the user can just type the name and hit save again.
   const nameInputRef = useRef<HTMLInputElement>(null);
   const [nameMissing, setNameMissing] = useState(false);
-  // New chains auto-name from the graph ("A → B → C") until the user edits
-  // the field; clearing it entirely resumes auto-generation. Existing chains
-  // never get their name touched.
-  const nameDirtyRef = useRef(chain != null);
+  // Only chains explicitly saved as automatic follow their hops.
+  const nameDirtyRef = useRef(chain != null && chain.name_manual !== false);
   const handleAutoName = useCallback((label: string) => {
     if (nameDirtyRef.current) return;
     setName(label.slice(0, 64));
@@ -1409,9 +1460,9 @@ function ChainEditorModal({
     try {
       const hops = ordered.map((o) => o.hop);
       if (chain) {
-        await updateChain(chain.id, trimmed, hops);
+        await updateChain(chain.id, trimmed, hops, nameDirtyRef.current || chain.name_manual !== false);
       } else {
-        await createChain(trimmed, hops);
+        await createChain(trimmed, hops, nameDirtyRef.current);
       }
       onSaved();
     } catch (err) {
@@ -1457,7 +1508,7 @@ function ChainEditorModal({
             onSubmit={onSubmit}
             busy={busy}
             onClose={onClose}
-            autoName={chain ? undefined : handleAutoName}
+            autoName={!chain || chain.name_manual === false ? handleAutoName : undefined}
           />
         </ReactFlowProvider>
       </div>

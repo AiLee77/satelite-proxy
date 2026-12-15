@@ -1,0 +1,35 @@
+{
+  "schema_version": 10,
+  "subscriptions": [
+    {"id":"sub-legacy","name":"旧配置订阅","source":{"kind":"url","url":"https://example.invalid/sub"},"last_update":0,"node_count":1,"enabled":true,"via_proxy":false,"auto_update":false,"auto_update_interval_min":1440},
+    {"id":"sub-exit","name":"出口","source":{"kind":"url","url":"https://example.invalid/exit"},"last_update":0,"node_count":1,"enabled":true}
+  ],
+  "nodes": [],
+  "rules": [],
+  "rule_sets": [],
+  "pools": [
+    {"id":"pool-legacy","name":"入口池","mode":{"mode":"explicit","node_ids":["node-entry"]}},
+    {"id":"pool-subscription","name":"订阅池","mode":{"mode":"subscription","subscription_id":"sub-legacy"}}
+  ],
+  "chains": [
+    {"id":"legacy-chain","name":"两跳代理","name_manual":true,"hops":[{"kind":"pool","pool_id":"pool-subscription"},{"kind":"node","node_id":"node-exit"}]}
+  ],
+  "node_overrides": {},
+  "node_override_bases": {},
+  "deleted_node_ids": ["sub-old|node-removed"],
+  "node_order": ["node-entry","node-exit"],
+  "mihomo_group_order": ["proxy"],
+  "mihomo_template": {"url":"","ini":"","override_yaml":""},
+  "mihomo_template_subscriptions": ["sub-legacy"],
+  "appended_node_ids": ["sub-exit|node-exit"],
+  "selected_nodes_by_subscription": {"sub-legacy":"node-entry","sub-exit":"node-exit"},
+  "favorite_nodes": ["node-entry"],
+  "settings": {
+    "mix_mode":true,
+    "node_core_overrides":{"node-entry":"singbox"},
+    "current_node_id":"chain:legacy-chain",
+    "close_connections_on_switch":true
+  },
+  "dns": {},
+  "active_rule_set_id": null
+}

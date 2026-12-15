@@ -2,6 +2,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// How a [`NodePool`] selects its member nodes.
+/// `Explicit` and `Keyword` retain their original wire representation; `Subscription`
+/// follows all nodes belonging to a selected subscription as it refreshes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum PoolMode {
@@ -16,6 +18,8 @@ pub enum PoolMode {
         #[serde(default)]
         exclude: Vec<String>,
     },
+    /// All nodes owned by one subscription. Membership updates with refreshes.
+    Subscription { subscription_id: String },
 }
 
 /// Named, reusable node pool. Referenced by [`ProxyChain`] hops and (later)
@@ -91,6 +95,9 @@ pub struct ProxyChain {
     /// single-hop chain is just a node/pool pin and should use `RuleTarget::Node`
     /// / `RuleTarget::Pool` directly instead.
     pub hops: Vec<ChainHop>,
+    /// Only an explicit false allows automatic renaming.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_manual: Option<bool>,
 }
 
 impl ProxyChain {
@@ -100,6 +107,7 @@ impl ProxyChain {
             id,
             name: name.trim().to_string(),
             hops,
+            name_manual: None,
         }
     }
 
@@ -120,6 +128,36 @@ impl ProxyChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pool_mode_wire_formats_preserve_existing_variants_and_subscription_mode() {
+        let explicit = PoolMode::Explicit {
+            node_ids: vec!["n1".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&explicit).unwrap(),
+            serde_json::json!({"mode":"explicit","node_ids":["n1"]})
+        );
+        let keyword = PoolMode::Keyword {
+            include: vec!["HK".into()],
+            exclude: vec!["old".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&keyword).unwrap(),
+            serde_json::json!({"mode":"keyword","include":["HK"],"exclude":["old"]})
+        );
+        let subscription = PoolMode::Subscription {
+            subscription_id: "sub-a".into(),
+        };
+        let wire = serde_json::to_value(&subscription).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({"mode":"subscription","subscription_id":"sub-a"})
+        );
+        assert!(
+            matches!(serde_json::from_value::<PoolMode>(wire).unwrap(), PoolMode::Subscription { subscription_id } if subscription_id == "sub-a")
+        );
+    }
 
     #[test]
     fn pool_ids_are_disjoint_and_stable_prefix() {

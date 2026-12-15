@@ -9,6 +9,7 @@ mod server_dns;
 mod write;
 mod xray;
 
+pub(crate) use builder::chain_resolves;
 pub use builder::{
     build_singbox_config, chain_hop_outbound_tag, generate_api_secret, outbound_tag,
     rule_set_is_empty_for_config, BuildOptions, ProbeLane, SidecarPlan, SidecarPort,

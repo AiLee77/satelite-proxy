@@ -1002,12 +1002,12 @@ export function listChainUsage() {
   return invoke<Record<string, string[]>>("list_chain_usage");
 }
 
-export function createChain(name: string, hops: ChainHop[]) {
-  return invoke<ProxyChain>("create_chain", { name, hops });
+export function createChain(name: string, hops: ChainHop[], nameManual?: boolean) {
+  return invoke<ProxyChain>("create_chain", { name, hops, nameManual });
 }
 
-export function updateChain(id: string, name: string, hops: ChainHop[]) {
-  return invoke<ProxyChain>("update_chain", { id, name, hops });
+export function updateChain(id: string, name: string, hops: ChainHop[], nameManual?: boolean) {
+  return invoke<ProxyChain>("update_chain", { id, name, hops, nameManual });
 }
 
 export function deleteChain(id: string) {

@@ -880,7 +880,8 @@ export interface Rule {
 /** How a [[NodePool]] selects its member nodes. */
 export type PoolMode =
   | { mode: "explicit"; node_ids: string[] }
-  | { mode: "keyword"; include: string[]; exclude: string[] };
+  | { mode: "keyword"; include: string[]; exclude: string[] }
+  | { mode: "subscription"; subscription_id: string };
 
 /** Named, reusable node pool — referenced by chain hops and by
  *  Rule/RuleSet `chain` targets (via the chain's hops), so multiple
@@ -904,6 +905,7 @@ export interface ProxyChain {
   id: string;
   name: string;
   hops: ChainHop[];
+  name_manual?: boolean;
 }
 
 /** One hop's chain-diagnosis probes (see `services/chain_diag.rs`). */
