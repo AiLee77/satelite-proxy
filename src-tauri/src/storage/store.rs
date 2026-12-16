@@ -25,6 +25,8 @@ pub struct AppStore {
     #[serde(default)]
     pub user_rule_presets_initialized: bool,
     #[serde(default)]
+    pub subscription_scoped_node_ids_initialized: bool,
+    #[serde(default)]
     pub subscriptions: Vec<Subscription>,
     #[serde(default)]
     pub nodes: Vec<StoredNode>,
@@ -125,6 +127,7 @@ impl AppStore {
         store.migrate_file_sources_to_copied_text();
         store.migrate_chain_feature();
         store.migrate_subscription_scoped_node_ids();
+        store.migrate_chenzai_v12_node_ids();
         store.initialize_user_rule_presets();
         store.ensure_subscription_enable_policy();
         store.refresh_auto_chain_names();
@@ -772,75 +775,27 @@ impl AppStore {
         self.schema_version = VERSION;
     }
 
-    /// v11: node ids became subscription-scoped (`ProxyNode::scoped_id`) so
-    /// the same URL can be subscribed multiple times without twin backends
-    /// colliding on one id. Recompute every stored node's id under its own
-    /// subscription and rewrite all id-keyed references; pins that can't be
-    /// resolved fall through to the existing staleness handling
-    /// (`ensure_current_node_valid`, favorite gc, edit-time validation).
+    /// v11: node ids became subscription-scoped. The historical schema migration
+    /// and the fork compensation below share one reference remapper.
     pub fn migrate_subscription_scoped_node_ids(&mut self) {
         const VERSION: u32 = 11;
         if self.schema_version >= VERSION {
             return;
         }
         self.schema_version = VERSION;
-        // Build old→new from the pristine ids BEFORE mutating them. A legacy
-        // store could briefly hold the same old id under two subscriptions
-        // (same backend served by two airports); first occurrence wins, the
-        // reference keeps pointing at one concrete copy.
-        // Capture the final IDs after the original collision repair, so clones
-        // with the same backend retain distinct references.
-        let old_ids: Vec<_> = self.nodes.iter().map(|n| n.node.id.clone()).collect();
-        for n in &mut self.nodes {
-            n.node.id = n.node.scoped_id(&n.subscription_id);
+        migrate_nodes_to_scoped_ids(self, false);
+        self.subscription_scoped_node_ids_initialized = true;
+    }
+
+    /// chenzai666 v12 skipped v11 while retaining globally scoped import IDs.
+    fn migrate_chenzai_v12_node_ids(&mut self) {
+        if self.subscription_scoped_node_ids_initialized {
+            return;
         }
-        ProxyNode::ensure_unique_ids(self.nodes.iter_mut().map(|n| &mut n.node));
-        let mut map = std::collections::HashMap::new();
-        let mut scoped = std::collections::HashMap::new();
-        for (old, n) in old_ids.into_iter().zip(&self.nodes) {
-            map.entry(old.clone()).or_insert_with(|| n.node.id.clone());
-            scoped
-                .entry((n.subscription_id.clone(), old))
-                .or_insert_with(|| n.node.id.clone());
+        if self.schema_version == 12 {
+            migrate_nodes_to_scoped_ids(self, true);
         }
-        self.remap_node_refs(&map);
-        let scoped_key = |key: &str| {
-            let (sub, old) = key.split_once('|')?;
-            scoped
-                .get(&(sub.to_owned(), old.to_owned()))
-                .map(|new| (format!("{sub}|{new}"), new))
-        };
-        for table in [&mut self.node_overrides, &mut self.node_override_bases] {
-            for (key, mut node) in std::mem::take(table) {
-                let key = if let Some((key, id)) = scoped_key(&key) {
-                    node.id.clone_from(id);
-                    key
-                } else {
-                    key
-                };
-                table.insert(key, node);
-            }
-        }
-        for set in [&mut self.appended_node_ids, &mut self.deleted_node_ids] {
-            *set = std::mem::take(set)
-                .into_iter()
-                .map(|key| scoped_key(&key).map_or(key.clone(), |(new, _)| new))
-                .collect();
-        }
-        for (sub, id) in &mut self.selected_nodes_by_subscription {
-            if let Some(new) = scoped.get(&(sub.clone(), id.clone())) {
-                id.clone_from(new);
-            }
-        }
-        for id in &mut self.node_order {
-            if let Some(new) = map.get(id) {
-                id.clone_from(new);
-            }
-        }
-        self.settings.node_core_overrides = std::mem::take(&mut self.settings.node_core_overrides)
-            .into_iter()
-            .map(|(id, core)| (map.get(&id).cloned().unwrap_or(id), core))
-            .collect();
+        self.subscription_scoped_node_ids_initialized = true;
     }
 
     /// v12: fold the proxy-server resolvers a Clash subscription declares
@@ -2376,12 +2331,105 @@ fn same_rules_ignoring_storage_fields(left: &[Rule], right: &[Rule]) -> bool {
     canonical(left) == canonical(right)
 }
 
+fn migrate_nodes_to_scoped_ids(store: &mut AppStore, legacy_only: bool) {
+    let old_ids: Vec<_> = store.nodes.iter().map(|n| n.node.id.clone()).collect();
+    let mut occupied: std::collections::HashSet<_> = old_ids.iter().cloned().collect();
+    let owners: std::collections::HashSet<_> =
+        store.subscriptions.iter().map(|s| s.id.as_str()).collect();
+    for stored in &mut store.nodes {
+        let target = stored.node.scoped_id(&stored.subscription_id);
+        if legacy_only {
+            // Reserve every existing ID, even when its owner occurs later in the file.
+            let key = format!("{}|{}", stored.subscription_id, stored.node.id);
+            let scoped_current = target;
+            let source = store.node_override_bases.get(&key).unwrap_or(&stored.node);
+            let target = source.scoped_id(&stored.subscription_id);
+            let dest = format!("{}|{target}", stored.subscription_id);
+            if stored.subscription_id.is_empty()
+                || !owners.contains(stored.subscription_id.as_str())
+                || stored.node.id == scoped_current
+                || stored.node.id != source.clone().with_computed_id().id
+                || store.node_overrides.contains_key(&dest)
+                || store.node_override_bases.contains_key(&dest)
+                || store.settings.node_core_overrides.contains_key(&target)
+                || !occupied.insert(target.clone())
+            {
+                continue;
+            }
+            stored.node.id = target;
+        } else {
+            stored.node.id = target;
+        }
+    }
+    if !legacy_only {
+        ProxyNode::ensure_unique_ids(store.nodes.iter_mut().map(|n| &mut n.node));
+    }
+    let mut map = std::collections::HashMap::new();
+    let mut scoped = std::collections::HashMap::new();
+    for (old, stored) in old_ids.into_iter().zip(&store.nodes) {
+        if legacy_only && old == stored.node.id {
+            continue;
+        }
+        map.entry(old.clone())
+            .or_insert_with(|| stored.node.id.clone());
+        scoped.insert(
+            (stored.subscription_id.clone(), old),
+            stored.node.id.clone(),
+        );
+    }
+    store.remap_node_refs(&map);
+    let scoped_key = |key: &str| {
+        let (sub, old) = key.split_once('|')?;
+        scoped
+            .get(&(sub.to_owned(), old.to_owned()))
+            .map(|new| (format!("{sub}|{new}"), new))
+    };
+    for table in [&mut store.node_overrides, &mut store.node_override_bases] {
+        for (key, mut node) in std::mem::take(table) {
+            let key = if let Some((key, id)) = scoped_key(&key) {
+                node.id.clone_from(id);
+                key
+            } else {
+                key
+            };
+            table.insert(key, node);
+        }
+    }
+    for set in [&mut store.appended_node_ids, &mut store.deleted_node_ids] {
+        *set = std::mem::take(set)
+            .into_iter()
+            .map(|key| scoped_key(&key).map_or(key.clone(), |(new, _)| new))
+            .collect();
+    }
+    for (sub, id) in &mut store.selected_nodes_by_subscription {
+        if let Some(new) = scoped.get(&(sub.clone(), id.clone())) {
+            id.clone_from(new);
+        }
+    }
+    for id in &mut store.node_order {
+        if let Some(new) = map.get(id) {
+            id.clone_from(new);
+        }
+    }
+    store.settings.node_core_overrides = std::mem::take(&mut store.settings.node_core_overrides)
+        .into_iter()
+        .map(|(id, core)| (map.get(&id).cloned().unwrap_or(id), core))
+        .collect();
+}
+
 fn parse_store(raw: &str) -> Result<AppStore, serde_json::Error> {
     let value: Value = serde_json::from_str(raw)?;
     Ok(store_from_json(value))
 }
 
 fn store_from_json(value: Value) -> AppStore {
+    let Some(obj) = value.as_object() else {
+        crate::app_log::warn(
+            "storage",
+            "store root is not an object; using defaults for missing fields",
+        );
+        return AppStore::default();
+    };
     // Inspect raw provenance before deserializing defaults. Unknown stores
     // must not have previously deleted presets recreated.
     let settings = &value["settings"];
@@ -2414,21 +2462,23 @@ fn store_from_json(value: Value) -> AppStore {
         ]
         .iter()
         .any(|key| settings.get(*key).is_some());
+    let fork_signature = value["schema_version"] == 12
+        && value["node_overrides"].is_object()
+        && value["node_override_bases"].is_object()
+        && value["mihomo_template"].is_object()
+        && settings["protocol_core_defaults"].is_array()
+        && settings.get("preferred_core_type").is_some();
     let mut store = AppStore {
         user_rule_presets_initialized: !upstream
             || value
                 .get("user_rule_presets_initialized")
                 .is_some_and(|v| v.as_bool() != Some(false)),
+        subscription_scoped_node_ids_initialized: !fork_signature
+            || obj
+                .get("subscription_scoped_node_ids_initialized")
+                .is_some_and(|v| v.as_bool() != Some(false)),
         ..Default::default()
     };
-    let Some(obj) = value.as_object() else {
-        crate::app_log::warn(
-            "storage",
-            "store root is not an object; using defaults for missing fields",
-        );
-        return store;
-    };
-
     if let Some(v) = obj.get("schema_version").and_then(Value::as_u64) {
         store.schema_version = v as u32;
     }
@@ -2970,6 +3020,141 @@ mod tests {
                 before
             );
         }
+    }
+
+    #[test]
+    fn chenzai_v12_roundtrip_and_text_refresh() {
+        use crate::services::import::import_from_text;
+        let path = test_store_path("chenzai-v12");
+        let body = "proxies:\n  - {name: entry, type: socks5, server: entry.example.invalid, port: 1080}\n  - {name: exit, type: socks5, server: exit.example.invalid, port: 1080}";
+        let mut imported = import_from_text(None, body.into(), None).unwrap();
+        let sub = imported.subscription.id.clone();
+        imported.subscription.enabled = true;
+        let expected = imported.nodes[0].id.clone();
+        let other = imported.nodes[1].id.clone();
+        let legacy = imported.nodes[0].clone().with_computed_id();
+        let old = legacy.id.clone();
+        assert_ne!(expected, old);
+        imported.nodes[0] = legacy.clone();
+        let mut store = AppStore {
+            schema_version: 12,
+            ..Default::default()
+        };
+        store
+            .upsert_subscription(imported.subscription, imported.nodes)
+            .unwrap();
+        let key = format!("{sub}|{old}");
+        store.node_overrides.insert(key.clone(), legacy.clone());
+        store.node_override_bases.insert(key.clone(), legacy);
+        store.appended_node_ids.insert(key);
+        store.favorite_nodes.insert(old.clone());
+        store.node_order = vec![other.clone(), old.clone()];
+        store.settings.current_node_id = Some(old.clone());
+        store
+            .settings
+            .node_core_overrides
+            .insert(old.clone(), "mihomo".into());
+        store
+            .selected_nodes_by_subscription
+            .insert(sub.clone(), old.clone());
+        store.pools.push(crate::domain::NodePool::new(
+            "p",
+            PoolMode::Explicit {
+                node_ids: vec![old.clone()],
+            },
+        ));
+        store.chains.push(ProxyChain::new(
+            "c",
+            vec![
+                ChainHop::Node {
+                    node_id: old.clone(),
+                },
+                ChainHop::Node {
+                    node_id: other.clone(),
+                },
+            ],
+        ));
+        let mut rule = Rule::new(
+            RuleType::Domain,
+            "example.invalid".into(),
+            RuleTarget::Node,
+            0,
+        );
+        rule.node_id = Some(old.clone());
+        let mut set = RuleSet::new_remote("s", "https://example.invalid/s", RuleTarget::Proxy);
+        set.node_id = Some(old.clone());
+        set.node_ids = vec![old.clone(), other.clone()];
+        set.rules.push(rule);
+        store.rule_sets.push(set);
+        let mut raw = serde_json::json!(store);
+        raw.as_object_mut()
+            .unwrap()
+            .remove("subscription_scoped_node_ids_initialized");
+        raw["mihomo_template"] = serde_json::json!({"url":"","ini":"","override_yaml":""});
+        raw["settings"]["protocol_core_defaults"] = serde_json::json!([]);
+        raw["settings"]["preferred_core_type"] = Value::Null;
+        for case in ["done", "unknown", "v11"] {
+            let mut untouched = raw.clone();
+            match case {
+                "done" => untouched["subscription_scoped_node_ids_initialized"] = true.into(),
+                "unknown" => untouched["mihomo_template"] = Value::Null,
+                _ => untouched["schema_version"] = 11.into(),
+            }
+            let mut s = store_from_json(untouched);
+            s.migrate_subscription_scoped_node_ids();
+            s.migrate_chenzai_v12_node_ids();
+            assert_eq!(s.nodes[0].node.id, old, "{case}");
+        }
+        let mut mixed = store_from_json(raw.clone());
+        mixed.nodes.push(stored_node(&sub, "opaque"));
+        mixed.migrate_chenzai_v12_node_ids();
+        assert_eq!(mixed.nodes[0].node.id, expected);
+        assert_eq!(mixed.nodes[2].node.id, "opaque");
+        let mut collision = store_from_json(raw.clone());
+        let mut reserved = collision.nodes[0].clone();
+        reserved.node.id = expected.clone();
+        collision.nodes.push(reserved);
+        collision.migrate_chenzai_v12_node_ids();
+        assert_eq!(collision.nodes[0].node.id, old);
+        assert_eq!(collision.nodes[2].node.id, expected);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, raw.to_string()).unwrap();
+        let check = |s: &AppStore| {
+            assert_eq!(s.schema_version, 12);
+            assert!(s.subscription_scoped_node_ids_initialized);
+            assert_eq!(s.nodes[0].node.id, expected);
+            assert_eq!(s.nodes[1].node.id, other);
+            assert_eq!(s.settings.current_node_id.as_ref(), Some(&expected));
+            let key = format!("{sub}|{expected}");
+            assert_eq!(s.node_overrides[&key].id, expected);
+            assert_eq!(s.node_override_bases[&key].id, expected);
+            assert!(s.appended_node_ids.contains(&key));
+            assert_eq!(s.selected_nodes_by_subscription[&sub], expected);
+            assert_eq!(s.settings.node_core_overrides[&expected], "mihomo");
+            assert_eq!(s.node_order, [other.clone(), expected.clone()]);
+            assert!(s.favorite_nodes.contains(&expected));
+            assert!(matches!(&s.chains[0].hops[0],ChainHop::Node{node_id} if node_id==&expected));
+            assert!(
+                matches!(&s.pools[0].mode,PoolMode::Explicit{node_ids} if node_ids[0]==expected)
+            );
+            let set = s.rule_sets.iter().find(|r| r.name == "s").unwrap();
+            assert_eq!(set.node_id.as_ref(), Some(&expected));
+            assert_eq!(set.node_ids[0], expected);
+            assert_eq!(set.rules[0].node_id.as_ref(), Some(&expected));
+        };
+        let first = AppStore::load(&path, None).unwrap();
+        check(&first);
+        first.save(&path).unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["subscription_scoped_node_ids_initialized"], true);
+        let mut again = AppStore::load(&path, None).unwrap();
+        check(&again);
+        let refreshed = import_from_text(None, body.into(), Some(sub.clone())).unwrap();
+        again
+            .upsert_subscription(refreshed.subscription, refreshed.nodes)
+            .unwrap();
+        check(&again);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     fn test_store_path(name: &str) -> PathBuf {
