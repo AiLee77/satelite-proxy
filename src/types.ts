@@ -620,6 +620,26 @@ export interface ServiceStatusBatch {
   unknownIds: string[];
 }
 
+/** One custom Mihomo group resolved against the current nodes (C7/C8). */
+export interface ResolvedMihomoGroup {
+  name: string;
+  kind: string;
+  proxies: string[];
+  url?: string | null;
+  interval?: number | null;
+  timeoutMs?: number | null;
+  tolerance?: number | null;
+  /** Regex members that matched no node. */
+  emptyPatterns: string[];
+}
+
+export interface MihomoGroupsView {
+  enabled: boolean;
+  ini: string;
+  groups: ResolvedMihomoGroup[];
+  error?: string | null;
+}
+
 /** One classified traffic bucket of the current core session. */
 export interface TrafficBucket {
   uploadSpeed: number;

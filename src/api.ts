@@ -1094,6 +1094,21 @@ export function checkServiceStatus(ids: string[]) {
   return invoke<import("./types").ServiceStatusBatch>("check_service_status", { ids });
 }
 
+/** 内核设置 → 自定义策略组: switch, INI and the groups it resolves to. */
+export function getMihomoGroups() {
+  return invoke<import("./types").MihomoGroupsView>("get_mihomo_groups");
+}
+
+/** Save the custom-group switch and INI (validated first; rebuilds the core). */
+export function saveMihomoGroups(enabled: boolean, ini: string) {
+  return invoke<import("./types").MihomoGroupsView>("save_mihomo_groups", { enabled, ini });
+}
+
+/** Download an INI into the editor (nothing saved until "save"). */
+export function fetchMihomoGroupsIni(url: string) {
+  return invoke<string>("fetch_mihomo_groups_ini", { url });
+}
+
 /** Session traffic split: proxy / direct / unclassified bytes and speeds. */
 export function getTrafficBreakdown() {
   return invoke<import("./types").TrafficBreakdown>("get_traffic_breakdown");

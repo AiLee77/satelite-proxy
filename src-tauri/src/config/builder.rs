@@ -107,6 +107,10 @@ pub struct BuildOptions {
     /// the subscription omitted one. Applied to a copy inside the generators;
     /// stored nodes are never rewritten.
     pub udp_tls_compat: bool,
+    /// Custom Mihomo policy groups appended after the app's own groups
+    /// (Settings → 内核设置 → 自定义策略组; see `config::mihomo_groups`).
+    /// `None` = none. Only the mihomo generator reads this.
+    pub mihomo_template_groups: Option<Vec<crate::config::mihomo_groups::TemplateGroup>>,
 }
 
 /// Normalize UDP-only subscription nodes before config generation.
@@ -2770,6 +2774,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         };
 
         // Both outbounds.
@@ -2902,6 +2907,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -4198,6 +4204,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -4325,6 +4332,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -4377,6 +4385,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         };
 
         let localhost = build_singbox_config(&nodes, &base()).unwrap();
@@ -4436,6 +4445,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -4508,6 +4518,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -4557,6 +4568,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -4611,6 +4623,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -4684,6 +4697,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         };
 
         let v4_only = build_singbox_config(&nodes, &base(false)).unwrap();
@@ -4738,6 +4752,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -4782,6 +4797,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         };
 
         let off = build_singbox_config(&nodes, &base(false)).unwrap();
@@ -4856,6 +4872,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         };
 
         let off = build_singbox_config(&nodes, &base(false)).unwrap();
@@ -4978,6 +4995,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap_err();
@@ -5020,6 +5038,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -5063,6 +5082,7 @@ mod tests {
                     tls_fragment_xray: false,
                     direct_ip_strategy: DirectIpStrategy::System,
                     udp_tls_compat: false,
+                    mihomo_template_groups: None,
                 },
             )
             .unwrap();
@@ -5112,6 +5132,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -5167,6 +5188,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -5223,6 +5245,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -5283,6 +5306,7 @@ mod tests {
                 tls_fragment_xray: false,
                 direct_ip_strategy: DirectIpStrategy::System,
                 udp_tls_compat: false,
+                mihomo_template_groups: None,
             },
         )
         .unwrap();
@@ -5484,6 +5508,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         };
         let nodes = vec![sample_node("n1", "A"), sample_node("n2", "B")];
         let chain = ProxyChain::new(
@@ -5965,6 +5990,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         }
     }
 
@@ -6307,6 +6333,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         }
     }
 

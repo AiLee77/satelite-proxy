@@ -345,6 +345,10 @@ pub struct AppSettings {
     /// transitions off). App-only; the OS setting itself is never touched.
     #[serde(default = "default_motion_level")]
     pub motion_level: String,
+    /// Append the custom Mihomo groups from `store.mihomo_template.ini`
+    /// to the generated mihomo config (内核设置 → 自定义策略组). Off by default.
+    #[serde(default)]
+    pub mihomo_custom_groups: bool,
     /// Menu-bar / tray mark: badge | mark | ghost | buddy.
     #[serde(default)]
     pub tray_icon: TrayIconStyle,
@@ -564,6 +568,7 @@ impl Default for AppSettings {
             hero_style: default_hero_style(),
             glass_frost: default_glass_frost(),
             motion_level: default_motion_level(),
+            mihomo_custom_groups: false,
             tray_icon: TrayIconStyle::default(),
             unload_ui_on_tray: default_unload_ui_on_tray(),
             auto_select: AutoSelectMode::Off,

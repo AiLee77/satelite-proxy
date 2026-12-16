@@ -3,6 +3,7 @@ mod custom;
 mod dns_build;
 mod dns_files;
 mod mihomo;
+pub(crate) mod mihomo_groups;
 mod punycode;
 mod rule_files;
 mod server_dns;

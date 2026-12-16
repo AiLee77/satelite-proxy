@@ -276,6 +276,30 @@ pub fn build_mihomo_config(
         str_yaml("proxies"),
         Yaml::Sequence(proxies.into_iter().map(Yaml::Mapping).collect()),
     );
+    // Custom groups from the user INI come last; routing (rules,
+    // rule-providers) and the groups above are untouched. Members are node
+    // display names matched by regex → emitted proxy names.
+    if let Some(template) = &opts.mihomo_template_groups {
+        let named: Vec<(String, String)> = supported
+            .iter()
+            .map(|n| (n.name.clone(), outbound_tag(n)))
+            .collect();
+        crate::config::mihomo_groups::check_cycles(template).map_err(AppError::Config)?;
+        let resolved = crate::config::mihomo_groups::resolve_groups(template, &named)
+            .map_err(AppError::Config)?;
+        for group in &resolved {
+            for pattern in &group.empty_patterns {
+                crate::app_log::warn(
+                    "mihomo_config",
+                    format!(
+                        "自定义策略组「{}」的过滤表达式 {} 没有匹配到任何节点",
+                        group.name, pattern
+                    ),
+                );
+            }
+        }
+        groups.extend(crate::config::mihomo_groups::to_yaml(&resolved));
+    }
     root.insert(
         str_yaml("proxy-groups"),
         Yaml::Sequence(groups.into_iter().map(Yaml::Mapping).collect()),
@@ -1423,6 +1447,50 @@ fn apply_transport(m: &mut Mapping, node: &ProxyNode) {
 mod tests {
     use super::*;
 
+    /// C7/C8 (scheme two): custom groups are appended; the app's groups and
+    /// rules are untouched.
+    #[test]
+    fn custom_template_groups_are_appended_without_touching_rules() {
+        let nodes = vec![plain_node("香港 01"), plain_node("US 02")];
+        let baseline = build_mihomo_config(&nodes, &default_opts()).unwrap();
+        let base: Yaml = serde_yaml::from_str(&baseline.yaml).unwrap();
+        let base_rules = base["rules"].clone();
+        let base_groups = base["proxy-groups"].as_sequence().unwrap().len();
+        let mut opts = default_opts();
+        opts.mihomo_template_groups = Some(
+            crate::config::mihomo_groups::parse_groups(
+                "[custom]\ncustom_proxy_group = My\u{1f680}`select`[]DIRECT`[]proxy`HK|香港\ncustom_proxy_group = My Auto`url-test`.*\\d+`http://edge.node/generate_204`300,5",
+            )
+            .unwrap(),
+        );
+        let built = build_mihomo_config(&nodes, &opts).unwrap();
+        let doc: Yaml = serde_yaml::from_str(&built.yaml).unwrap();
+        let groups = doc["proxy-groups"].as_sequence().unwrap();
+        assert_eq!(groups.len(), base_groups + 2);
+        assert_eq!(groups[0]["name"], Yaml::String("proxy".into()));
+        let custom = groups.last().unwrap();
+        assert_eq!(custom["name"], Yaml::String("My Auto".into()));
+        assert_eq!(custom["type"], Yaml::String("url-test".into()));
+        assert_eq!(custom["interval"], Yaml::Number(300.into()));
+        let names: Vec<String> = custom["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|p| p.as_str().unwrap().to_string())
+            .collect();
+        // test nodes share one id and get renamed, so compare with the emitted proxies
+        let emitted: Vec<String> = doc["proxies"]
+            .as_sequence()
+            .unwrap()
+            .iter()
+            .map(|p| p["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, emitted);
+        assert_eq!(doc["rules"], base_rules);
+        assert!(doc.get("rule-providers").is_none());
+        assert_eq!(built.outbound_tags, baseline.outbound_tags);
+    }
+
     #[test]
     fn direct_ip_strategy_ipv4_only_disables_aaaa_in_dns() {
         let nodes = vec![vless_node("v", None)];
@@ -1539,6 +1607,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: crate::domain::DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         }
     }
 

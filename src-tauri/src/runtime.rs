@@ -2464,6 +2464,41 @@ fn readiness_failure_detail(
 
 /// Shared BuildOptions for both generators (sing-box and Xray). The api
 /// secret is only consumed by the sing-box clash_api; Xray ignores it.
+/// Custom Mihomo groups for this build: only when the switch is on and
+/// the stored INI parses; a broken INI logs and yields no groups rather
+/// than failing the whole start.
+fn template_groups(store: &AppStore) -> Option<Vec<crate::config::mihomo_groups::TemplateGroup>> {
+    if !store.settings.mihomo_custom_groups
+        || store
+            .mihomo_template
+            .as_ref()
+            .map(|t| t.ini.trim().is_empty())
+            .unwrap_or(true)
+    {
+        return None;
+    }
+    match crate::config::mihomo_groups::parse_groups(
+        &store
+            .mihomo_template
+            .as_ref()
+            .map(|t| t.ini.as_str())
+            .unwrap_or_default(),
+    ) {
+        Ok(groups) if groups.is_empty() => None,
+        Ok(groups) => match crate::config::mihomo_groups::check_cycles(&groups) {
+            Ok(()) => Some(groups),
+            Err(e) => {
+                crate::app_log::warn("mihomo_config", format!("自定义策略组未生效：{e}"));
+                None
+            }
+        },
+        Err(e) => {
+            crate::app_log::warn("mihomo_config", format!("自定义策略组未生效：{e}"));
+            None
+        }
+    }
+}
+
 pub(crate) fn build_options(store: &AppStore, api_secret: String) -> BuildOptions {
     build_options_on_ports(store, api_secret, None)
 }
@@ -2520,6 +2555,7 @@ pub(crate) fn build_options_on_ports(
         tls_fragment_xray: store.settings.tls_fragment_xray,
         direct_ip_strategy: store.settings.direct_ip_strategy,
         udp_tls_compat: store.settings.udp_tls_compat,
+        mihomo_template_groups: template_groups(store),
     }
 }
 

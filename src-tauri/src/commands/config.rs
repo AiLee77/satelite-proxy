@@ -133,6 +133,8 @@ pub fn update_settings(
     tls_fragment_xray: Option<bool>,
     // 应用: interface motion (standard | system | reduced).
     motion_level: Option<String>,
+    // 内核设置: append custom Mihomo groups.
+    mihomo_custom_groups: Option<bool>,
     // 内核设置: direct address selection / hy2-tuic certificate compatibility.
     direct_ip_strategy: Option<String>,
     udp_tls_compat: Option<bool>,
@@ -424,6 +426,12 @@ pub fn update_settings(
                     store.settings.tls_fragment_singbox = v;
                 }
             }
+            if let Some(v) = mihomo_custom_groups {
+                if store.settings.mihomo_custom_groups != v {
+                    core_config_changed = true;
+                    store.settings.mihomo_custom_groups = v;
+                }
+            }
             if let Some(raw) = motion_level {
                 let level = normalize_motion_level(&raw);
                 if store.settings.motion_level != level {
@@ -580,6 +588,149 @@ pub fn delete_node(app: AppHandle, state: State<'_, AppState>, id: String) -> Re
 /// core, `singbox` keeps it native, `auto` (or None) follows the protocol
 /// defaults. Only effective with the multi-core switch on under the sing-box
 /// main core; the setting itself is kept either way.
+/// 内核设置 → 自定义策略组: switch + INI (`custom_proxy_group` lines)
+/// + what the groups resolve to on the current nodes. Only the INI part of
+/// `store.mihomo_template` is written here; its other fields are kept.
+#[derive(serde::Serialize)]
+pub struct MihomoGroupsView {
+    pub enabled: bool,
+    pub ini: String,
+    pub groups: Vec<crate::config::mihomo_groups::ResolvedGroup>,
+    pub error: Option<String>,
+}
+
+fn mihomo_groups_view(store: &crate::storage::AppStore) -> MihomoGroupsView {
+    let ini = store
+        .mihomo_template
+        .as_ref()
+        .map(|t| t.ini.clone())
+        .unwrap_or_default();
+    let (groups, error) = if ini.trim().is_empty() {
+        (Vec::new(), None)
+    } else {
+        match crate::config::mihomo_groups::parse_groups(&ini).and_then(|g| {
+            crate::config::mihomo_groups::check_cycles(&g)?;
+            Ok(g)
+        }) {
+            Ok(parsed) => {
+                let nodes = store.enabled_nodes();
+                let named: Vec<(String, String)> = nodes
+                    .iter()
+                    .map(|n| (n.name.clone(), crate::config::outbound_tag(n)))
+                    .collect();
+                match crate::config::mihomo_groups::resolve_groups(&parsed, &named) {
+                    Ok(resolved) => (resolved, None),
+                    Err(e) => (Vec::new(), Some(e)),
+                }
+            }
+            Err(e) => (Vec::new(), Some(e)),
+        }
+    };
+    MihomoGroupsView {
+        enabled: store.settings.mihomo_custom_groups,
+        ini,
+        groups,
+        error,
+    }
+}
+
+#[tauri::command(async)]
+pub fn get_mihomo_groups(state: State<'_, AppState>) -> Result<MihomoGroupsView, String> {
+    state
+        .with_store(|store| Ok(mihomo_groups_view(store)))
+        .map_err(|e| e.to_string())
+}
+
+/// Save the switch and the INI. A non-empty INI must parse (and be free of
+/// reference cycles) or nothing is saved; the running core is rebuilt.
+#[tauri::command(async)]
+pub fn save_mihomo_groups(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+    ini: String,
+) -> Result<MihomoGroupsView, String> {
+    if ini.len() > crate::config::mihomo_groups::MAX_INI_BYTES {
+        return Err("INI 模板超过大小限制".into());
+    }
+    let view = state
+        .with_store_mut(|store| {
+            if !ini.trim().is_empty() {
+                let parsed = crate::config::mihomo_groups::parse_groups(&ini)
+                    .map_err(|e| AppError::Config(e))?;
+                if parsed.is_empty() {
+                    return Err(AppError::Config(
+                        "INI 里没有 custom_proxy_group 行（以 [custom] 段内的 custom_proxy_group = 开头）".into(),
+                    ));
+                }
+                crate::config::mihomo_groups::check_cycles(&parsed).map_err(AppError::Config)?;
+            }
+            // Only the INI is ours; url / override_yaml of an existing
+            // template stay as they are.
+            let mut template = store.mihomo_template.clone().unwrap_or_default();
+            template.ini = ini.clone();
+            store.mihomo_template = Some(template);
+            store.settings.mihomo_custom_groups = enabled;
+            Ok(mihomo_groups_view(store))
+        })
+        .map_err(|e| e.to_string())?;
+    crate::app_log::info(
+        "mihomo_config",
+        format!(
+            "custom mihomo groups {}: {} group(s)",
+            if enabled { "on" } else { "off" },
+            view.groups.len()
+        ),
+    );
+    crate::rule_apply::request_restart(app, Vec::new());
+    Ok(view)
+}
+
+/// Download an INI from a plain HTTP(S) URL into the editor (nothing is
+/// saved until the user does). Goes through the running core if any.
+#[tauri::command]
+pub async fn fetch_mihomo_groups_ini(app: AppHandle, url: String) -> Result<String, String> {
+    let parsed = url::Url::parse(url.trim()).map_err(|_| "INI 链接无效".to_string())?;
+    if !["http", "https"].contains(&parsed.scheme())
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err("INI 链接必须是不含账号密码的 HTTP/HTTPS 地址".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        use std::io::Read;
+        let state = app.try_state::<AppState>().ok_or("app state unavailable")?;
+        let mut builder = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(20))
+            .redirects(5);
+        if state.is_core_running() {
+            let port = state
+                .with_store(|store| Ok(store.settings.mixed_port))
+                .map_err(|e| e.to_string())?;
+            let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}"))
+                .map_err(|_| "下载代理配置无效".to_string())?;
+            builder = builder.proxy(proxy);
+        }
+        let response = builder
+            .build()
+            .get(parsed.as_str())
+            .call()
+            .map_err(|_| "INI 下载失败，编辑框内容未变".to_string())?;
+        let mut body = String::new();
+        let reader = response.into_reader();
+        let mut limited = reader.take(crate::config::mihomo_groups::MAX_INI_BYTES as u64 + 1);
+        std::io::Read::read_to_string(&mut limited, &mut body)
+            .map_err(|_| "INI 读取失败".to_string())?;
+        if body.len() > crate::config::mihomo_groups::MAX_INI_BYTES {
+            return Err("INI 模板超过大小限制".into());
+        }
+        Ok(body)
+    })
+    .await
+    .map_err(|e| format!("INI 下载任务失败：{e}"))?
+}
+
 #[tauri::command(async)]
 pub fn set_node_core_override(
     app: AppHandle,
@@ -1175,6 +1326,7 @@ pub async fn generate_singbox_config(
             tls_fragment_xray: settings.tls_fragment_xray,
             direct_ip_strategy: settings.direct_ip_strategy,
             udp_tls_compat: settings.udp_tls_compat,
+            mihomo_template_groups: None,
             // Preview / manual generation: the probe lane is allocated per
             // core start (see `runtime::start_proxy`), never here.
             probe: None,
@@ -1313,6 +1465,7 @@ pub async fn preview_singbox_config(
             tls_fragment_xray: settings.tls_fragment_xray,
             direct_ip_strategy: settings.direct_ip_strategy,
             udp_tls_compat: settings.udp_tls_compat,
+            mihomo_template_groups: None,
             // Preview / manual generation: the probe lane is allocated per
             // core start (see `runtime::start_proxy`), never here.
             probe: None,

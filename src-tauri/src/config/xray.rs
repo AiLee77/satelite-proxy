@@ -1653,6 +1653,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: crate::domain::DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         }
     }
 
@@ -3699,6 +3700,7 @@ mod tests {
             tls_fragment_xray: false,
             direct_ip_strategy: crate::domain::DirectIpStrategy::System,
             udp_tls_compat: false,
+            mihomo_template_groups: None,
         };
 
         // Off (default): no fragment wiring.

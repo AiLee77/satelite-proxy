@@ -19,6 +19,7 @@ import {
 } from "../api";
 import { GlassButton } from "../components/GlassButton";
 import { ServiceStatusModal } from "../components/ServiceStatusModal";
+import { MihomoGroupsCard } from "../components/MihomoGroupsCard";
 import { enableUwpLoopback } from "../api";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { SolidSelect } from "../components/SolidSelect";
@@ -1288,6 +1289,7 @@ export function SettingsPage() {
                 <div className="field-hint muted">{t("services.onDemand")}</div>
               </div>
             </div>
+            <MihomoGroupsCard disabled={customRuntime} />
 
             <div className="card sidecar-card">
               <div className="via-proxy-row">

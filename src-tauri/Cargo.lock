@@ -3339,6 +3339,7 @@ dependencies = [
  "if-addrs",
  "libc",
  "png 0.18.1",
+ "regex",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
