@@ -59,7 +59,7 @@
 | 键盘快捷键 | Ctrl+C / Ctrl+V 复制粘贴分享链接 | [ ] |
 | C5 节点独立选核 | 节点 ⋮ 菜单「使用内核」子项 | [x] 本轮（方案二：并入多核委托，节点卡片 ⋮「使用内核」四项：跟随设置 / sing-box 原生 / Xray / mihomo，`set_node_core_override`；仅 sing-box 主内核 + 多核模式开启时生效，否则菜单显示「多核模式未开启」并在标题上给出说明；原版列表行没有 ⋮，入口在网格视图卡片上） |
 | C6 协议默认内核 | 设置页「内核设置」tab 的多核表增加「默认内核」选择 | [x] 本轮（方案二：多核表即协议默认内核；存量 `protocol_core_defaults` 行（xray/mihomo）与多核表同等作为协议默认，解析顺序 节点选择 → 协议默认 → 多核表 → 原生；`core_type` 含义不变、不换内核重启；表下提示说明节点选择优先与生效条件；masque 等 sing-box 不支持的协议仍需手动指定） |
-| C7 Mihomo 策略组 | 设置页增加 tab 入口（原版 tab 栏样式），页面用原版列表样式 | [ ] **待定**：新增设置页 tab 会改变原版 tab 栏，且二开的模板是整套路由策略（策略组 + rules + rule-providers 取代应用规则），会改变 mihomo 模式下「规则来自应用规则集」的原版语义；需用户在「整套取代」与「只追加自定义策略组、不改规则」之间选择后再做 || C8 Mihomo 模板编辑 | 同上页面内的编辑区 | [ ] **待定**：与 C7 同一决定；字段 `mihomo_template`（url / ini / override_yaml）与 `mihomo_template_subscriptions` 已保留存储 || C9 UWP 回环解除 | 设置页「内核设置」tab 增加按钮 | [x] 本轮（`uwp_loopback.rs`：以本程序提权副本为助手逐个 `CheckNetIsolation LoopbackExempt -a`，一次 UAC，不清已有豁免；仅 Windows 显示入口；未实机点检） |
+| C7 Mihomo 策略组 | 设置页增加 tab 入口（原版 tab 栏样式），页面用原版列表样式 | [x] 本轮（方案二：只追加自定义策略组，不碰 rules / rule-providers，不取代应用规则；入口 = 内核设置 tab 底部「自定义策略组」卡，不新增 tab） |
 | C10 直连 IP 策略 / UDP-TLS 兼容 | 设置页「内核设置」tab 增加开关 | [x] 本轮（「兼容与直连」卡：UDP/TLS 兼容开关 + 直连 IP 策略三档；缺省值即原版行为；mihomo 的「仅 IPv4」以停止解析 IPv6 实现，Xray/sing-box 写各自原生字段；仅单测与 mock，未接真内核） |
 | C11 关闭全部连接 | 流量页「实时连接」tab 工具栏按钮 | [x] 本轮（`close_all_connections`，仅 sing-box/mihomo，Xray 无此接口时按钮不显示为可用） |
 | C12 分组测速 | [原] 原版已含组头测速按钮 | [原] |
