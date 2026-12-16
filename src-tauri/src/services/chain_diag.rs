@@ -165,7 +165,7 @@ pub async fn diagnose(
             ChainHop::Node { node_id } => {
                 let n = nodes.iter().find(|n| &n.id == node_id);
                 plan.push(Planned {
-                    label: n.map(|n| n.name.clone()).unwrap_or_else(|| node_id.clone()),
+                    label: n.map(|n| n.name.clone()).unwrap_or_else(|| "—".into()),
                     kind: "node",
                     stale: n.is_none(),
                     solo_tag: n.map(crate::config::outbound_tag),
@@ -180,7 +180,7 @@ pub async fn diagnose(
                 let p = pools.iter().find(|p| &p.id == pool_id);
                 let shared = crate::domain::pool_outbound_tag_for_id(pool_id);
                 plan.push(Planned {
-                    label: p.map(|p| p.name.clone()).unwrap_or_else(|| pool_id.clone()),
+                    label: p.map(|p| p.name.clone()).unwrap_or_else(|| "—".into()),
                     kind: "pool",
                     stale: p.is_none(),
                     // hop[0] pools are client-side entries — their chain

@@ -24,6 +24,10 @@ import {
   deleteChain,
   deletePool,
   setCurrentNode,
+  setChainEnabled,
+  exportChainYaml,
+  getSettings,
+  listSubscriptionNodes,
   diagnoseChain,
   listAllNodes,
   listChainUsage,
@@ -35,6 +39,7 @@ import {
 } from "../api";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
+import { ConfirmModal } from "../components/ConfirmModal";
 import { SolidSelect } from "../components/SolidSelect";
 import { ErrorModal } from "../components/ErrorModal";
 import { useI18n } from "../i18n";
@@ -57,10 +62,10 @@ function hopLabel(
 ): { text: string; stale: boolean } {
   if (hop.kind === "node") {
     const n = nodeById.get(hop.node_id);
-    return n ? { text: n.name, stale: false } : { text: hop.node_id, stale: true };
+    return n ? { text: n.name, stale: false } : { text: "—", stale: true };
   }
   const p = poolById.get(hop.pool_id);
-  return p ? { text: p.name, stale: false } : { text: hop.pool_id, stale: true };
+  return p ? { text: p.name, stale: false } : { text: "—", stale: true };
 }
 
 /** Client-side mirror of a keyword pool's include/exclude name filter —
@@ -123,10 +128,10 @@ function hopCardData(
           protocol: n.protocol,
           latencyMs: n.latency_ms ?? null,
         }
-      : { kind: "node", label: hop.node_id, stale: true };
+      : { kind: "node", label: "—", stale: true };
   }
   const p = poolById.get(hop.pool_id);
-  if (!p) return { kind: "pool", label: hop.pool_id, stale: true };
+  if (!p) return { kind: "pool", label: "—", stale: true };
   if (p.mode.mode === "explicit") {
     const ids = p.mode.node_ids;
     return {
@@ -498,11 +503,13 @@ function PoolRow({
 }
 
 function PoolEditorModal({
+  subscriptionNodes,
   pool,
   nodes,
   onClose,
   onSaved,
 }: {
+  subscriptionNodes: ProxyNode[];
   /** `null` = creating a new pool. */
   pool: NodePool | null;
   nodes: ProxyNode[];
@@ -515,6 +522,7 @@ function PoolEditorModal({
   const [subscriptionId, setSubscriptionId] = useState(
     pool?.mode.mode === "subscription" ? pool.mode.subscription_id : "",
   );
+  const [subset, setSubset] = useState<Set<string>>(new Set());
   const [subscriptions, setSubscriptions] = useState<SubscriptionView[]>([]);
   const [subscriptionsError, setSubscriptionsError] = useState<string | null>(null);
   useEffect(() => {
@@ -573,6 +581,7 @@ function PoolEditorModal({
         ? { mode: "explicit", node_ids: Array.from(nodeIds) }
         : mode === "keyword"
           ? { mode: "keyword", include: parseKeywords(include), exclude: parseKeywords(exclude) }
+          : subset.size ? { mode: "explicit", node_ids: Array.from(subset) }
           : { mode: "subscription", subscription_id: subscriptionId };
     if (poolMode.mode === "explicit" && poolMode.node_ids.length === 0) {
       setError(t("chain.needPoolNodes"));
@@ -639,11 +648,27 @@ function PoolEditorModal({
               <span>{t("chain.poolSubscription")}</span>
               <SolidSelect
                 value={subscriptionId}
-                onChange={setSubscriptionId}
+                onChange={(id) => { setSubscriptionId(id); setSubset(new Set()); }}
                 aria-label={t("chain.poolSubscription")}
-                placeholder={subscriptionId || t("chain.poolSubscriptionPlaceholder")}
+                placeholder={t("chain.poolSubscriptionPlaceholder")}
                 options={subscriptions.map(({ id, name }) => ({ value: id, label: name }))}
               />
+              {subscriptionId && <div className="chain-pool-node-list">
+                <label className="chain-pool-node-item">
+                  <input type="checkbox" checked={!subset.size} onChange={() => setSubset(new Set())} />
+                  {t("chain.fullSub")}
+                </label>
+                {subscriptionNodes.filter(n => n.subscription_id === subscriptionId).map(n => (
+                  <label key={n.id} className="chain-pool-node-item">
+                    <input type="checkbox" checked={subset.has(n.id)} onChange={() => setSubset(prev => {
+                      const next = new Set(prev);
+                      if (next.has(n.id)) next.delete(n.id); else next.add(n.id);
+                      return next;
+                    })} />
+                    {n.name}
+                  </label>
+                ))}
+              </div>}
               {subscriptionsError && <p role="alert">{subscriptionsError}</p>}
             </div>
           ) : mode === "explicit" ? (
@@ -780,7 +805,7 @@ function ChainFlowEditor({
   const candidateNodes = useMemo(() => {
     const q = candidateQuery.trim().toLowerCase();
     if (!q) return nodes;
-    return nodes.filter((n) => n.name.toLowerCase().includes(q));
+    return nodes.filter((n) => `${n.name} ${n.subscription_name ?? ""}`.toLowerCase().includes(q));
   }, [nodes, candidateQuery]);
   const candidatePools = useMemo(() => {
     const q = candidateQuery.trim().toLowerCase();
@@ -1120,9 +1145,9 @@ function ChainFlowEditor({
                         onCandidatePointerDown(e, { kind: "node", node_id: n.id }, n.name)
                       }
                       className="chain-candidate-item"
-                      title={t("chain.dragHint")}
+                      title={`${n.name} · ${n.subscription_name ?? ""}\n${t("chain.dragHint")}`}
                     >
-                      {n.name}
+                      {n.name}{n.subscription_name && ` · ${n.subscription_name}`}
                     </div>
                   ))
                 : candidatePools.map((p) => (
@@ -1522,6 +1547,9 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
   const { t } = useI18n();
   const [pools, setPools] = useState<NodePool[]>([]);
   const [chains, setChains] = useState<ProxyChain[]>([]);
+  const [current, setCurrent] = useState<string | null>(null);
+  const [activeNodes, setActiveNodes] = useState<ProxyNode[]>([]);
+  const [disabledSubs, setDisabledSubs] = useState(new Set<string>());
   const [nodes, setNodes] = useState<ProxyNode[]>([]);
   /** Rule-set names referencing each chain (deletion-risk hint). */
   const [chainUsage, setChainUsage] = useState<Record<string, string[]>>({});
@@ -1530,6 +1558,7 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
 
   const [poolEditor, setPoolEditor] = useState<{ pool: NodePool | null } | null>(null);
   const [chainEditor, setChainEditor] = useState<{ chain: ProxyChain | null } | null>(null);
+  const [exportId, setExportId] = useState<string | null>(null);
   const [diagFor, setDiagFor] = useState<ProxyChain | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<
     { kind: "pool" | "chain"; id: string; name: string } | null
@@ -1568,18 +1597,48 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
     return counts;
   }, [chains]);
 
+  async function act(c: ProxyChain, action: "toggle" | "copy" | "use" | "diag") {
+    setError(null);
+    try {
+      if (action === "toggle") await setChainEnabled(c.id, c.enabled === false);
+      else if (action === "copy") {
+        let index = 2;
+        while (chains.some(other => other.name === `${c.name.slice(0, 56)} (${index})`)) index++;
+        await createChain(`${c.name.slice(0, 56)} (${index})`, c.hops, true);
+      } else {
+        const inactive = (id: string) => disabledSubs.has(nodeById.get(id)?.subscription_id ?? "");
+        const missing = c.hops.some(h => {
+          if (h.kind === "node") return inactive(h.node_id);
+          const mode = poolById.get(h.pool_id)?.mode;
+          return mode?.mode === "subscription" ? disabledSubs.has(mode.subscription_id)
+            : mode?.mode === "explicit" && mode.node_ids.every(inactive);
+        });
+        if (missing) throw new Error(t("chain.needsMix"));
+        if (action === "diag") { setDiagFor(c); return; }
+        await setCurrentNode(`chain:${c.id}`);
+        setCurrent(`chain:${c.id}`);
+        return;
+      }
+      await reload();
+    } catch (e) { setError(String(e)); }
+  }
+
   const reload = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [p, c, n, usage] = await Promise.all([
-        listPools(),
-        listChains(),
-        listAllNodes(),
-        listChainUsage(),
+      const [p, c, active, usage, profiles, settings] = await Promise.all([
+        listPools(), listChains(), listAllNodes(), listChainUsage(), listSubscriptions(), getSettings(),
       ]);
+      const sources = profiles.filter(s => !s.custom_kind && s.source_kind !== "custom");
+      const entries = await Promise.all(sources.map(async s =>
+        (await listSubscriptionNodes(s.id) ?? []).map(n => ({ ...n, subscription_id: s.id, subscription_name: s.name }))));
+      setCurrent(settings.current_node_id ?? null);
+      setDisabledSubs(new Set(sources.filter(s => !s.enabled).map(s => s.id)));
+      const n = Array.from(new Map([...entries.flat(), ...active].map(node => [node.id, node])).values());
       setPools(p);
       setChains(c);
+      setActiveNodes(active);
       setNodes(n);
       setChainUsage(usage);
     } catch (err) {
@@ -1637,7 +1696,7 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
               <PoolRow
                 key={p.id}
                 pool={p}
-                nodes={nodes}
+                nodes={activeNodes}
                 usedByChains={poolChainCount.get(p.id) ?? 0}
                 flipUp={i >= Math.ceil(pools.length / 2)}
                 openMenuId={menuId}
@@ -1675,32 +1734,23 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
                       <span className="chain-row-meta">
                         {t("chain.hopsCount", { n: c.hops.length })}
                       </span>
-                      {usageNames.length > 0 ? (
-                        <span className="chain-card-usage" title={usageNames.join(" · ")}>
-                          {t("chain.usedByRuleSets", { n: usageNames.length })}
-                        </span>
-                      ) : (
-                        <span className="chain-card-usage none">{t("chain.notUsedByRules")}</span>
-                      )}
+                      <span className="chain-card-usage" title={usageNames.join(" · ")}>
+                        {c.enabled === false ? t("chain.off") : current === `chain:${c.id}` ? t("chain.inUse") : t("chain.on")}
+                      </span>
                       <RowMenu
                         id={`chain-${c.id}`}
                         openId={menuId}
                         setOpenId={setMenuId}
                         flipUp={i >= Math.ceil(chains.length / 2)}
                         items={[
-                          { key: "diag", label: t("chain.diag"), onClick: () => setDiagFor(c) },
-                          {
-                            key: "use",
-                            label: t("chain.use"),
-                            // Route everything through this chain now (the
-                            // chain becomes the current "node", `chain:<id>`).
-                            onClick: () => {
-                              setError(null);
-                              setCurrentNode(`chain:${c.id}`).catch((e) =>
-                                setError(typeof e === "string" ? e : String(e)),
-                              );
-                            },
-                          },
+                          ...(c.enabled === false ? [] : [
+                            { key: "diag", label: t("chain.diag"), onClick: () => void act(c, "diag") },
+                            { key: "use", label: t("chain.use"), onClick: () => void act(c, "use") },
+                          ]),
+                          { key: "toggle", label: t(c.enabled === false ? "chain.turnOn" : "chain.turnOff"), onClick: () => void act(c, "toggle") },
+                          { key: "copy", label: t("chain.clone"), onClick: () => void act(c, "copy") },
+                          { key: "text", label: t("chain.copyText"), onClick: () => void navigator.clipboard.writeText(c.hops.map(h => hopLabel(h, nodeById, poolById).text).join(" → ")).catch(e => setError(String(e))) },
+                          { key: "yaml", label: t("chain.copyYaml"), onClick: () => setExportId(c.id) },
                           {
                             key: "edit",
                             label: t("common.edit"),
@@ -1767,7 +1817,8 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
       {poolEditor && (
         <PoolEditorModal
           pool={poolEditor.pool}
-          nodes={nodes}
+          nodes={activeNodes}
+          subscriptionNodes={nodes}
           onClose={() => setPoolEditor(null)}
           onSaved={() => {
             setPoolEditor(null);
@@ -1788,6 +1839,10 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
         />
       )}
       {diagFor && <ChainDiagModal chain={diagFor} onClose={() => setDiagFor(null)} />}
+      {exportId && <ConfirmModal title={t("chain.copyYaml")} message={t("chain.copyWarning")} confirmLabel={t("chain.copyYaml")} onClose={() => setExportId(null)} onConfirm={() => {
+        setExportId(null);
+        void exportChainYaml(exportId).then(text => navigator.clipboard.writeText(text)).catch(e => setError(String(e)));
+      }} />}
       {confirmDelete && (
         <div className="modal-backdrop">
           <div className="modal">

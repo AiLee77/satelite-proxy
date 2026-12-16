@@ -1,3 +1,4 @@
+import { confirmAction } from "../confirmAction";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
@@ -74,7 +75,7 @@ const CUSTOM_BLOCKED_TABS = new Set([
 /** Repository link shown in the bottom-right corner of the settings page. */
 const PROJECT_URL = "https://github.com/zn0wii/satelite-proxy/";
 /** Always-latest app release page, opened from the version tab. */
-const RELEASES_URL = "https://github.com/zn0wii/satelite-proxy/releases/latest";
+const RELEASES_URL = "https://github.com/AiLee77/satelite-proxy/releases/latest";
 
 // Session-level memory of the latest MANUAL core update check. The network
 // check fires only on the per-core "检查" button (2026-09: it used to fire
@@ -697,7 +698,7 @@ export function SettingsPage() {
   async function onRestoreCore(kind: CoreKind) {
     const info = cores[kind];
     if (info?.bundled_version) {
-      if (!confirm(t("settings.coreRestoreConfirm", { v: info.bundled_version }))) return;
+      if (!(await confirmAction(t("settings.coreRestoreConfirm", { v: info.bundled_version })))) return;
       setCoreError(null);
       beginCoreDownload(kind, false, info.bundled_version);
       try {
@@ -713,7 +714,7 @@ export function SettingsPage() {
     }
     const factory = info?.factory_version;
     if (!factory) return;
-    if (!confirm(t("settings.coreRestoreDlConfirm", { v: factory }))) return;
+    if (!(await confirmAction(t("settings.coreRestoreDlConfirm", { v: factory })))) return;
     const ok = await onDownloadCore(kind, factory);
     // Mirror the bundled path: when this kind is the running active core,
     // restart so the factory binary takes effect immediately (a plain
@@ -804,7 +805,7 @@ export function SettingsPage() {
 
         <div className="kernel-card-ver">
           <span className="stat-label">{t("settings.coreCurrent")}</span>
-          <span className="kernel-version mono">
+          <span className="kernel-version mono" title={info?.installed_at ? t("settings.coreFileTime", { time: new Date(info.installed_at * 1000).toLocaleString() }) : undefined}>
             {info?.version ?? "—"}
             {info?.source === "downloaded" ? (
               <span className="pill">{t("settings.coreUser")}</span>
@@ -981,6 +982,7 @@ export function SettingsPage() {
       cores: ["mihomo"],
       autoDisabled: true,
     },
+    { value: "sudoku", label: "SudoKu", cores: ["mihomo"], autoDisabled: true },
     {
       value: "unknown",
       label: "OpenVPN*",

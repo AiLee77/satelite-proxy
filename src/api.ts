@@ -263,8 +263,8 @@ export function reorderNodes(ids: string[]) {
 }
 
 /** Hide several nodes at once; the batch is validated before any change. */
-export function deleteNodes(ids: string[]) {
-  return invoke<number>("delete_nodes", { ids });
+export function deleteNodes(ids: string[], timeoutOnly = false) {
+  return invoke<number>("delete_nodes", { ids, timeoutOnly });
 }
 
 /** Nodes hidden by deleteNode, optionally limited to one subscription. */
@@ -1054,6 +1054,14 @@ export function updatePool(id: string, name: string, mode: PoolMode) {
 
 export function deletePool(id: string) {
   return invoke<void>("delete_pool", { id });
+}
+
+export function exportChainYaml(id: string) {
+  return invoke<string>("export_chain_mihomo_yaml", { id });
+}
+
+export function setChainEnabled(id: string, enabled: boolean) {
+  return invoke<void>("set_chain_enabled", { id, enabled });
 }
 
 export function listChains() {

@@ -258,11 +258,38 @@ pub fn resolve_core_bin(
     resource_dir: Option<&Path>,
     kind: CoreKind,
 ) -> (Option<PathBuf>, CoreSource) {
+    resolve_core_bin_with_bundled(app_data_dir, kind, || find_bundled_core(resource_dir, kind))
+}
+
+fn resolve_core_bin_with_bundled(
+    app_data_dir: &Path,
+    kind: CoreKind,
+    find_bundled: impl FnOnce() -> Option<PathBuf>,
+) -> (Option<PathBuf>, CoreSource) {
+    // The installer never takes runtime/store locks, so this cannot invert
+    // their lock order. Do not stage a bundled core into a swap's brief gap.
+    let Ok(_install_guard) = super::update::lock_resolution(kind) else {
+        return (None, CoreSource::Missing);
+    };
     let downloaded = core_bin_path(app_data_dir, kind);
+    let previous = super::download::previous_core_path(kind, &downloaded);
+    if !downloaded.exists() && previous.is_file() {
+        if let Err(error) = super::update::rename_file(&previous, &downloaded) {
+            crate::app_log::warn(
+                "core",
+                format!(
+                    "recover {} -> {}: {error}",
+                    previous.display(),
+                    downloaded.display()
+                ),
+            );
+            return (None, CoreSource::Missing);
+        }
+    }
     if downloaded.is_file() {
         return (Some(downloaded), CoreSource::Downloaded);
     }
-    if let Some(bundled) = find_bundled_core(resource_dir, kind) {
+    if let Some(bundled) = find_bundled() {
         match stage_bundled_core(app_data_dir, &bundled, kind) {
             Ok(staged) => return (Some(staged), CoreSource::Bundled),
             Err(_) => {
@@ -294,22 +321,16 @@ pub fn inspect_core_bin(
     }
 }
 
-/// Remove a user-downloaded core so resolution falls back to the bundled
-/// copy ("restore factory core"). The bundled binary is verified to exist
-/// up front — the downloaded one is never dropped without a replacement.
-/// The next start stages the bundled binary back into `bin/` via the
-/// regular first-run path (`resolve_core_bin` → `stage_bundled_core`).
-///
-/// A running Windows core holds its image locked against deletion (but not
-/// against rename): when the direct delete fails, the binary is renamed
-/// aside (`<stem>.previous.exe`, same convention as download swaps) so
-/// `inspect_core_bin` reports the bundled copy immediately; the running
-/// process keeps executing the renamed image until its next (re)start.
+/// Remove the user-downloaded copy so the next resolution stages the bundled
+/// factory core. The bundled copy is checked first, so this never removes the
+/// only usable core. Retired files use unique recovery paths, distinct from
+/// installation rollback's `.previous`, so resolution never undoes a reset.
 pub fn reset_core_to_bundled(
     app_data_dir: &Path,
     resource_dir: Option<&Path>,
     kind: CoreKind,
 ) -> AppResult<()> {
+    let _install_guard = super::update::lock_install(kind)?;
     if find_bundled_core(resource_dir, kind).is_none() {
         return Err(AppError::Core(format!(
             "no bundled {} in this installation",
@@ -317,21 +338,12 @@ pub fn reset_core_to_bundled(
         )));
     }
     let dest = core_bin_path(app_data_dir, kind);
-    if dest.is_file() {
-        if std::fs::remove_file(&dest).is_err() {
-            let previous = super::download::previous_core_path(kind, &dest);
-            let _ = std::fs::remove_file(&previous);
-            std::fs::rename(&dest, &previous).map_err(|e| {
-                AppError::Core(format!(
-                    "retire downloaded {} binary: {e}",
-                    kind.display_name()
-                ))
-            })?;
-        }
+    let previous = super::download::previous_core_path(kind, &dest);
+    super::update::preserve_previous(&previous)?;
+    if dest.is_file() && super::update::remove_file(&dest).is_err() {
+        super::update::preserve_previous(&dest)?;
     }
-    // The version file belongs to the downloaded install; the bundled source
-    // reads its own copy next to the resource binary.
-    let _ = std::fs::remove_file(version_file_path(app_data_dir, kind));
+    super::update::remove_file(&version_file_path(app_data_dir, kind))?;
     Ok(())
 }
 
@@ -429,9 +441,9 @@ pub fn normalize_version(v: &str) -> String {
 pub fn write_version_file(app_data_dir: &Path, kind: CoreKind, version: &str) -> AppResult<()> {
     let dir = core_dir(app_data_dir);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(
-        version_file_path(app_data_dir, kind),
-        normalize_version(version),
+    super::update::write_version_atomically(
+        &version_file_path(app_data_dir, kind),
+        &normalize_version(version),
     )?;
     Ok(())
 }
@@ -544,7 +556,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_retires_downloaded_core_and_falls_back_to_bundled() {
+    fn reset_removes_downloaded_core_and_version_file() {
         let root = std::env::temp_dir().join(format!(
             "satelite-core-reset-{}-{}",
             std::process::id(),
@@ -563,38 +575,33 @@ mod tests {
             b"bundled",
         )
         .expect("write bundled core");
-        std::fs::create_dir_all(core_dir(&app_data)).expect("create bin dir");
-        std::fs::write(
-            core_bin_path(&app_data, CoreKind::SingBox),
-            b"user download",
-        )
-        .expect("write downloaded core");
+        std::fs::create_dir_all(core_dir(&app_data)).expect("create app bin dir");
+        std::fs::write(core_bin_path(&app_data, CoreKind::SingBox), b"downloaded")
+            .expect("write downloaded core");
         write_version_file(&app_data, CoreKind::SingBox, "1.14.0").expect("write version");
+        let previous = super::super::download::previous_core_path(
+            CoreKind::SingBox,
+            &core_bin_path(&app_data, CoreKind::SingBox),
+        );
+        std::fs::write(&previous, b"previous interrupted update").expect("write previous core");
 
-        // Reset → downloaded binary + its version file are gone; inspection
-        // reports the bundled copy, and resolution stages it back on next use.
-        // (The no-bundled guard branch is untestable here: the dev source
-        // tree itself is a bundled candidate and carries the real binary.)
-        reset_core_to_bundled(&app_data, Some(&resources), CoreKind::SingBox).expect("reset");
+        reset_core_to_bundled(&app_data, Some(&resources), CoreKind::SingBox)
+            .expect("reset bundled core");
         let (path, source) = inspect_core_bin(&app_data, Some(&resources), CoreKind::SingBox);
-        assert_eq!(source, CoreSource::Bundled);
         assert!(path.is_some());
+        assert_eq!(source, CoreSource::Bundled);
         assert!(!core_bin_path(&app_data, CoreKind::SingBox).exists());
         assert!(!version_file_path(&app_data, CoreKind::SingBox).exists());
-        let (staged, source) = resolve_core_bin(&app_data, Some(&resources), CoreKind::SingBox);
-        assert_eq!(source, CoreSource::Bundled);
-        assert_eq!(staged, Some(core_bin_path(&app_data, CoreKind::SingBox)));
-
-        // Resetting again retires the staged copy too — the data-dir binary
-        // always loses — but resolution just re-stages it, so the core stays
-        // usable either way.
-        reset_core_to_bundled(&app_data, Some(&resources), CoreKind::SingBox)
-            .expect("reset already-bundled");
-        assert!(!core_bin_path(&app_data, CoreKind::SingBox).exists());
-        let (staged, source) = resolve_core_bin(&app_data, Some(&resources), CoreKind::SingBox);
-        assert_eq!(source, CoreSource::Bundled);
-        assert!(staged.is_some());
-
+        assert!(!previous.exists());
+        // Supply the fixture explicitly: normal dev discovery intentionally
+        // prefers the repository's real bundled executable over resources.
+        let (resolved, _) = resolve_core_bin_with_bundled(&app_data, CoreKind::SingBox, || {
+            Some(bundled_dir.join(CoreKind::SingBox.binary_name()))
+        });
+        assert!(
+            std::fs::read(resolved.unwrap()).unwrap() == b"bundled",
+            "reset resolution must stage the fixture, not restore the retired core"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -47,7 +47,7 @@ import { useRulesetDragSort } from "../hooks/useRulesetDragSort";
 import { useVirtualRange } from "../hooks/useVirtualRange";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { filterCustomNodes, applyCustomLatency, sortNodes, type CustomLatencyMap } from "../customNodes";
-import { createLatencyResultBuffer } from "../latencyStream";
+import { applyProbe, createLatencyResultBuffer, explicitTimeout } from "../latencyStream";
 import type { AutoSelectMode, ProxyChain, ProxyNode, SortMode, ViewMode } from "../types";
 
 const VIRTUALIZE_AFTER = 200;
@@ -188,12 +188,14 @@ function flashRow(el: HTMLElement) {
 function LatencyDisplay({
   ms,
   latencyAt,
+  failure,
   testing,
   unsupported,
   unsupportedLabel,
 }: {
   ms?: number | null;
   latencyAt?: number | null;
+  failure?: string | null;
   testing: boolean;
   unsupported?: boolean;
   /** Overrides the default "start core" note — e.g. after a ping test the
@@ -217,7 +219,7 @@ function LatencyDisplay({
   }
   // tested but no value → timeout
   if (latencyAt != null) {
-    return <span className="lat lat-timeout">timeout</span>;
+    return <span className="lat lat-timeout">{failure === "timeout" ? "timeout" : t("nodes.probeFailed")}</span>;
   }
   return <span className="lat lat-none">—</span>;
 }
@@ -270,9 +272,6 @@ export function NodesPage() {
   const [notice, setNotice] = useState<string | null>(null);
 
   const [customRuntime, setCustomRuntime] = useState(false);
-  // Xray has no Clash-style delay API — the "real latency" button would
-  // silently degrade to a plain TCP ping. Gray it out instead (ping stays).
-  const [xrayCore, setXrayCore] = useState(false);
   // Session-only latency results for custom-mode nodes (not persisted backend-side).
   const [customLatency, setCustomLatency] = useState<CustomLatencyMap>(new Map());
   const [testing, setTesting] = useState(false);
@@ -323,8 +322,6 @@ export function NodesPage() {
     [],
   );
 
-  // Core switches from the toolbar ⋯ menu don't remount this page — track
-  // the live core type so the real-latency button's disabled state follows.
   // The same snapshots carry the node in use: smart switch and kernel
   // auto-select move it without this page reloading, so the row marker
   // follows the status rather than the mount-time settings read. A status
@@ -333,7 +330,6 @@ export function NodesPage() {
   useEffect(
     () =>
       onProxySnapshot((status) => {
-        setXrayCore((status.core_type ?? "singbox") === "xray");
         if (!busyId && !switching) setCurrentId(status.current_node_id ?? null);
       }),
     [busyId, switching],
@@ -370,6 +366,7 @@ export function NodesPage() {
           latency_ms: change.latency_ms,
           latency_at: change.latency_at ?? n.latency_at,
           latency_method: change.method,
+          latency_error: change.error,
         };
         // Same live re-sort as the streaming path so latency-sort mode
         // follows the fresh numbers immediately.
@@ -413,7 +410,6 @@ export function NodesPage() {
       }
       const custom = (settings.runtime_source ?? "generated").startsWith("singbox:");
       setCustomRuntime(custom);
-      setXrayCore((settings.core_type ?? "singbox") === "xray");
       setCurrentId(settings.current_node_id ?? null);
       setAutoSelect((settings.auto_select as AutoSelectMode) ?? "off");
       setDelegatedCores(
@@ -499,12 +495,10 @@ export function NodesPage() {
         .filter(
           (n) =>
             !isChainId(n.id) &&
-            n.latency_at != null &&
-            (n.latency_ms == null || n.latency_ms < 0) &&
-            !unsupportedIds.has(n.id),
+            explicitTimeout(n),
         )
         .map((n) => n.id),
-    [nodes, unsupportedIds],
+    [nodes],
   );
   const searchedIds = useMemo(
     () =>
@@ -961,10 +955,6 @@ export function NodesPage() {
 
   async function onTest(kind: "real" | "ping") {
     if (testing || displayed.length === 0) return;
-    // Grayed-out guard: the button is disabled under Xray, but the function
-    // is also reachable from stale renders — refuse instead of degrading to
-    // a silent TCP ping.
-    if (kind === "real" && xrayCore) return;
     // Ids in current display order — the backend launches probes (and
     // streams results back) top to bottom of the list as shown. Custom mode
     // probes the extracted (unsaved) nodes as a whole — ids come from the
@@ -978,7 +968,6 @@ export function NodesPage() {
    *  be addressed by id (the buttons are hidden there). */
   async function onTestGroup(kind: "real" | "ping", group: GroupHeaderItem) {
     if (testing || group.nodes.length === 0) return;
-    if (kind === "real" && xrayCore) return;
     await runBatchTest(
       kind,
       group.nodes.map((n) => n.id),
@@ -1001,14 +990,6 @@ export function NodesPage() {
     const idSet = new Set(ids);
     setTestingIds(idSet);
 
-    // clear prior latency so only spinner shows while testing
-    setNodes((prev) =>
-      prev.map((n) =>
-        idSet.has(n.id)
-          ? { ...n, latency_ms: undefined, latency_at: undefined }
-          : n,
-      ),
-    );
 
     // Per-node streaming: the backend pushes each result over an IPC channel
     // the moment its probe completes; the buffer applies them per animation
@@ -1040,12 +1021,7 @@ export function NodesPage() {
         const next = prev.map((n) => {
           const r = batch.get(n.id);
           if (!r) return n;
-          return {
-            ...n,
-            // null = failed → show timeout; number = success
-            latency_ms: r.latency_ms ?? null,
-            latency_at: r.tested_at,
-          };
+          return applyProbe(n, r);
         });
         // Re-sort in place as results stream in so the latency sort mode
         // moves faster nodes to the top live, not just after reload.
@@ -1097,15 +1073,9 @@ export function NodesPage() {
   // persists the result, same as the batch run.
   async function onTestOne(id: string) {
     if (testing || testingIds.size > 0 || busyId || switching) return;
-    if (xrayCore) return;
     setTestKind("real");
     setError(null);
     setTestingIds(new Set([id]));
-    setNodes((prev) =>
-      prev.map((n) =>
-        n.id === id ? { ...n, latency_ms: undefined, latency_at: undefined } : n,
-      ),
-    );
     try {
       const batch = await testNodesLatency([id], 3000);
       const r = batch.results.find((x) => x.id === id);
@@ -1119,7 +1089,7 @@ export function NodesPage() {
         setNodes((prev) => {
           const next = prev.map((n) =>
             n.id === id
-              ? { ...n, latency_ms: r.latency_ms ?? null, latency_at: r.tested_at }
+              ? applyProbe(n, r)
               : n,
           );
           return sortMode === "latency" ? sortNodes(next, sortMode) : next;
@@ -1196,9 +1166,9 @@ export function NodesPage() {
 
   /** Batch delete (toolbar ⋮): one call, the backend validates the whole
    *  list before changing anything. */
-  async function onDeleteBatch(ids: string[]) {
+  async function onDeleteBatch(ids: string[], timeoutOnly: boolean) {
     try {
-      const n = await deleteNodes(ids);
+      const n = await deleteNodes(ids, timeoutOnly);
       await reload();
       setNotice(t("nodes.deleteBatchDone", { n }));
       window.setTimeout(() => setNotice(null), 2500);
@@ -1325,8 +1295,7 @@ export function NodesPage() {
               type="button"
               role="menuitem"
               className="sub-menu-item"
-              disabled={busy || xrayCore}
-              title={xrayCore ? t("nodes.realLatencyXrayUnsupported") : undefined}
+              disabled={busy}
               onClick={() => {
                 setMenuId(null);
                 void onTestOne(n.id);
@@ -1359,11 +1328,6 @@ export function NodesPage() {
     setTestKind("ping");
     setError(null);
     setTestingIds(new Set([id]));
-    setNodes((prev) =>
-      prev.map((n) =>
-        n.id === id ? { ...n, latency_ms: undefined, latency_at: undefined } : n,
-      ),
-    );
     try {
       const batch = await pingNodesLatency([id], 3000);
       const r = batch.results.find((x) => x.id === id);
@@ -1377,7 +1341,7 @@ export function NodesPage() {
         setNodes((prev) => {
           const next = prev.map((n) =>
             n.id === id
-              ? { ...n, latency_ms: r.latency_ms ?? null, latency_at: r.tested_at }
+              ? applyProbe(n, r)
               : n,
           );
           return sortMode === "latency" ? sortNodes(next, sortMode) : next;
@@ -1406,11 +1370,9 @@ export function NodesPage() {
         <button
           type="button"
           className="node-group-test-btn"
-          disabled={testing || xrayCore}
+          disabled={testing}
           title={
-            xrayCore
-              ? t("nodes.realLatencyXrayUnsupported")
-              : t("nodes.groupTestRealHint")
+              t("nodes.groupTestRealHint")
           }
           aria-label={t("nodes.groupTestRealHint")}
           onClick={(e) => {
@@ -1575,9 +1537,10 @@ export function NodesPage() {
                     <span className="node-list-latency">
                       <LatencyDisplay
                         ms={n.latency_ms}
+                        failure={n.latency_error}
                         latencyAt={n.latency_at}
                         testing={isTesting}
-                        unsupported={unsupportedIds.has(n.id)}
+                        unsupported={n.latency_method === "unsupported" || (!n.latency_method && unsupportedIds.has(n.id))}
                         unsupportedLabel={pingNote}
                       />
                     </span>
@@ -1656,9 +1619,10 @@ export function NodesPage() {
                     <span className="node-card-latency">
                       <LatencyDisplay
                         ms={n.latency_ms}
+                        failure={n.latency_error}
                         latencyAt={n.latency_at}
                         testing={isTesting}
-                        unsupported={unsupportedIds.has(n.id)}
+                        unsupported={n.latency_method === "unsupported" || (!n.latency_method && unsupportedIds.has(n.id))}
                         unsupportedLabel={pingNote}
                       />
                     </span>
@@ -1730,9 +1694,9 @@ export function NodesPage() {
               follow the button color instead of rendering as color emoji. */}
           <GlassButton
             icon="◉"
-            disabled={testing || displayed.length === 0 || xrayCore}
+            disabled={testing || displayed.length === 0}
             onClick={() => void onTest("real")}
-            title={xrayCore ? t("nodes.realLatencyXrayUnsupported") : t("nodes.testRealLatencyHint")}
+            title={t("nodes.testRealLatencyHint")}
           >
             {testing && testKind === "real" ? t("nodes.testing") : t("nodes.testRealLatency")}
           </GlassButton>
@@ -1751,6 +1715,11 @@ export function NodesPage() {
 
           {/* Grouping + view segs glue together on one wrapped row. */}
           <div className="nodes-view-segs">
+            {!customRuntime && !testing && testingIds.size === 0 && timedOutIds.length > 0 && (
+              <GlassButton className="nodes-timeout-action" onClick={() => setBatchTarget({ ids: timedOutIds, kind: "timeout" })}>
+                {t("nodes.deleteTimedOut", { n: timedOutIds.length })}
+              </GlassButton>
+            )}
             <GlassSwitch
               checked={showFavoritesOnly}
               onChange={setShowFavoritesOnly}
@@ -2028,7 +1997,7 @@ export function NodesPage() {
           onConfirm={() => {
             const ids = batchTarget.ids;
             setBatchTarget(null);
-            void onDeleteBatch(ids);
+            void onDeleteBatch(ids, batchTarget.kind === "timeout");
           }}
         />
       )}

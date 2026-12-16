@@ -77,18 +77,40 @@ pub fn list_chain_usage(
 }
 
 #[tauri::command(async)]
+pub fn export_chain_mihomo_yaml(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    state.with_store(|store| {
+        let chain = store.chains.iter().find(|c| c.id == id).ok_or_else(|| crate::error::AppError::NotFound(id.clone()))?;
+        let nodes = chain.hops.iter().filter_map(|hop| match hop {
+            ChainHop::Node { node_id } => store.find_node(node_id).cloned(),
+            _ => None,
+        }).collect::<Vec<_>>();
+        crate::config::build_mihomo_chain_export(&nodes, chain).map(|built| built.yaml)
+    }).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub fn set_chain_enabled(app: AppHandle, state: State<'_, AppState>, id: String, enabled: bool) -> Result<(), String> {
+    state.toggle_chain(&id, enabled).map_err(|e| e.to_string())?;
+    apply_running(&app);
+    Ok(())
+}
+
+#[tauri::command(async)]
 pub fn create_chain(
+    app: AppHandle,
     state: State<'_, AppState>,
     name: String,
     hops: Vec<ChainHop>,
     name_manual: Option<bool>,
 ) -> Result<ProxyChain, String> {
-    state
+    let created = state
         .with_store_mut(|store| {
             let chain = store.create_chain(&name, hops)?;
             store.set_chain_naming(chain, name_manual)
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    apply_running(&app);
+    Ok(created)
 }
 
 #[tauri::command(async)]
@@ -144,6 +166,7 @@ pub async fn diagnose_chain(
         })
         .map_err(|e| e.to_string())?;
     let chain = chain.ok_or_else(|| "链路不存在".to_string())?;
+    if !chain.enabled { return Err("请先启用该链路".into()); }
     if core_kind != crate::core::CoreKind::SingBox {
         return Err("链路诊断仅在 sing-box 内核下可用（其余内核不支持代理链）".into());
     }

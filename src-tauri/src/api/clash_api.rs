@@ -226,7 +226,10 @@ impl ClashApi {
             .set("Authorization", &auth(&self.secret))
             .timeout(Duration::from_millis(timeout_ms.saturating_add(1000)))
             .call()
-            .map_err(map_ureq)?;
+            .map_err(|error| match error {
+                ureq::Error::Status(504, _) => AppError::Core("timeout".into()),
+                other => map_ureq(other),
+            })?;
         if !(200..300).contains(&resp.status()) {
             return Err(AppError::Core(format!("delay status {}", resp.status())));
         }

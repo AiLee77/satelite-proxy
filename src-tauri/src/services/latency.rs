@@ -474,7 +474,10 @@ async fn probe_clash(
         // warm request, one call is the whole measurement.
         Some(UnifiedDelay::Core) => tokio::task::spawn_blocking(move || {
             api.delay(&tag, &probe_url, timeout_ms)
-                .map_err(|error| error.to_string())
+                .map_err(|error| match error {
+                    crate::error::AppError::Core(reason) if reason == "timeout" => reason,
+                    other => other.to_string(),
+                })
         })
         .await
         .unwrap_or_else(|e| Err(format!("join: {e}"))),
@@ -550,6 +553,7 @@ async fn probe_tcp(
             let remaining = deadline.saturating_duration_since(Instant::now());
             match timeout(remaining, TcpStream::connect(addr.as_str())).await {
                 Ok(Ok(stream)) => Ok(stream),
+                Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => Err("timeout".into()),
                 Ok(Err(e)) => Err(e.to_string()),
                 Err(_) => Err("timeout".into()),
             }
@@ -601,6 +605,7 @@ async fn connect_each(
         let attempt = TcpStream::connect(SocketAddr::new(*address, port));
         match timeout(share, attempt).await {
             Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => last = "timeout".into(),
             Ok(Err(e)) => last = e.to_string(),
             Err(_) => last = "timeout".into(),
         }

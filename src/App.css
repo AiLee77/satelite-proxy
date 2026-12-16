@@ -2113,9 +2113,30 @@ button {
 
 /* Grouping seg + view seg always share one wrapped row (never split). */
 .nodes-view-segs {
+  position: relative;
   display: flex;
   gap: 0.5rem;
 }
+
+.nodes-view-segs .nodes-timeout-action {
+  position: absolute;
+  right: calc(100% + .5rem);
+  top: 50%;
+  transform: translateY(-50%);
+  white-space: nowrap;
+  color: var(--danger);
+}
+
+.instrument.exit-summary .instrument-value,
+.instrument.exit-summary .kv-v {
+  min-width: 0;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.instrument.exit-summary .instrument-value { font-size: 1.05rem; }
+.instrument.exit-summary .instrument-head { justify-content: space-between; }
+.instrument.exit-summary .instrument-head small { font-size: 11px; }
 
 /* Collapse-all / expand-all pair next to the group seg — always present,
    dims when grouping is off instead of disappearing (avoids layout shift). */
@@ -3263,9 +3284,11 @@ button.node-card:disabled,
 }
 
 .ruleset-list.rules-route-list {
-  max-height: none;
-  overflow: visible;
+  max-height: calc(100vh - 160px);
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
 }
+.rules-route-list > * { flex-shrink: 0; }
 
 .ruleset-list-actions {
   display: flex;

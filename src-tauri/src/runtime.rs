@@ -2637,6 +2637,7 @@ pub(crate) fn compute_sidecar_plan(
     // direction gets confusing to reason about and to diagnose.
     let chain_node_ids: std::collections::HashSet<&str> = chains
         .iter()
+        .filter(|c| c.enabled)
         .flat_map(|c| c.hops.iter())
         .filter_map(|h| match h {
             ChainHop::Node { node_id } => Some(node_id.as_str()),

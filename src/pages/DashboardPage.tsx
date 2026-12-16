@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { getVersion } from "@tauri-apps/api/app";
 import {
   checkExitIp,
+  checkIpMetadata,
   getCoreInfo,
   getLanIp,
   getProxyStatus,
@@ -34,7 +35,7 @@ import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { isZoomSettling } from "../hooks/viewportScale";
 import { useI18n } from "../i18n";
 import { ErrorModal } from "../components/ErrorModal";
-import { IpDetailModal } from "../components/IpDetailModal";
+import { IpDetailModal, QUALITY_KEYS, TYPE_KEYS } from "../components/IpDetailModal";
 import { chainIdOf, isChainId } from "../chainNode";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
@@ -269,7 +270,8 @@ export function DashboardPage({
    *  version stamps each probe so a slow stale answer can never overwrite
    *  a newer one (races auto + click triggers). */
   const [exitIp, setExitIp] = useState<ExitIpInfo | null>(null);
-  // Exit-IP details dialog (click the IP value; queried on open only).
+  const [meta, setMeta] = useState<Awaited<ReturnType<typeof checkIpMetadata>> | null>(null);
+  const [lookupFailed, setLookupFailed] = useState(false);
   const [ipDetail, setIpDetail] = useState<string | null>(null);
   const [exitIpProbing, setExitIpProbing] = useState(false);
   const exitIpVersionRef = useRef(0);
@@ -493,19 +495,22 @@ function coreDisplayName(kind: string | null | undefined): string {
       .catch(() => undefined);
   }, 1000);
 
-  // Auto-probe the exit IP once the first status wave lands (page mount),
-  // then again whenever the running edge flips (start/stop changes whether
-  // the probe goes through the core) or the selected node changes (likely
-  // new exit). Latency re-probes on the same edges but only while running —
-  // a stopped core would answer with a direct TCP ping and clobber the last
-  // real through-proxy reading. Deduped by ref key; overlapping probes are
-  // version-stamped away inside onProbeExitIp.
+  // Status polling may invalidate a snapshot but must never initiate an IP lookup.
   const autoProbeKey = `${proxy?.running ?? false}:${currentNodeId ?? ""}`;
   useEffect(() => {
     if (!statusReady) return;
     if (autoProbeKeyRef.current === autoProbeKey) return;
+    const initial = autoProbeKeyRef.current === null;
     autoProbeKeyRef.current = autoProbeKey;
-    void onProbeExitIp();
+    if (initial) void onProbeExitIp();
+    else {
+      exitIpVersionRef.current++;
+      setIpDetail(null);
+      setExitIp(null);
+      setMeta(null);
+      setLookupFailed(false);
+      setExitIpProbing(false);
+    }
     if (proxy?.running) void onProbeLatency();
   }, [autoProbeKey, statusReady]);
 
@@ -830,12 +835,21 @@ function coreDisplayName(kind: string | null | undefined): string {
    *  answer from an abandoned probe is dropped via the version stamp. */
   async function onProbeExitIp() {
     const version = ++exitIpVersionRef.current;
+    setIpDetail(null);
     setExitIpProbing(true);
+    setLookupFailed(false);
+    setExitIp(null);
+    setMeta(null);
     try {
       const info = await checkExitIp();
-      if (version === exitIpVersionRef.current) setExitIp(info);
+      if (version !== exitIpVersionRef.current) return;
+      if (!info?.ip) throw new Error();
+      setExitIp(info);
+      const result = await checkIpMetadata(info.ip);
+      if (!result || result.ip !== info.ip) throw new Error();
+      if (version === exitIpVersionRef.current) setMeta(result);
     } catch {
-      if (version === exitIpVersionRef.current) setExitIp(null);
+      if (version === exitIpVersionRef.current) setLookupFailed(true);
     } finally {
       if (version === exitIpVersionRef.current) setExitIpProbing(false);
     }
@@ -867,6 +881,12 @@ function coreDisplayName(kind: string | null | undefined): string {
   const customRuntime = proxy?.runtime_source === "singbox";
   const canStart =
     customRuntime || nodeCount > 0 || (!!currentNodeId && statusReady);
+  const organization = [...new Set([meta?.asn, meta?.organization, meta?.isp].filter(Boolean))].join(" · ");
+  const quality = meta ? [
+    t(TYPE_KEYS[meta.networkType as keyof typeof TYPE_KEYS] ?? "dashboard.ipType.unknown"),
+    t(QUALITY_KEYS[meta.ipQuality as keyof typeof QUALITY_KEYS] ?? "dashboard.ipQuality.unknown"),
+    meta.riskScore == null ? null : `${t("dashboard.ipDetailRisk")} ${meta.riskScore}`,
+  ].filter(Boolean).join(" · ") : "";
   const mixedPort = proxy?.mixed_port ?? settingsPorts.mixed;
   // A generated-config start moves off a busy configured port (see
   // core::ports); tell the user why the running port differs from settings.
@@ -1102,7 +1122,7 @@ function coreDisplayName(kind: string | null | undefined): string {
   return (
     <div className="page dashboard-page">
       {toast && <div className="toast">{toast}</div>}
-      {ipDetail && <IpDetailModal ip={ipDetail} onClose={() => setIpDetail(null)} />}
+      {ipDetail && meta && ipDetail === meta.ip && <IpDetailModal ip={ipDetail} data={meta} onClose={() => setIpDetail(null)} />}
       {error && (
         <ErrorModal
           message={error}
@@ -1728,7 +1748,8 @@ function coreDisplayName(kind: string | null | undefined): string {
                     ? (e) => {
                         // The card's own click re-probes; this one opens details.
                         e.stopPropagation();
-                        setIpDetail(exitIp.ip);
+                        if (meta) setIpDetail(exitIp.ip);
+                        else void onProbeExitIp();
                       }
                     : undefined
                 }
@@ -1848,54 +1869,30 @@ function coreDisplayName(kind: string | null | undefined): string {
         </article>
 
         <article
-          className="instrument accent-cyan instrument-click"
+          className="instrument accent-cyan instrument-click exit-summary"
           role="button"
           tabIndex={0}
-          title={t("dashboard.copyEnvHint")}
-          onClick={() => void onCopyEnv()}
+          title={[t("common.refresh"), organization, quality, `${t("dashboard.lanIp")} ${lanIp ?? "—"}`, extraListenTooltip].filter(Boolean).join("\n")}
+          onClick={() => void onProbeExitIp()}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              void onCopyEnv();
+              void onProbeExitIp();
             }
           }}
         >
           <header className="instrument-head">
-            <span className="instrument-label">
-              {t("dashboard.cardSystem")}
-            </span>
+            <span className="instrument-label">{t("dashboard.exitIp")} {exitIp?.countryCode && countryDisplayName(exitIp.countryCode, locale)}{exitIp && !exitIp.viaProxy && ` · ${t("dashboard.exitIpDirect")}`}</span>
+            <small className="mono" title={movedMixedPort ? t("dashboard.portMovedHint", { want: movedMixedPort.want, got: movedMixedPort.got }) : extraListenTooltip}>
+              :{mixedPort}{movedMixedPort && ` ${t("dashboard.portMoved")}`}
+            </small>
           </header>
-          <div
-            className={`instrument-value readout mono${extraInbounds.length ? " multi" : ""}`}
-            title={extraInbounds.length ? extraListenTooltip : undefined}
-          >
-            :{mixedPort}
-            {movedMixedPort ? (
-              <span
-                className="sub-type-tag"
-                title={t("dashboard.portMovedHint", {
-                  want: movedMixedPort.want,
-                  got: movedMixedPort.got,
-                })}
-              >
-                {t("dashboard.portMoved")}
-              </span>
-            ) : null}
-            {extraInbounds.map((e) => ` :${e.port}`)}
+          <div className="instrument-value readout mono" title={exitIp?.ip}>
+            {exitIp?.ip ?? (exitIpProbing ? "…" : lookupFailed ? t("dashboard.ipFailed") : t("common.refresh"))}
           </div>
           <div className="instrument-kv mono">
-            <div>
-              <span className="kv-k">{t("dashboard.lanIp")}</span>
-              <span className="kv-v">{lanIp ?? "—"}</span>
-            </div>
-            <div>
-              <span className="kv-k">ENV</span>
-              <span className="kv-v">
-                {envCopied
-                  ? t("dashboard.envCopied")
-                  : t("dashboard.copyEnvHint")}
-              </span>
-            </div>
+            <div><span className="kv-v" title={organization}>{organization || (exitIp && lookupFailed ? t("dashboard.ipFailed") : "—")}</span></div>
+            <div><span className="kv-v" title={quality}>{quality || "—"}</span></div>
           </div>
         </article>
       </section>

@@ -96,12 +96,19 @@ pub async fn import_from_url_with_id(
         .build()
         .map_err(|e| AppError::Fetch(e.to_string()))?;
 
-    let response = client
-        .get(&url)
-        .header(reqwest::header::ACCEPT, "*/*")
-        .send()
-        .await
-        .map_err(|e| {
+    let send = |client: reqwest::Client| client.get(&url).header(reqwest::header::ACCEPT, "*/*").send();
+    let response = match send(client).await {
+        Err(e) if !via_proxy && (e.is_connect() || e.is_timeout()) => {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let fresh = reqwest::Client::builder().no_proxy()
+                .connect_timeout(std::time::Duration::from_secs(6))
+                .timeout(std::time::Duration::from_secs(45))
+                .user_agent(custom_ua.clone().unwrap_or_else(subscription_user_agent))
+                .build().map_err(|err| AppError::Fetch(err.to_string()))?;
+            send(fresh).await
+        }
+        result => result,
+    }.map_err(|e| {
             if via_proxy {
                 AppError::Fetch(format!(
                     "via proxy failed ({e}). 请确认已启动代理核心，且 mixed 端口正确"

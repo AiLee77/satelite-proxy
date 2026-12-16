@@ -1,10 +1,8 @@
-import { useEffect, useState } from "react";
-import { checkIpMetadata } from "../api";
 import type { IpMetadata } from "../types";
 import { useI18n } from "../i18n";
 import { GlassButton } from "./GlassButton";
 
-const TYPE_KEYS = {
+export const TYPE_KEYS = {
   unknown: "dashboard.ipType.unknown",
   isp: "dashboard.ipType.isp",
   datacenter: "dashboard.ipType.datacenter",
@@ -12,41 +10,22 @@ const TYPE_KEYS = {
   mobile: "dashboard.ipType.mobile",
   business: "dashboard.ipType.business",
 } as const;
-const QUALITY_KEYS = {
+export const QUALITY_KEYS = {
   unknown: "dashboard.ipQuality.unknown",
   good: "dashboard.ipQuality.good",
   normal: "dashboard.ipQuality.normal",
   risky: "dashboard.ipQuality.risky",
 } as const;
 
-/** Exit-IP details (Dashboard: click the exit IP value). Queried when the
- *  dialog opens only; the backend caches per address for a while. */
-export function IpDetailModal({ ip, onClose }: { ip: string; onClose: () => void }) {
+/** Reuse the dashboard snapshot without sending another request. */
+export function IpDetailModal({ ip, data, onClose }: { ip: string; data: IpMetadata; onClose: () => void }) {
   const { t } = useI18n();
-  const [data, setData] = useState<IpMetadata | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let alive = true;
-    setError(null);
-    checkIpMetadata(ip)
-      .then((value) => {
-        if (alive) setData(value);
-      })
-      .catch((e) => {
-        if (alive) setError(String(e));
-      });
-    return () => {
-      alive = false;
-    };
-  }, [ip]);
 
   function flag(v: boolean | null | undefined): string {
     return v == null ? "—" : v ? t("dashboard.ipFlagYes") : t("dashboard.ipFlagNo");
   }
 
-  const rows: [string, string][] = data
-    ? [
+  const rows: [string, string][] = [
         [t("dashboard.ipDetailAsn"), data.asn ?? "—"],
         [t("dashboard.ipDetailOrg"), data.organization ?? "—"],
         [t("dashboard.ipDetailIsp"), data.isp ?? "—"],
@@ -58,8 +37,7 @@ export function IpDetailModal({ ip, onClose }: { ip: string; onClose: () => void
         [t("dashboard.ipDetailTor"), flag(data.isTor)],
         [t("dashboard.ipDetailAbuser"), flag(data.isAbuser)],
         [t("dashboard.ipDetailSource"), data.source + (data.riskSource ? " / " + data.riskSource : "")],
-      ]
-    : [];
+      ];
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
@@ -79,11 +57,6 @@ export function IpDetailModal({ ip, onClose }: { ip: string; onClose: () => void
           </button>
         </header>
         <div className="modal-body">
-          {error ? (
-            <p className="confirm-text">{error}</p>
-          ) : !data ? (
-            <p className="confirm-text" aria-busy="true">…</p>
-          ) : (
             <table className="conn-table ip-detail-table">
               <tbody>
                 {rows.map(([k, v]) => (
@@ -94,7 +67,6 @@ export function IpDetailModal({ ip, onClose }: { ip: string; onClose: () => void
                 ))}
               </tbody>
             </table>
-          )}
           <p className="field-hint muted">{t("dashboard.ipDetailHint")}</p>
         </div>
         <footer className="modal-footer">

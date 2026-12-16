@@ -5,6 +5,7 @@ mod rule;
 mod server_dns;
 mod settings;
 mod subscription;
+mod sudoku;
 
 pub use chain::{pool_outbound_tag_for_id, ChainHop, NodePool, PoolMode, ProxyChain};
 pub use dns::*;
@@ -23,3 +24,4 @@ pub use rule::{build_user_rule_preset, USER_RULE_PRESET_SPECS};
 pub use server_dns::{is_ip_literal, parse_dns_server_url, DnsServerSpec, DnsTransport, ServerDns};
 pub use settings::*;
 pub use subscription::*;
+pub use sudoku::*;

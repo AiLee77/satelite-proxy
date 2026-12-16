@@ -17,7 +17,7 @@ export function chainIdOf(id: string): string {
  * real nodes; no favorites, no latency test, no drag sort, no node ⋮ menu.
  */
 export function chainVirtualNodes(chains: ProxyChain[]): ProxyNode[] {
-  return chains.map((c) => ({
+  return chains.filter(c => c.enabled !== false).map((c) => ({
     id: CHAIN_PREFIX + c.id,
     name: c.name,
     protocol: "chain",

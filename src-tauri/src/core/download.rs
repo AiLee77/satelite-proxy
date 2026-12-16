@@ -1,5 +1,6 @@
 //! Download cores from GitHub releases (SagerNet/sing-box, XTLS/Xray-core).
 
+use crate::core::update;
 use crate::core::kind::CoreKind;
 use crate::core::paths::{
     core_bin_path, core_dir, detect_platform, normalize_version, read_version_of_binary,
@@ -307,58 +308,24 @@ fn release_info_from_tag(kind: CoreKind, tag: &str, platform: CorePlatform) -> L
     }
 }
 
-/// Public GitHub release-asset mirror. Used only as a last-resort fallback
-/// when a direct `github.com` download fails outright (e.g. blocked network) —
-/// tried without any proxy, since the point of a mirror is reaching the file
-/// through a path that doesn't need one.
+/// Public GitHub release-asset mirror.
 const GITHUB_ASSET_MIRROR_PREFIX: &str = "https://gh-proxy.com/";
 
-/// Fetch a release asset, retrying through a mirror if the direct request
-/// fails outright (connection/DNS error) or comes back with a non-success
-/// status. The mirror attempt never uses `proxy_url` — the whole point of a
-/// mirror is a path that doesn't depend on the user having a working proxy.
-///
-/// When there's no proxy at all, direct GitHub access is unlikely to work
-/// from mainland China — skip straight to the mirror instead of waiting out
-/// a ~120s connection timeout first.
+/// Try the mirror first, then the official release with the configured proxy.
 async fn fetch_asset_with_mirror_fallback(
     download_url: &str,
     proxy_url: Option<&str>,
 ) -> AppResult<reqwest::Response> {
-    crate::app_log::info(
-        "core",
-        format!(
-            "downloading asset (proxy={}): {download_url}",
-            proxy_url.unwrap_or("none")
-        ),
-    );
-
-    let direct_err = if let Some(proxy_url) = proxy_url {
-        match http_client(Some(proxy_url))?.get(download_url).send().await {
-            Ok(resp) if resp.status().is_success() => return Ok(resp),
-            Ok(resp) => format!("download status {}", resp.status()),
-            Err(e) => format!("download: {e}"),
-        }
-    } else {
-        crate::app_log::info("core", "no proxy configured — going straight to mirror");
-        "no proxy configured".into()
-    };
-
     let mirror_url = format!("{GITHUB_ASSET_MIRROR_PREFIX}{download_url}");
-    crate::app_log::warn(
-        "core",
-        format!("direct download failed ({direct_err}); trying mirror: {mirror_url}"),
-    );
-    match http_client(None)?.get(&mirror_url).send().await {
-        Ok(resp) if resp.status().is_success() => Ok(resp),
-        Ok(resp) => Err(AppError::Core(format!(
-            "{direct_err}; mirror status {}",
-            resp.status()
-        ))),
-        Err(mirror_err) => Err(AppError::Core(format!(
-            "{direct_err}; mirror: {mirror_err}"
-        ))),
-    }
+    let mirror_error = match http_client(None)?.get(&mirror_url).send().await {
+        Ok(resp) if resp.status().is_success() => return Ok(resp),
+        Ok(resp) => format!("mirror status {}", resp.status()),
+        Err(error) => error.to_string(),
+    };
+    crate::app_log::warn("core", "mirror unavailable, retrying official release");
+    http_client(proxy_url)?.get(download_url).send().await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|error| AppError::Core(format!("{mirror_error}; GitHub: {error}")))
 }
 
 fn http_client(proxy_url: Option<&str>) -> AppResult<reqwest::Client> {
@@ -537,21 +504,25 @@ fn install_downloaded_archive(
     info: &LatestReleaseInfo,
     bytes: Vec<u8>,
 ) -> AppResult<CoreDownloadResult> {
+    let _install_guard = update::lock_install(kind)?;
     let bin_dir = core_dir(app_data_dir);
     fs::create_dir_all(&bin_dir)?;
     let archive_path = bin_dir.join(&info.asset_name);
-    {
-        let mut f = File::create(&archive_path)
-            .map_err(|e| AppError::Core(format!("write archive: {e}")))?;
-        f.write_all(&bytes)
-            .map_err(|e| AppError::Core(format!("write archive: {e}")))?;
-    }
 
     let dest = core_bin_path(app_data_dir, kind);
     let staged = staged_core_path(kind, &dest);
     let previous = previous_core_path(kind, &dest);
-    let _ = fs::remove_file(&staged);
     let install_result = (|| {
+        require_recovered_previous(&dest, &previous)?;
+        update::remove_file(&staged).map_err(|error| {
+            AppError::Core(format!("prepare staged core {}: {error}", staged.display()))
+        })?;
+        {
+            let mut f = File::create(&archive_path)
+                .map_err(|e| AppError::Core(format!("write archive: {e}")))?;
+            f.write_all(&bytes)
+                .map_err(|e| AppError::Core(format!("write archive: {e}")))?;
+        }
         if info.asset_name.ends_with(".tar.gz") || info.asset_name.ends_with(".tgz") {
             extract_binary_from_tar_gz(kind, &archive_path, &staged)?;
         } else if info.asset_name.ends_with(".gz") {
@@ -590,14 +561,15 @@ fn install_downloaded_archive(
 
         let had_previous = replace_installed_core(kind, &staged, &dest, &previous)?;
         if let Err(error) = write_version_file(app_data_dir, kind, &actual_version) {
-            let _ = fs::remove_file(&dest);
-            if had_previous {
-                let _ = fs::rename(&previous, &dest);
-            }
-            return Err(error);
+            return Err(rollback_installed_core(
+                &dest,
+                &previous,
+                had_previous,
+                error,
+            ));
         }
         if had_previous {
-            let _ = fs::remove_file(&previous);
+            update::cleanup_file(&previous);
         }
 
         Ok(CoreDownloadResult {
@@ -610,9 +582,9 @@ fn install_downloaded_archive(
         })
     })();
 
-    let _ = fs::remove_file(&archive_path);
+    update::cleanup_file(&archive_path);
     if install_result.is_err() {
-        let _ = fs::remove_file(&staged);
+        update::cleanup_file(&staged);
     }
     install_result
 }
@@ -625,8 +597,6 @@ fn staged_core_path(kind: CoreKind, dest: &Path) -> PathBuf {
     return dest.with_file_name(format!("{stem}.new"));
 }
 
-// pub(crate): `paths::reset_core_to_bundled` reuses the same aside-name
-// convention when retiring a locked (running) downloaded binary.
 pub(crate) fn previous_core_path(kind: CoreKind, dest: &Path) -> PathBuf {
     let stem = kind.binary_name().trim_end_matches(".exe");
     #[cfg(target_os = "windows")]
@@ -645,7 +615,8 @@ fn replace_installed_core(
     dest: &Path,
     previous: &Path,
 ) -> AppResult<bool> {
-    let _ = fs::remove_file(previous);
+    require_recovered_previous(dest, previous)?;
+    update::preserve_previous(previous)?;
 
     // A currently-setuid core (TUN elevation) can only be replaced with
     // authorization; reuse that single authorization to also carry the
@@ -668,16 +639,65 @@ fn replace_installed_core(
     let _ = kind;
     let had_previous = dest.exists();
     if had_previous {
-        fs::rename(dest, previous)
+        update::rename_file(dest, previous)
             .map_err(|error| AppError::Core(format!("stage previous core: {error}")))?;
     }
-    if let Err(error) = fs::rename(staged, dest) {
+    if let Err(error) = update::rename_file(staged, dest) {
         if had_previous {
-            let _ = fs::rename(previous, dest);
+            if let Err(rollback) = update::rename_file(previous, dest) {
+                return Err(AppError::Core(format!(
+                    "activate downloaded core: {error}; rollback failed: {rollback}; recover {} -> {}",
+                    previous.display(), dest.display()
+                )));
+            }
         }
-        return Err(AppError::Core(format!("activate downloaded core: {error}")));
+        return Err(AppError::Core(format!(
+            "activate downloaded core: {error}; 目标文件持续被占用时请稍后重试"
+        )));
     }
     Ok(had_previous)
+}
+
+fn require_recovered_previous(dest: &Path, previous: &Path) -> AppResult<()> {
+    // Do not overwrite dependencies or discard the only old core after a
+    // failed rollback. Require recovery before beginning another transaction.
+    if !dest.exists() && previous.exists() {
+        return Err(AppError::Core(format!(
+            "previous core requires recovery: {} -> {}",
+            previous.display(),
+            dest.display()
+        )));
+    }
+    Ok(())
+}
+
+fn rollback_installed_core(
+    dest: &Path,
+    previous: &Path,
+    had_previous: bool,
+    error: AppError,
+) -> AppError {
+    #[cfg(target_os = "macos")]
+    if had_previous && crate::core::macos_auth::core_has_setuid(dest) {
+        return match crate::core::macos_auth::restore_previous_setuid_core(dest, previous) {
+            Ok(()) => error,
+            Err(rollback) => AppError::Core(format!("{error}; rollback failed: {rollback}")),
+        };
+    }
+    let rollback = update::remove_file(dest).and_then(|()| {
+        if had_previous {
+            update::rename_file(previous, dest)
+        } else {
+            Ok(())
+        }
+    });
+    match rollback {
+        Ok(()) => error,
+        Err(rollback) => AppError::Core(format!(
+            "{error}; rollback failed: {rollback}; installed {}; previous core preserved at {} (present: {had_previous})",
+            dest.display(), previous.display()
+        )),
+    }
 }
 
 /// Binary file names accepted inside a sing-box tar.gz (historical layouts).
@@ -685,6 +705,14 @@ fn tar_binary_matches(kind: CoreKind, name: &str) -> bool {
     let bin = kind.binary_name();
     let base = bin.trim_end_matches(".exe");
     name == bin || name == base
+}
+
+/// Binary file names accepted inside release zips. sing-box and Xray use
+/// their canonical binary names, while Mihomo's official Windows archive
+/// currently contains `mihomo-windows-<arch>.exe` rather than `mihomo.exe`.
+#[cfg(test)]
+fn zip_binary_matches(kind: CoreKind, name: &str) -> bool {
+    zip_binary_match_rank(kind, name).is_some()
 }
 
 fn extract_binary_from_tar_gz(kind: CoreKind, archive: &Path, dest: &Path) -> AppResult<()> {
@@ -820,15 +848,17 @@ fn extract_from_zip(kind: CoreKind, archive: &Path, dest: &Path, bin_dir: &Path)
             .map(|m| m.len() != entry.size())
             .unwrap_or(true);
         if needs_copy {
-            let mut out = File::create(&target)
-                .map_err(|e| AppError::Core(format!("create {file_name}: {e}")))?;
-            io::copy(&mut entry, &mut out)
+            update::write_atomically(&target, |out| io::copy(&mut entry, out).map(|_| ()))
                 .map_err(|e| AppError::Core(format!("extract {file_name}: {e}")))?;
         }
     }
 
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "update_tests.rs"]
+mod update_tests;
 
 #[cfg(test)]
 mod tests {
@@ -860,6 +890,25 @@ mod tests {
     fn mihomo_asset_suffix_matches_singbox_short_form() {
         let p = detect_platform().expect("platform");
         assert_eq!(p.mihomo_asset_suffix, p.asset_suffix);
+    }
+
+    #[test]
+    fn official_windows_zip_binary_names_are_recognized() {
+        assert!(zip_binary_matches(
+            CoreKind::Mihomo,
+            "mihomo-windows-amd64.exe"
+        ));
+        assert!(zip_binary_matches(
+            CoreKind::Mihomo,
+            "mihomo-windows-arm64.exe"
+        ));
+        assert!(zip_binary_matches(CoreKind::Xray, "xray.exe"));
+        assert!(zip_binary_matches(CoreKind::SingBox, "sing-box.exe"));
+        assert!(!zip_binary_matches(CoreKind::Mihomo, "mihomo.exe.dgst"));
+        assert!(!zip_binary_matches(
+            CoreKind::Xray,
+            "Xray-windows-64.zip.dgst"
+        ));
     }
 
     #[test]

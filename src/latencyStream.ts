@@ -1,4 +1,17 @@
-import type { LatencyResult } from "./types";
+import type { LatencyResult, ProxyNode } from "./types";
+
+const realMethods = new Set(["clash_api", "xray_http", "singbox_http", "mihomo_http"]);
+
+export function explicitTimeout(n: ProxyNode) {
+  return n.latency_at != null && n.latency_ms == null && n.latency_error === "timeout" &&
+    (n.latency_method === "tcp" || realMethods.has(n.latency_method ?? ""));
+}
+
+export function applyProbe(n: ProxyNode, r: LatencyResult): ProxyNode {
+  if ((n.latency_at ?? 0) > r.tested_at || (realMethods.has(n.latency_method ?? "") && !realMethods.has(r.method ?? ""))) return n;
+  return { ...n, latency_ms: r.latency_ms ?? null, latency_at: r.tested_at,
+    latency_method: r.method, latency_error: r.latency_ms != null ? null : r.error };
+}
 
 /** Buffer per-node results from a streaming batch latency test and apply
  * them once per animation frame — each node's cell still flips to its value

@@ -40,6 +40,7 @@ pub async fn measure(
             return Err("probe failed: the lane refused the account (407)".into());
         }
         Ok(_) => {}
+        Err(error) if error.is_timeout() => return Err("timeout".into()),
         Err(error) => return Err(format!("probe failed: {error}")),
     }
     let second = Instant::now();

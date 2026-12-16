@@ -11,7 +11,6 @@ import {
   listNodeIds,
   listNodesPage,
   onNodeLatencyChanged,
-  onProxySnapshot,
   setCurrentNode,
   testCustomNodesLatency,
   testNodesLatency,
@@ -33,7 +32,7 @@ import { nodeFeatureBadges } from "../../nodeTooltip";
 import { ErrorModal } from "../../components/ErrorModal";
 import { waitForCoreRestart } from "../../coreBusy";
 import { useVirtualRange } from "../../hooks/useVirtualRange";
-import { createLatencyResultBuffer } from "../../latencyStream";
+import { applyProbe, createLatencyResultBuffer } from "../../latencyStream";
 import type { AutoSelectMode, ProxyNode, SortMode } from "../../types";
 
 const SORT_KEY = "simple.nodes.sortMode";
@@ -62,10 +61,12 @@ function latencyClass(ms?: number | null) {
 function LatencyLabel({
   ms,
   testedAt,
+  failure,
   testing,
 }: {
   ms?: number | null;
   testedAt?: number | null;
+  failure?: string | null;
   testing?: boolean;
 }) {
   const { t } = useI18n();
@@ -76,7 +77,7 @@ function LatencyLabel({
     return <span className={`lat mono ${latencyClass(ms)}`}>{ms}ms</span>;
   }
   if (testedAt != null) {
-    return <span className="lat lat-timeout mono">timeout</span>;
+    return <span className="lat lat-timeout mono">{failure === "timeout" ? "timeout" : t("nodes.probeFailed")}</span>;
   }
   return <span className="lat lat-none mono">—</span>;
 }
@@ -89,9 +90,6 @@ export function SimpleServersPage() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [currentId, setCurrentId] = useState<string | null>(null);
   const [runtimeSource, setRuntimeSource] = useState("generated");
-  // Xray has no delay API — the speed-test button would silently degrade to
-  // plain TCP pings. Gray it out instead (see NodesPage's real-latency button).
-  const [xrayCore, setXrayCore] = useState(false);
   // Session-only latency results for custom-mode nodes (not persisted backend-side).
   const [customLatency, setCustomLatency] = useState<CustomLatencyMap>(new Map());
   const [sortMode, setSortMode] = useState<SortMode>(() => readSortMode());
@@ -114,16 +112,6 @@ export function SimpleServersPage() {
     typeof createLatencyResultBuffer
   > | null>(null);
   useEffect(() => () => latencyBufferRef.current?.stop(), []);
-
-  // Core switches from the shell don't remount this page — track the live
-  // core type so the speed-test button's disabled state follows.
-  useEffect(
-    () =>
-      onProxySnapshot((status) => {
-        setXrayCore((status.core_type ?? "singbox") === "xray");
-      }),
-    [],
-  );
 
   // Live latency pushes: probe writes accepted by the store (manual batch
   // tests elsewhere, smart-switch patrol/scan) arrive as events — visible
@@ -150,6 +138,7 @@ export function SimpleServersPage() {
           latency_ms: change.latency_ms,
           latency_at: change.latency_at ?? n.latency_at,
           latency_method: change.method,
+          latency_error: change.error,
         };
         return next;
       });
@@ -163,7 +152,6 @@ export function SimpleServersPage() {
       const settings = await getSettings();
       setCurrentId(settings.current_node_id ?? null);
       setRuntimeSource(settings.runtime_source || "generated");
-      setXrayCore((settings.core_type ?? "singbox") === "xray");
       setAutoSelect((settings.auto_select as AutoSelectMode) ?? "off");
       const offset = append ? nodes.length : 0;
       if ((settings.runtime_source || "generated").startsWith("singbox:")) {
@@ -253,9 +241,6 @@ export function SimpleServersPage() {
 
   async function onTestAll() {
     if (testing || nodeTotal === 0) return;
-    // Button is disabled under Xray; also refuse from stale renders instead
-    // of silently degrading to plain TCP pings.
-    if (xrayCore) return;
     // Ids in current display order — the backend launches probes (and
     // streams results back) top to bottom of the list as shown. Custom mode
     // probes the extracted (unsaved) nodes — ids come from the loaded list
@@ -265,14 +250,6 @@ export function SimpleServersPage() {
     setTesting(true);
     setTestingIds(idSet);
     setError(null);
-    // Clear prior latency so UI shows spinner while probing.
-    setNodes((prev) =>
-      prev.map((n) =>
-        idSet.has(n.id)
-          ? { ...n, latency_ms: undefined, latency_at: undefined }
-          : n,
-      ),
-    );
     // Per-node streaming: the backend pushes each result over an IPC channel
     // the moment its probe completes; the buffer applies them per animation
     // frame (see latencyStream.ts).
@@ -297,11 +274,7 @@ export function SimpleServersPage() {
         prev.map((n) => {
           const r = batch.get(n.id);
           if (!r) return n;
-          return {
-            ...n,
-            latency_ms: r.latency_ms ?? null,
-            latency_at: r.tested_at,
-          };
+          return applyProbe(n, r);
         }),
       );
     });
@@ -391,9 +364,9 @@ export function SimpleServersPage() {
           <GlassButton
             variant="primary"
             icon="⚡"
-            disabled={testing || nodeTotal === 0 || xrayCore}
+            disabled={testing || nodeTotal === 0}
             onClick={() => void onTestAll()}
-            title={xrayCore ? t("nodes.realLatencyXrayUnsupported") : t("nodes.testRealLatency")}
+            title={t("nodes.testRealLatency")}
           >
             {testing ? t("nodes.testing") : t("nodes.testRealLatency")}
           </GlassButton>
@@ -466,6 +439,7 @@ export function SimpleServersPage() {
                     <LatencyLabel
                       ms={n.latency_ms}
                       testedAt={n.latency_at}
+                      failure={n.latency_error}
                       testing={testingIds.has(n.id)}
                     />
                   </button>

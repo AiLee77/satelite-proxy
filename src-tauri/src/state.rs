@@ -377,8 +377,20 @@ mod kernel_selection_poll_tests {
         let (release_tx, release_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().expect("accept selector request");
-            let mut request = [0u8; 4096];
-            socket.read(&mut request).expect("read selector request");
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut request = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let count = socket.read(&mut buf).expect("read selector request");
+                assert!(count > 0 && request.len() < 16384);
+                request.extend_from_slice(&buf[..count]);
+                if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length: usize = headers.lines().find_map(|line| line.strip_prefix("content-length:"))
+                        .expect("selector body length").trim().parse().unwrap();
+                    if request.len() >= end + 4 + length { break; }
+                }
+            }
             seen_tx.send(()).expect("signal request received");
             release_rx.recv().expect("release fake response");
             socket
@@ -891,6 +903,11 @@ impl AppState {
             .map(|n| n.name.clone())
     }
 
+    pub fn toggle_chain(&self, id: &str, enabled: bool) -> AppResult<()> {
+        let _guard = self.begin_core_transition()?;
+        self.with_store_mut(|store| store.set_chain_enabled(id, enabled))
+    }
+
     fn begin_core_transition(&self) -> AppResult<CoreTransitionGuard<'_>> {
         self.core_transitioning
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1013,12 +1030,13 @@ impl AppState {
             .filter(|r| !r.id.is_empty())
             .filter_map(|r| {
                 store
-                    .update_node_latency(&r.id, r.latency_ms, r.tested_at, &r.method)
+                    .record_latency(&r.id, r.latency_ms, r.tested_at, &r.method, r.error.as_deref())
                     .then(|| NodeLatencyChange {
                         id: r.id.clone(),
                         name: r.name.clone(),
                         latency_ms: r.latency_ms,
                         latency_at: Some(r.tested_at),
+                        error: r.error.clone(),
                         method: r.method.clone(),
                     })
             })
@@ -1524,7 +1542,7 @@ impl AppState {
                 return Ok((
                     entry,
                     close_if_enabled && store.settings.close_connections_on_switch,
-                    false,
+                    store.settings.auto_select.is_kernel(),
                 ));
             }
             let node = store
@@ -1572,6 +1590,11 @@ impl AppState {
 
         let node_id = node_id.to_string();
         let (settings, was_kernel) = self.with_store_mut(|store| {
+            if node_id.starts_with(crate::config::CHAIN_SELECTION_PREFIX) {
+                if let Some(old) = store.settings.current_node_id.as_ref().filter(|id| !id.starts_with(crate::config::CHAIN_SELECTION_PREFIX)) {
+                    store.settings.before_chain_node = Some(old.clone());
+                }
+            } else { store.settings.before_chain_node = None; }
             let was_kernel = apply_selected_node(&mut store.settings, node_id, manual);
             Ok((store.settings.clone(), was_kernel))
         })?;
@@ -1980,6 +2003,7 @@ pub struct NodeLatencyChange {
     pub latency_ms: Option<u32>,
     pub latency_at: Option<i64>,
     /// `clash_api` (real, through-kernel) | `tcp` (direct ping)
+    pub error: Option<String>,
     pub method: String,
 }
 

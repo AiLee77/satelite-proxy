@@ -5,7 +5,7 @@ mod elevate;
 #[cfg(target_os = "windows")]
 pub(crate) use elevate::run_elevated_with_cancel_message;
 #[cfg(target_os = "windows")]
-mod job;
+pub(crate) mod job;
 pub mod kind;
 #[cfg(target_os = "macos")]
 mod macos_auth;
@@ -16,6 +16,7 @@ pub use macos_auth::{core_has_setuid, ensure_core_setuid};
 pub mod manager;
 mod memory;
 mod paths;
+mod update;
 pub mod ports;
 pub mod system_proxy;
 

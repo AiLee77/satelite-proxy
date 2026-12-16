@@ -235,6 +235,7 @@ export interface ShadowTlsOpts {
  * (serde tag "protocol", lowercase). Used by the node-detail modal only;
  * consumers elsewhere treat it opaquely. */
 export type ProtocolConfig =
+  | { protocol: "sudoku"; settings: SudokuSettings }
   | {
       protocol: "shadowsocks";
       method: string;
@@ -373,6 +374,7 @@ export interface ProxyNode {
   /** How latency_ms was measured: `clash_api` (real, through-kernel) or
    * `tcp` (direct ping). Real readings take priority over pings store-side. */
   latency_method?: string | null;
+  latency_error?: string | null;
   /** Present from list_all_nodes — owning subscription. */
   subscription_id?: string;
   subscription_name?: string;
@@ -409,6 +411,7 @@ export interface LatencyResult {
  * event) — already filtered by the real-vs-ping priority rule, so consumers
  * can apply it as-is. */
 export interface NodeLatencyChange {
+  error?: string | null;
   id: string;
   name: string;
   latency_ms: number | null;
@@ -442,7 +445,21 @@ export type LocalKind = "node" | "multi";
 export type ConfigInputMode = "paste" | "file";
 
 /** Flattened single-node form. Field names match the Rust `ManualNodeDraft`. */
+export interface SudokuSettings {
+  key: string;
+  "aead-method"?: string;
+  "padding-min"?: number;
+  "padding-max"?: number;
+  "table-type"?: string;
+  "custom-table"?: string;
+  "custom-tables"?: string[];
+  multiplex?: string;
+  "enable-pure-downlink"?: boolean;
+  httpmask?: { disable: boolean; mode: string; tls: boolean; host: string; "path-root": string; multiplex: string };
+}
+
 export interface ManualNodeDraft {
+  sudokuOptionsJson?: string | null;
   protocol: string;
   server: string;
   port: number;
@@ -717,6 +734,7 @@ export interface GenerateConfigResult {
 }
 
 export interface CoreInfo {
+  installed_at?: number | null;
   /** `singbox` | `xray` | `mihomo`. */
   kind: CoreKind;
   /** Display name: sing-box / Xray. */
@@ -996,6 +1014,7 @@ export type ChainHop =
  *  `detour` chain: hop[0]'s outbound detours into hop[1], hop[1] into
  *  hop[2], … the last hop exits directly. Must have at least 2 hops. */
 export interface ProxyChain {
+  enabled?: boolean;
   id: string;
   name: string;
   hops: ChainHop[];

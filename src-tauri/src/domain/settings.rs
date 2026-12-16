@@ -247,6 +247,8 @@ pub struct AppSettings {
     /// Last selected node id (ProxyNode.id)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_chain_node: Option<String>,
     /// Secret written into last generated config (for future clash_api client)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clash_api_secret: Option<String>,
@@ -544,6 +546,7 @@ impl Default for AppSettings {
             api_port: 19090,
             extra_inbounds: Vec::new(),
             current_node_id: None,
+            before_chain_node: None,
             clash_api_secret: None,
             api_secret_enabled: false,
             probe_url: default_probe_url(),

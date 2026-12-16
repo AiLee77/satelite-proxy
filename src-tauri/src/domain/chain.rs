@@ -95,10 +95,14 @@ pub struct ProxyChain {
     /// single-hop chain is just a node/pool pin and should use `RuleTarget::Node`
     /// / `RuleTarget::Pool` directly instead.
     pub hops: Vec<ChainHop>,
+    #[serde(default = "chain_enabled_default")]
+    pub enabled: bool,
     /// Only an explicit false allows automatic renaming.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name_manual: Option<bool>,
 }
+
+fn chain_enabled_default() -> bool { true }
 
 impl ProxyChain {
     pub fn new(name: &str, hops: Vec<ChainHop>) -> Self {
@@ -107,6 +111,7 @@ impl ProxyChain {
             id,
             name: name.trim().to_string(),
             hops,
+            enabled: true,
             name_manual: None,
         }
     }

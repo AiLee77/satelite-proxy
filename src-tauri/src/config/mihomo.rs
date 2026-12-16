@@ -430,6 +430,110 @@ pub fn build_mihomo_sidecar_config(entries: &[(ProxyNode, u16)]) -> AppResult<Bu
     })
 }
 
+pub fn build_mihomo_chain_export(
+    nodes: &[ProxyNode],
+    chain: &crate::domain::ProxyChain,
+) -> AppResult<BuiltMihomoConfig> {
+    if chain.hops.len() < 2 {
+        return Err(AppError::Config(
+            "链至少需要两跳：单跳只是节点/池钉选，不需要链语义".into(),
+        ));
+    }
+
+    let by_id: std::collections::HashMap<&str, &ProxyNode> =
+        nodes.iter().map(|n| (n.id.as_str(), n)).collect();
+
+    let mut names: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut unique_name = |base: &str| -> String {
+        let entry = names.entry(base.to_string()).or_insert(0);
+        *entry += 1;
+        if *entry == 1 {
+            base.to_string()
+        } else {
+            format!("{base}-{}", entry)
+        }
+    };
+
+    let mut proxies: Vec<Yaml> = Vec::with_capacity(chain.hops.len());
+    let mut tags: Vec<String> = Vec::with_capacity(chain.hops.len());
+    for (idx, hop) in chain.hops.iter().enumerate() {
+        let node_id = match hop {
+            crate::domain::ChainHop::Node { node_id } => node_id,
+            crate::domain::ChainHop::Pool { .. } => {
+                return Err(AppError::Config(format!(
+                    "第 {} 跳是节点池：mihomo dialer-proxy 只能指向单一出口，无法表达动态池。请先把该跳换成具体节点，或使用本应用运行时链路",
+                    idx + 1,
+                )));
+            }
+        };
+        let node = *by_id.get(node_id.as_str()).ok_or_else(|| {
+            AppError::Config(format!(
+                "第 {} 跳引用的节点已不存在（id {}），无法导出",
+                idx + 1,
+                node_id.chars().take(8).collect::<String>()
+            ))
+        })?;
+        if !CoreKind::Mihomo.supports_node(node) {
+            return Err(AppError::Config(format!(
+                "第 {} 跳节点「{}」的协议组合 mihomo 不支持，无法导出",
+                idx + 1,
+                node.name
+            )));
+        }
+        let mut mapping = mihomo_proxy_mapping(node)?;
+        let tag = unique_name(&format!("{}/{}", idx + 1, node.name));
+        mapping.insert(str_yaml("name"), str_yaml(&tag));
+        if idx == 0 {
+            mapping.remove(str_yaml("dialer-proxy"));
+        }
+        proxies.push(Yaml::Mapping(mapping));
+        tags.push(tag);
+    }
+
+    // dialer-proxy rung: hop[i ≥ 1] dials through hop[i-1], so the chain
+    // direction matches the app's detour wiring (entry is client-side).
+    // Raw entries may carry their own `dialer-proxy` — overwrite, not merge.
+    for (idx, mapping) in proxies.iter_mut().enumerate() {
+        if idx == 0 {
+            continue; // entry hop dials directly
+        }
+        if let Yaml::Mapping(m) = mapping {
+            m.insert(str_yaml("dialer-proxy"), str_yaml(&tags[idx - 1]));
+        }
+    }
+
+    let exit_tag = tags[tags.len() - 1].clone();
+    let group_name = format!("chain-exit: {}", chain.name.replace(',', "，"));
+    let mut group = Mapping::new();
+    group.insert(str_yaml("name"), str_yaml(&group_name));
+    group.insert(str_yaml("type"), str_yaml("select"));
+    group.insert(
+        str_yaml("proxies"),
+        Yaml::Sequence(vec![str_yaml(&exit_tag), str_yaml("DIRECT")]),
+    );
+
+    let mut root = Mapping::new();
+    root.insert(str_yaml("mode"), str_yaml("rule"));
+    root.insert(str_yaml("log-level"), str_yaml("warning"));
+    root.insert(str_yaml("proxies"), Yaml::Sequence(proxies));
+    root.insert(
+        str_yaml("proxy-groups"),
+        Yaml::Sequence(vec![Yaml::Mapping(group)]),
+    );
+    root.insert(
+        str_yaml("rules"),
+        Yaml::Sequence(vec![str_yaml(&format!("MATCH,{group_name}"))]),
+    );
+
+    let yaml = serde_yaml::to_string(&root)
+        .map_err(|e| AppError::Config(format!("serialize mihomo chain export: {e}")))?;
+    Ok(BuiltMihomoConfig {
+        yaml,
+        selected_tag: exit_tag,
+        outbound_tags: tags,
+    })
+}
+
 fn str_yaml(s: &str) -> Yaml {
     Yaml::String(s.to_string())
 }
@@ -1046,6 +1150,7 @@ fn node_to_mihomo_proxy(node: &ProxyNode) -> Mapping {
             Protocol::Hysteria => "hysteria",
             Protocol::Ssh => "ssh",
             Protocol::Masque => "masque",
+            Protocol::Sudoku => "sudoku",
             _ => unreachable!("filtered by CoreKind::Mihomo::supports upstream"),
         }),
     );
@@ -1228,6 +1333,13 @@ fn node_to_mihomo_proxy(node: &ProxyNode) -> Mapping {
         }
         // Unsupported protocols were filtered before mapping; nothing to add.
         _ => {}
+    }
+
+    if let ProtocolConfig::Sudoku { settings } = &node.config {
+        if let Ok(Yaml::Mapping(options)) = serde_yaml::to_value(settings) {
+            m.extend(options);
+        }
+        return m;
     }
 
     // MASQUE carries TLS inherently (HTTP/3): mihomo takes sni /
@@ -1609,6 +1721,22 @@ mod tests {
             udp_tls_compat: false,
             mihomo_template_groups: None,
         }
+    }
+
+    #[test]
+    fn chain_yaml_routes_through_entry_and_rejects_dynamic_pool() {
+        use crate::domain::{ChainHop, ProxyChain};
+        let mut a = ss_node("A");
+        let mut b = ss_node("B");
+        a.id = "a".into();
+        b.id = "b".into();
+        let mut chain = ProxyChain::new("Demo", vec![ChainHop::Node { node_id: a.id.clone() }, ChainHop::Node { node_id: b.id.clone() }]);
+        let nodes = [a, b];
+        let doc = parse(&build_mihomo_chain_export(&nodes, &chain).unwrap());
+        assert_eq!(doc["proxies"][1]["dialer-proxy"].as_str(), Some("1/A"));
+        assert_eq!(doc["proxy-groups"][0]["proxies"][0].as_str(), Some("2/B"));
+        chain.hops[0] = ChainHop::Pool { pool_id: "pool".into() };
+        assert!(build_mihomo_chain_export(&nodes, &chain).is_err());
     }
 
     fn parse(built: &BuiltMihomoConfig) -> serde_yaml::Value {
@@ -2273,6 +2401,68 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );
+        }
+    }
+
+    #[test]
+    fn sudoku_import_edit_main_and_sidecar_keep_options() {
+        let original = crate::subscription::parse_clash_yaml("proxies:\n- {name: test, type: sudoku, server: 127.0.0.1, port: 443, key: 123e4567-e89b-12d3-a456-426614174000, aead-method: chacha20-poly1305, table-type: prefer_ascii, padding-min: 2, padding-max: 7, enable-pure-downlink: false, httpmask: {mode: ws, tls: true, host: cdn.example.com, path-root: api}}")
+            .unwrap().nodes.remove(0);
+        let edited = crate::subscription::draft_to_node(
+            &crate::subscription::node_to_draft(&original),
+            None,
+        )
+        .unwrap();
+        for node in [original, edited] {
+            let main = parse(&build_mihomo_config(&[node.clone()], &default_opts()).unwrap());
+            let side = parse(&build_mihomo_sidecar_config(&[(node.clone(), 20890)]).unwrap());
+            for doc in [main, side] {
+                assert_eq!(doc["proxies"][0]["type"].as_str(), Some("sudoku"));
+                assert_eq!(
+                    doc["proxies"][0]["httpmask"]["path-root"].as_str(),
+                    Some("api")
+                );
+                assert_eq!(doc["proxies"][0]["padding-min"].as_u64(), Some(2));
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_mihomo_sudoku_validates() {
+        let bin = crate::core::find_bundled_core(None, CoreKind::Mihomo).expect("bundled Mihomo");
+        let yaml = "proxies:\n- {name: sudoku, type: sudoku, server: 127.0.0.1, port: 443, key: 123e4567-e89b-12d3-a456-426614174000, aead-method: chacha20-poly1305, table-type: prefer_ascii, enable-pure-downlink: false, custom-tables: [xpxvvpvv], httpmask: {mode: ws, tls: true, host: cdn.example.com, path-root: api}, multiplex: on}";
+        let original = crate::subscription::parse_clash_yaml(yaml)
+            .unwrap()
+            .nodes
+            .remove(0);
+        let edited = crate::subscription::draft_to_node(
+            &crate::subscription::node_to_draft(&original),
+            None,
+        )
+        .unwrap();
+        for (index, node) in [original, edited].into_iter().enumerate() {
+            let main = build_mihomo_config(&[node.clone()], &default_opts()).unwrap();
+            let side = build_mihomo_sidecar_config(&[(node, 20890)]).unwrap();
+            for (label, built) in [("main", main), ("side", side)] {
+                let tmp = std::env::temp_dir().join(format!(
+                    "satelite-sudoku-{index}-{label}-{}.yaml",
+                    std::process::id()
+                ));
+                std::fs::write(&tmp, built.yaml).unwrap();
+                let output = std::process::Command::new(&bin)
+                    .args(["-t", "-f"])
+                    .arg(&tmp)
+                    .output()
+                    .unwrap();
+                let _ = std::fs::remove_file(&tmp);
+                assert!(
+                    output.status.success(),
+                    "Mihomo rejected Sudoku {index}/{label}: {}{}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
         }
     }
 

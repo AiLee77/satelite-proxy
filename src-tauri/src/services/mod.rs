@@ -9,3 +9,4 @@ pub mod latency;
 pub mod node_dns;
 pub mod service_status;
 pub mod unified_delay;
+pub mod xray_latency;

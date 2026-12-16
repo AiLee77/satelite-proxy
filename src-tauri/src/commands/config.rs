@@ -30,6 +30,7 @@ pub struct ListedNode {
     /// How `node.latency_ms` was measured (`clash_api` real / `tcp` ping) —
     /// sibling of the flattened node so the wire shape stays flat.
     pub latency_method: Option<String>,
+    pub latency_error: Option<String>,
     pub subscription_id: String,
     pub subscription_name: String,
     /// Not part of `ProxyNode` — favorites are keyed on node id in a
@@ -788,6 +789,7 @@ pub fn delete_nodes(
     app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<String>,
+    timeout_only: Option<bool>,
 ) -> Result<usize, String> {
     let ids: std::collections::BTreeSet<String> =
         ids.into_iter().filter(|id| !id.trim().is_empty()).collect();
@@ -797,9 +799,7 @@ pub fn delete_nodes(
     let (deleted, enabled, no_enabled_nodes) = state
         .with_store_mut(|store| {
             for id in &ids {
-                store
-                    .find_node(id)
-                    .ok_or_else(|| AppError::NotFound(id.clone()))?;
+                store.validate_node_deletion(id, timeout_only.unwrap_or(false))?;
             }
             let enabled = store.enabled_nodes().iter().any(|n| ids.contains(&n.id));
             let mut deleted = 0;
@@ -960,6 +960,7 @@ pub fn list_all_nodes(state: State<'_, AppState>) -> Result<Vec<ListedNode>, Str
                 .map(|n| ListedNode {
                     node: wire_node(n.node.clone()),
                     latency_method: n.latency_method.clone(),
+                    latency_error: n.latency_error.clone(),
                     subscription_id: n.subscription_id.clone(),
                     subscription_name: names
                         .get(n.subscription_id.as_str())
@@ -1054,6 +1055,7 @@ pub fn list_nodes_page(
                 .map(|n| ListedNode {
                     node: wire_node(n.node.clone()),
                     latency_method: n.latency_method.clone(),
+                    latency_error: n.latency_error.clone(),
                     subscription_id: n.subscription_id.clone(),
                     subscription_name: names
                         .get(n.subscription_id.as_str())
@@ -1121,6 +1123,7 @@ pub fn list_node_ids(
                 .map(|n| ListedNode {
                     node: wire_node(n.node.clone()),
                     latency_method: n.latency_method.clone(),
+                    latency_error: n.latency_error.clone(),
                     subscription_id: n.subscription_id.clone(),
                     subscription_name: names
                         .get(n.subscription_id.as_str())
@@ -1160,6 +1163,7 @@ fn extract_custom_nodes(
                 // Session-only nodes parsed from a raw config body — never
                 // probed through the store, so no measurement method exists.
                 latency_method: None,
+                latency_error: None,
                 subscription_id: sub_id.to_string(),
                 subscription_name: sub_name.to_string(),
                 // Custom-config nodes are parsed on demand from a raw config

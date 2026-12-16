@@ -113,6 +113,8 @@ pub struct StoredNode {
     /// [`AppStore::update_node_latency`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency_method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_error: Option<String>,
 }
 
 impl AppStore {
@@ -869,6 +871,9 @@ impl AppStore {
         {
             self.settings.current_node_id = Some(new.clone());
         }
+        if let Some(id) = self.settings.before_chain_node.as_mut() {
+            if let Some(new) = map.get(id) { id.clone_from(new); }
+        }
         let favorites = std::mem::take(&mut self.favorite_nodes);
         for id in favorites {
             let mapped = map.get(&id).cloned().unwrap_or(id);
@@ -948,6 +953,7 @@ impl AppStore {
                 subscription_id: id.clone(),
                 node,
                 latency_method: None,
+                latency_error: None,
             });
         }
         self.nodes.extend(appended);
@@ -1346,6 +1352,7 @@ impl AppStore {
                 subscription_id: target.clone(),
                 node,
                 latency_method: None,
+                latency_error: None,
             });
         }
         if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == target) {
@@ -1396,13 +1403,18 @@ impl AppStore {
     /// Permanently hide a subscription node (it stays hidden across
     /// refreshes until restored). Refuses nodes a chain hop or an explicit
     /// pool still points at, so deleting never silently breaks a chain.
-    pub fn delete_node_permanently(&mut self, id: &str) -> AppResult<ProxyNode> {
+    pub fn validate_node_deletion(&self, id: &str, timeout_only: bool) -> AppResult<()> {
         let stored = self
             .nodes
             .iter()
             .find(|n| n.node.id == id)
             .ok_or_else(|| AppError::NotFound(id.to_string()))?;
-        let (subscription_id, node) = (stored.subscription_id.clone(), stored.node.clone());
+        if timeout_only && !(stored.node.latency_ms.is_none() && stored.node.latency_at.is_some()
+            && stored.latency_error.as_deref() == Some("timeout")
+            && matches!(stored.latency_method.as_deref(), Some("tcp" | "clash_api" | "xray_http" | "singbox_http" | "mihomo_http"))) {
+            return Err(AppError::Config("测速结果已变化，请刷新后再确认".into()));
+        }
+        let node = &stored.node;
         if self.chains.iter().any(|chain| {
             chain
                 .hops
@@ -1422,6 +1434,13 @@ impl AppStore {
                 node.name
             )));
         }
+        Ok(())
+    }
+
+    pub fn delete_node_permanently(&mut self, id: &str) -> AppResult<ProxyNode> {
+        self.validate_node_deletion(id, false)?;
+        let stored = self.nodes.iter().find(|n| n.node.id == id).ok_or_else(|| AppError::NotFound(id.into()))?;
+        let (subscription_id, node) = (stored.subscription_id.clone(), stored.node.clone());
         self.nodes.retain(|n| n.node.id != id);
         let key = Self::node_record_key(&subscription_id, id);
         self.deleted_node_ids.insert(key.clone());
@@ -1514,6 +1533,7 @@ impl AppStore {
                     subscription_id: subscription_id.to_string(),
                     node: node.clone(),
                     latency_method: None,
+                    latency_error: None,
                 });
                 if let Some(sub) = self
                     .subscriptions
@@ -1625,6 +1645,7 @@ impl AppStore {
             fresh.latency_at = old.latency_at;
         }
         self.nodes[idx].node = fresh;
+        if !keep_latency { self.nodes[idx].latency_error = None; }
         self.nodes[idx].latency_method = if keep_latency {
             self.nodes[idx].latency_method.clone()
         } else {
@@ -1664,15 +1685,21 @@ impl AppStore {
         latency_at: i64,
         method: &str,
     ) -> bool {
-        if method != "clash_api" && method != "tcp" {
+        self.record_latency(id, latency_ms, latency_at, method, None)
+    }
+
+    pub fn record_latency(&mut self, id: &str, latency_ms: Option<u32>, latency_at: i64, method: &str, error: Option<&str>) -> bool {
+        let real = |m: &str| matches!(m, "clash_api" | "xray_http" | "singbox_http" | "mihomo_http");
+        if !real(method) && method != "tcp" && !(method == "unsupported" && latency_ms.is_none()) {
             return false;
         }
         if let Some(n) = self.nodes.iter_mut().find(|n| n.node.id == id) {
-            if method == "tcp" && n.latency_method.as_deref() == Some("clash_api") {
+            if (!real(method) && n.latency_method.as_deref().is_some_and(real)) || n.node.latency_at.is_some_and(|at| at > latency_at) {
                 return false;
             }
             n.node.latency_ms = latency_ms;
             n.node.latency_at = Some(latency_at);
+            n.latency_error = if latency_ms.is_some() { None } else if method == "unsupported" { Some("unsupported".into()) } else { error.map(str::to_owned) };
             n.latency_method = Some(method.to_string());
             true
         } else {
@@ -2410,6 +2437,19 @@ impl AppStore {
     /// A chain picked as the current selection (`chain:<id>`, sing-box
     /// main core on a generated config) cannot be deleted until another
     /// node or chain is picked.
+    pub fn set_chain_enabled(&mut self, id: &str, enabled: bool) -> AppResult<()> {
+        let active = self.chain_in_use(id);
+        let idx = self.chains.iter().position(|c| c.id == id).ok_or_else(|| AppError::NotFound(id.into()))?;
+        if !enabled && active {
+            let nodes = self.enabled_nodes();
+            let fallback = nodes.iter().filter(|n| crate::config::native_chain_node(n) || crate::runtime::node_delegatable(&self.settings, n)).min_by_key(|n| self.settings.before_chain_node.as_ref() != Some(&n.id));
+            self.settings.current_node_id = Some(fallback.ok_or_else(|| AppError::Config("没有可恢复的普通节点".into()))?.id.clone());
+            self.settings.before_chain_node = None;
+        }
+        self.chains[idx].enabled = enabled;
+        Ok(())
+    }
+
     pub fn chain_in_use(&self, id: &str) -> bool {
         self.settings.core_type == "singbox"
             && !self.settings.runtime_source().is_custom()
@@ -3952,6 +3992,7 @@ mod tests {
                 server_dns: None,
             },
             latency_method: None,
+            latency_error: None,
         };
         // Legacy collision: same server/port/protocol, different creds, but
         // manually assigned the same id (simulating stale/corrupt data).
@@ -4007,6 +4048,7 @@ mod tests {
             subscription_id: "sub".into(),
             node,
             latency_method: None,
+            latency_error: None,
         });
         let set = RuleSet::new_user(
             "批量集",
@@ -4137,6 +4179,7 @@ mod tests {
                 server_dns: None,
             },
             latency_method: None,
+            latency_error: None,
         };
         let mut store = AppStore::default();
         store.nodes.push(mk_node("node-1", "东京 01", 8388));
@@ -4273,6 +4316,7 @@ mod tests {
             subscription_id: "sub".into(),
             node: node_pin,
             latency_method: None,
+            latency_error: None,
         });
         let (updated, _) = store
             .batch_set_rule_targets(
@@ -4971,6 +5015,7 @@ mod tests {
                 server_dns: None,
             },
             latency_method: None,
+            latency_error: None,
         }
     }
 
@@ -5910,6 +5955,7 @@ mod tests {
                 server_dns: None,
             },
             latency_method: None,
+            latency_error: None,
         }
     }
 
@@ -6108,6 +6154,25 @@ mod tests {
     }
 
     #[test]
+    fn explicit_timeout_is_cleared_on_recovery_and_protected_from_ping() {
+        let mut s = AppStore::default();
+        s.nodes.push(mk_stored_node("n", "Demo"));
+        assert!(s.validate_node_deletion("n", true).is_err());
+        for (at, reason) in [(1, None), (2, Some("tls")), (3, Some("config")), (4, Some("not a timeout"))] {
+            assert!(s.record_latency("n", None, at, "tcp", reason));
+            assert!(s.validate_node_deletion("n", true).is_err());
+        }
+        assert!(s.record_latency("n", None, 10, "xray_http", Some("timeout")));
+        assert!(s.validate_node_deletion("n", true).is_ok());
+        assert!(!s.record_latency("n", Some(3), 11, "tcp", None));
+        assert!(!s.record_latency("n", None, 12, "unsupported", Some("unsupported")));
+        assert_eq!(s.nodes[0].latency_error.as_deref(), Some("timeout"));
+        assert!(s.record_latency("n", Some(35), 13, "clash_api", None));
+        assert!(s.nodes[0].latency_error.is_none());
+        assert!(s.validate_node_deletion("n", true).is_err());
+        assert!(!s.record_latency("n", None, 12, "clash_api", Some("timeout")));
+    }
+
     #[test]
     fn chain_in_use_cannot_be_deleted_until_another_pick() {
         let mut s = AppStore::default();
@@ -6127,7 +6192,9 @@ mod tests {
             )
             .unwrap();
         let entry = s.nodes[0].node.clone();
-        s.chains.push(chain.clone());
+        let mut sub = sample_url_sub("demo");
+        sub.id = "sub-1".into();
+        s.subscriptions.push(sub);
         s.settings.core_type = "singbox".into();
         s.settings.current_node_id = Some(format!(
             "{}{}",
@@ -6142,11 +6209,19 @@ mod tests {
         s.settings.core_type = "mihomo".into();
         assert!(!s.chain_in_use(&chain.id));
         s.settings.core_type = "singbox".into();
+        s.settings.before_chain_node = Some("n2".into());
+        s.set_chain_enabled(&chain.id, false).unwrap();
+        assert_eq!(s.settings.current_node_id.as_deref(), Some("n2"));
+        assert!(!crate::config::chain_resolves(&s.chains[0], &[], &s.enabled_nodes(), &s.enabled_node_subscriptions()));
+        let mut old = serde_json::to_value(&chain).unwrap();
+        old.as_object_mut().unwrap().remove("enabled");
+        assert!(serde_json::from_value::<crate::domain::ProxyChain>(old).unwrap().enabled);
         s.settings.current_node_id = Some(entry.id.clone());
         s.delete_chain(&chain.id).unwrap();
         assert!(s.chains.is_empty());
     }
 
+    #[test]
     fn delete_chain_blocked_while_a_rule_set_references_it() {
         use crate::domain::{ChainHop, Rule, RuleSet, RuleSetStrategy, RuleTarget, RuleType};
         let mut store = AppStore::default();
@@ -6427,6 +6502,7 @@ mod tests {
             subscription_id: sub_id.clone(),
             node: legacy,
             latency_method: None,
+            latency_error: None,
         });
         store.settings.current_node_id = Some(old_id.clone());
         store.favorite_nodes.insert(old_id.clone());
@@ -6462,6 +6538,7 @@ mod tests {
             subscription_id: sub_id,
             node,
             latency_method: Some("clash_api".to_string()),
+            latency_error: None,
         };
         stored.node.latency_ms = Some(42);
         stored.node.latency_at = Some(1_700_000_000);
@@ -6507,6 +6584,7 @@ mod tests {
             subscription_id: sub_id,
             node,
             latency_method: Some("clash_api".to_string()),
+            latency_error: None,
         };
         stored.node.latency_ms = Some(42);
         stored.node.latency_at = Some(1_700_000_000);
@@ -6567,6 +6645,7 @@ mod tests {
             subscription_id: sub_id,
             node,
             latency_method: None,
+            latency_error: None,
         });
 
         // The edit form has no mode/extra fields — an unrelated edit must
