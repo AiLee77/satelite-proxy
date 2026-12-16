@@ -5,6 +5,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import {
   generateSingboxConfig,
@@ -22,7 +23,9 @@ import {
   toggleFavoriteNode,
   appendClipboardNodes,
   deleteNode,
+  deleteNodes,
   listDeletedNodes,
+  reorderNodes,
 } from "../api";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSwitch } from "../components/GlassSwitch";
@@ -37,6 +40,7 @@ import { nodeFeatureBadges, nodeTip } from "../nodeTooltip";
 import { groupNodes, type GroupBy } from "../nodeGroups";
 import { GlassSeg } from "../components/GlassSeg";
 import { waitForCoreRestart } from "../coreBusy";
+import { useRulesetDragSort } from "../hooks/useRulesetDragSort";
 import { useVirtualRange } from "../hooks/useVirtualRange";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { filterCustomNodes, applyCustomLatency, sortNodes, type CustomLatencyMap } from "../customNodes";
@@ -247,7 +251,7 @@ export function NodesPage() {
   // Parameter-edit modal (⋮ 编辑节点). Store-backed nodes only — custom
   // runtime nodes are parsed on demand from a raw config body.
   const [editNode, setEditNode] = useState<ProxyNode | null>(null);
-  // ⋮ 删除节点 confirmation target; ⋮ 分享 modal target; toolbar "Restore
+  // ⋮ 删除节点 confirmation target; ⋮ 分享 modal target; ⋮ menu "Restore
   // deleted nodes" dialog. All store-backed nodes only (custom mode is
   // read-only: its nodes are parsed from the user's own config).
   const [deleteTarget, setDeleteTarget] = useState<ProxyNode | null>(null);
@@ -452,6 +456,33 @@ export function NodesPage() {
   // Flat render items: slim collapsible group headers interleave with
   // nodes; each item carries its own height (headers are slimmer than
   // rows) and the virtualizer runs in pixel space over prefix offsets.
+  // Toolbar ⋮ menu; batch-delete confirmation target (timed-out nodes, or
+  // the nodes matching the current search — both permanent, same as ⋮ 删除).
+  const [toolMenu, setToolMenu] = useState(false);
+  const [batchTarget, setBatchTarget] = useState<{ ids: string[]; kind: "timeout" | "search" } | null>(
+    null,
+  );
+  // Timed-out = tested (latency_at set) with no value and not unsupported;
+  // "searched" needs a query so the item never wipes every node by accident.
+  const timedOutIds = useMemo(
+    () =>
+      nodes
+        .filter(
+          (n) =>
+            n.latency_at != null &&
+            (n.latency_ms == null || n.latency_ms < 0) &&
+            !unsupportedIds.has(n.id),
+        )
+        .map((n) => n.id),
+    [nodes, unsupportedIds],
+  );
+  const searchedIds = useMemo(
+    () =>
+      query.trim()
+        ? displayed.filter((n) => !unsupportedIds.has(n.id)).map((n) => n.id)
+        : [],
+    [query, displayed, unsupportedIds],
+  );
   const groups = useMemo(
     () =>
       groupNodes(displayed, groupBy, locale, {
@@ -654,6 +685,32 @@ export function NodesPage() {
         : gridWinMeasured,
     [virtualized, gridItems, gridOffsets, gridWinMeasured, locateId],
   );
+  // Drag-and-drop order of the plain, ungrouped list in "default" sort.
+  // Only the rows currently rendered (the virtual window) take part; the
+  // saved order is the whole list's, so rows outside the window keep their
+  // slots (see storage::node_order::merge_order).
+  const dragSortable =
+    !customRuntime && sortMode === "default" && groupBy === "none" && !showFavoritesOnly && !query.trim();
+  const dragItems = useMemo(
+    () =>
+      dragSortable
+        ? listItems
+            .slice(listWin.first, listWin.last)
+            .flatMap((i) => (i.type === "node" ? [i.n] : []))
+        : [],
+    // listItems/listWin are derived from the same commit; see useVirtualRange.
+    [dragSortable, listWin.first, listWin.last, listItems],
+  );
+  const { drag, onItemPointerDown } = useRulesetDragSort<ProxyNode>({
+    items: dragItems,
+    onReorder: (next, startIds) => {
+      if (next.map((n) => n.id).join("\0") === startIds.join("\0")) return;
+      void reorderNodes(next.map((n) => n.id)).then(
+        () => void reload(),
+        (e) => setError(String(e)),
+      );
+    },
+  });
   // The virtualizer outputs of the current commit, for the locate effects
   // (step 1 reads them at layout-effect time, step 2 compares identities).
   const latestPxRef = useRef<{ list: VirtualRange; grid: VirtualRange } | null>(
@@ -800,6 +857,23 @@ export function NodesPage() {
       window.setTimeout(() => setNotice(null), 2500);
     } catch (e) {
       setError(t("nodes.pasteFailed") + ": " + String(e));
+    }
+  }
+
+  /** Keyboard fallback for the drag sort: move one row up/down a slot. */
+  async function moveNodeBy(id: string, dir: -1 | 1) {
+    const ids = dragItems.map((n) => n.id);
+    const from = ids.indexOf(id);
+    const to = from + dir;
+    if (from < 0 || to < 0 || to >= ids.length) return;
+    const next = [...ids];
+    next.splice(from, 1);
+    next.splice(to, 0, id);
+    try {
+      await reorderNodes(next);
+      await reload();
+    } catch (e) {
+      setError(String(e));
     }
   }
 
@@ -1047,6 +1121,37 @@ export function NodesPage() {
       document.removeEventListener("keydown", onKey);
     };
   }, [menuId]);
+  // Same dismissal for the toolbar ⋮ menu.
+  useEffect(() => {
+    if (!toolMenu) return;
+    function onDocPointerDown(e: PointerEvent) {
+      const t = e.target as HTMLElement | null;
+      if (t?.closest?.("[data-node-toolbar-menu]")) return;
+      setToolMenu(false);
+    }
+    function onKey(e: KeyboardEvent) {
+      if (e.key === "Escape") setToolMenu(false);
+    }
+    document.addEventListener("pointerdown", onDocPointerDown, true);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("pointerdown", onDocPointerDown, true);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [toolMenu]);
+
+  /** Batch delete (toolbar ⋮): one call, the backend validates the whole
+   *  list before changing anything. */
+  async function onDeleteBatch(ids: string[]) {
+    try {
+      const n = await deleteNodes(ids);
+      await reload();
+      setNotice(t("nodes.deleteBatchDone", { n }));
+      window.setTimeout(() => setNotice(null), 2500);
+    } catch (e) {
+      setError(t("nodes.deleteFailed") + ": " + String(e));
+    }
+  }
 
   /** Node card ⋮ action menu: ping / real-latency test the single node.
    *  Favoriting has its own heart icon next to the menu trigger, so it's
@@ -1305,8 +1410,27 @@ export function NodesPage() {
                       gridTemplateColumns: NODE_LIST_COLS,
                       cursor: customRuntime ? "default" : "pointer",
                     }}
-                    {...nodeTip(n, t)}
+                    data-ruleset-id={dragSortable ? n.id : undefined}
+                    {...(() => {
+                      // Keep the original hover card; when rows can be
+                      // dragged, append that hint to it instead of replacing it.
+                      const tip = nodeTip(n, t);
+                      return dragSortable
+                        ? { ...tip, title: `${tip.title}\n${t("nodes.dragSortHint")}` }
+                        : tip;
+                    })()}
                     onClick={customRuntime ? undefined : () => void onSelect(n.id)}
+                    onPointerDown={dragSortable ? (e) => onItemPointerDown(n.id, e) : undefined}
+                    onKeyDown={
+                      dragSortable
+                        ? (e) => {
+                            if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+                            e.preventDefault();
+                            void moveNodeBy(n.id, e.key === "ArrowUp" ? -1 : 1);
+                          }
+                        : undefined
+                    }
+                    tabIndex={dragSortable ? 0 : undefined}
                   >
                     <span className="node-list-lead">
                       {!customRuntime && (
@@ -1501,27 +1625,6 @@ export function NodesPage() {
             </GlassButton>
           )}
 
-          {!customRuntime && deletedCount > 0 && (
-            <GlassButton
-              icon="↺"
-              disabled={loading}
-              onClick={() => setRestoreOpen(true)}
-              title={t("nodes.restoreDeletedHint")}
-            >
-              {t("nodes.restoreDeleted")}
-            </GlassButton>
-          )}
-
-          {!customRuntime && (
-            <GlassButton
-              icon="+"
-              disabled={loading}
-              onClick={() => void onPasteNodes()}
-              title={t("nodes.pasteNodesHint")}
-            >
-              {t("nodes.pasteNodes")}
-            </GlassButton>
-          )}
           <GlassSeg
             value={sortMode}
             ariaLabel="sort"
@@ -1600,6 +1703,80 @@ export function NodesPage() {
               ]}
             />
           </div>
+
+          {/* ⋮ — the extra node operations live here so the original
+              buttons (and their wrapping at the design width) stay as they
+              are: paste nodes, delete timed-out / searched nodes, restore
+              deleted nodes. Same menu pattern as the row's ⋮ (.sub-menu). */}
+          {!customRuntime && (
+            <div className="sub-menu" data-node-toolbar-menu>
+              <button
+                type="button"
+                className="sub-menu-trigger"
+                aria-label={t("common.actions")}
+                aria-haspopup="menu"
+                aria-expanded={toolMenu}
+                disabled={loading}
+                onClick={() => setToolMenu((v) => !v)}
+              >
+                ⋮
+              </button>
+              {toolMenu && (
+                <div className="sub-menu-pop" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sub-menu-item"
+                    onClick={() => {
+                      setToolMenu(false);
+                      void onPasteNodes();
+                    }}
+                  >
+                    {t("nodes.pasteNodes")}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sub-menu-item"
+                    disabled={deletedCount === 0}
+                    onClick={() => {
+                      setToolMenu(false);
+                      setRestoreOpen(true);
+                    }}
+                  >
+                    {deletedCount > 0
+                      ? t("nodes.restoreDeletedCount", { n: deletedCount })
+                      : t("nodes.restoreDeleted")}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sub-menu-item danger"
+                    disabled={timedOutIds.length === 0 || testing}
+                    onClick={() => {
+                      setToolMenu(false);
+                      setBatchTarget({ ids: timedOutIds, kind: "timeout" });
+                    }}
+                  >
+                    {t("nodes.deleteTimedOut", { n: timedOutIds.length })}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sub-menu-item danger"
+                    disabled={searchedIds.length === 0}
+                    title={query.trim() ? undefined : t("nodes.deleteSearchedHint")}
+                    onClick={() => {
+                      setToolMenu(false);
+                      setBatchTarget({ ids: searchedIds, kind: "search" });
+                    }}
+                  >
+                    {t("nodes.deleteSearched", { n: searchedIds.length })}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </header>
 
@@ -1641,19 +1818,46 @@ export function NodesPage() {
               <span>port</span>
               <span>{t("nodes.sortLatency")}</span>
             </div>
-            <div ref={listPx.containerRef as React.RefObject<HTMLDivElement>}>
+            <div data-ruleset-list="" ref={listPx.containerRef as React.RefObject<HTMLDivElement>}>
               {listWin.top > 0 && (
                 <div className="node-virtual-spacer" aria-hidden="true" style={{ height: listWin.top }} />
               )}
-              {listItems
-                .slice(listWin.first, listWin.last)
-                .map((item) =>
-                  item.type === "group" ? (
-                    renderGroupRow(item)
-                  ) : (
-                    renderNodeRow(item.n)
-                  ),
-                )}
+              {(() => {
+                // With an active drag the dragged row is hidden and a gap
+                // marks the live slot among the remaining rendered rows.
+                const rows: ReactNode[] = [];
+                let seen = 0;
+                for (const item of listItems.slice(listWin.first, listWin.last)) {
+                  if (item.type === "group") {
+                    rows.push(renderGroupRow(item));
+                    continue;
+                  }
+                  if (drag && drag.id === item.n.id) continue;
+                  if (drag && seen === drag.insertIndex) {
+                    rows.push(
+                      <div
+                        key="nodes-drop-gap"
+                        className="ruleset-drop-gap"
+                        style={{ height: drag.height }}
+                        aria-hidden="true"
+                      />,
+                    );
+                  }
+                  seen += 1;
+                  rows.push(renderNodeRow(item.n));
+                }
+                if (drag && seen === drag.insertIndex) {
+                  rows.push(
+                    <div
+                      key="nodes-drop-gap-end"
+                      className="ruleset-drop-gap"
+                      style={{ height: drag.height }}
+                      aria-hidden="true"
+                    />,
+                  );
+                }
+                return rows;
+              })()}
               {listWin.bottom < (listOffsets[listOffsets.length - 1] ?? 0) && (
                 <div
                   className="node-virtual-spacer"
@@ -1718,6 +1922,24 @@ export function NodesPage() {
           nodeId={shareNode.id}
           nodeName={shareNode.name}
           onClose={() => setShareNode(null)}
+        />
+      )}
+      {batchTarget && (
+        <ConfirmModal
+          title={t("nodes.deleteBatchTitle")}
+          message={
+            batchTarget.kind === "timeout"
+              ? t("nodes.deleteTimedOutConfirm", { n: batchTarget.ids.length })
+              : t("nodes.deleteSearchedConfirm", { n: batchTarget.ids.length, q: query.trim() })
+          }
+          confirmLabel={t("common.delete")}
+          danger
+          onClose={() => setBatchTarget(null)}
+          onConfirm={() => {
+            const ids = batchTarget.ids;
+            setBatchTarget(null);
+            void onDeleteBatch(ids);
+          }}
         />
       )}
       {restoreOpen && (

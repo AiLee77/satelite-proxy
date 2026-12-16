@@ -128,7 +128,7 @@ export function useRulesetDragSort<T extends { id: string }>(options: {
     const node = document.querySelector<HTMLElement>(
       `[data-ruleset-id="${CSS.escape(p.id)}"]`,
     );
-    const list = node?.closest<HTMLElement>(".ruleset-list") ?? null;
+    const list = node?.closest<HTMLElement>(".ruleset-list, [data-ruleset-list]") ?? null;
     const fromIndex = itemsRef.current.findIndex((it) => it.id === p.id);
     if (!node || !list || fromIndex < 0) {
       pendingRef.current = null;
