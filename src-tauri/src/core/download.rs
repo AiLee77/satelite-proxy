@@ -14,9 +14,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tar::Archive;
 
+/// Releases of this build. The fork publishes under its own repository
+/// (the `origin` remote of this branch); upstream `zn0wii/satelite-proxy`
+/// stays credited in the README. Kernel downloads are unaffected (they
+/// point at the kernel projects' own releases).
 const APP_GITHUB_LATEST: &str =
-    "https://api.github.com/repos/zn0wii/satelite-proxy/releases/latest";
-const APP_RELEASES_PAGE: &str = "https://github.com/zn0wii/satelite-proxy/releases/latest";
+    "https://api.github.com/repos/AiLee77/satelite-proxy/releases/latest";
+const APP_RELEASES_PAGE: &str = "https://github.com/AiLee77/satelite-proxy/releases/latest";
 const MAX_CORE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -213,7 +217,7 @@ async fn fetch_release_by_tag_with_proxy(
     Ok(release_info_from_tag(kind, &tag, platform))
 }
 
-/// Latest release tag of the app itself (zn0wii/satelite-proxy), used by the
+/// Latest release tag of the app itself (this repository's releases), used by the
 /// Settings version tab to flag app updates. Tag only — no asset picking,
 /// and unlike the core check there is no pinned fallback: if the API is
 /// unreachable the caller surfaces the error instead of guessing.
