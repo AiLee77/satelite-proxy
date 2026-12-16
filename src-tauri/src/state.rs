@@ -1030,12 +1030,11 @@ impl AppState {
         if runtime.system_proxy_on != enable_system_proxy {
             status = runtime.set_system_proxy(&store, enable_system_proxy)?;
         }
+        // The running core may have moved off the preferred port; ownership
+        // and stale-proxy cleanup follow the port it actually bound.
         if status.system_proxy {
-            self.record_proxy_ownership(store.settings.mixed_port);
-        } else if crate::proxy::cleanup_stale_owned_proxy(
-            &self.app_data_dir,
-            store.settings.mixed_port,
-        )? {
+            self.record_proxy_ownership(status.mixed_port);
+        } else if crate::proxy::cleanup_stale_owned_proxy(&self.app_data_dir, status.mixed_port)? {
             app_log::warn(
                 "system_proxy",
                 "cleared stale owned proxy while starting core",
@@ -1090,11 +1089,8 @@ impl AppState {
             status = runtime.set_system_proxy(&store, want_system)?;
         }
         if status.system_proxy {
-            self.record_proxy_ownership(store.settings.mixed_port);
-        } else if crate::proxy::cleanup_stale_owned_proxy(
-            &self.app_data_dir,
-            store.settings.mixed_port,
-        )? {
+            self.record_proxy_ownership(status.mixed_port);
+        } else if crate::proxy::cleanup_stale_owned_proxy(&self.app_data_dir, status.mixed_port)? {
             app_log::warn(
                 "system_proxy",
                 "cleared stale owned proxy while restarting core",
@@ -1739,7 +1735,7 @@ impl AppState {
         }
 
         if want_sys && runtime.system_proxy_on {
-            self.record_proxy_ownership(store.settings.mixed_port);
+            self.record_proxy_ownership(runtime.status(&store).mixed_port);
         } else if !want_sys {
             self.clear_proxy_ownership();
         }

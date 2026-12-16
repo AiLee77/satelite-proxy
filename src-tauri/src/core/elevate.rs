@@ -176,7 +176,7 @@ pub fn terminate_pid(pid: u32) -> bool {
         let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
         if h.is_null() {
             // Can't open — either already dead or we lack access. Treat as gone
-            // so the caller proceeds (force_free_port will re-verify).
+            // so the caller proceeds (the next start re-probes the port).
             return !pid_alive(pid);
         }
         // TerminateProcess returns nonzero on success. If the process already

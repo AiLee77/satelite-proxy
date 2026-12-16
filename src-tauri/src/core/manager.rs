@@ -307,90 +307,57 @@ impl CoreManager {
         port_has_listener(port)
     }
 
-    /// Force-free a TCP listen port: kill listeners + short wait.
-    ///
-    /// Important: if nothing is in LISTEN, return immediately (or after one short
-    /// settle). A false `bind` failure without a listener used to spin ~2s and
-    /// made settings restarts feel stuck (e.g. changing route.final).
-    ///
-    /// `residue_wait` bounds the no-listener wait below. It should only be
-    /// the long (~2s) window when the just-stopped core dropped from
-    /// elevated (setuid-root) to unelevated — that is the one case where a
-    /// root-owned socket's teardown can lag behind `wait()`/`try_wait()`
-    /// returning (see call sites). Same-privilege restarts and fresh cold
-    /// starts release ports fast; walking those into the same 2s wall on
-    /// unrelated port residue (stale TIME_WAIT, another app) made every such
-    /// start feel stuck for no reason.
-    pub fn force_free_port(port: u16, residue_wait: Duration) -> AppResult<()> {
-        if Self::is_port_free(port) {
-            return Ok(());
+    /// Wait for ports a core this app just stopped to finish releasing (a
+    /// privileged core's sockets can lag behind `wait()`). Nothing is ended
+    /// here: a port that stays busy is someone else's and was already moved
+    /// away from by `super::ports::plan_ports`.
+    pub fn ensure_ports_free(ports: &[u16], residue_wait: Duration) {
+        let deadline = std::time::Instant::now() + residue_wait;
+        while !ports.iter().all(|p| Self::is_port_free(*p)) && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(50));
         }
-        let mut killed = kill_listeners_on_port(port);
-
-        // No server socket → the bind failure is teardown residue of a
-        // process that just died (accepted sockets linger in states netstat
-        // doesn't list as LISTENING yet still block a fresh bind — Go cores
-        // never set SO_REUSEADDR on Windows). Wait a bounded moment for the
-        // OS to reclaim them instead of walking the new core into the same
-        // wall; if it still can't clear, fall through to the loop below and
-        // let the start surface the real error.
-        if !port_has_listener(port) {
-            let deadline = std::time::Instant::now() + residue_wait;
-            while !Self::is_port_free(port) && std::time::Instant::now() < deadline {
-                if port_has_listener(port) {
-                    // A real listener appeared mid-wait — skip to the kill
-                    // path below instead of idling out the deadline.
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            if Self::is_port_free(port) {
-                return Ok(());
-            }
-        }
-
-        // Real LISTEN holder: wait briefly for kill to take effect (~360ms max).
-        for i in 0..12 {
-            if Self::is_port_free(port) {
-                return Ok(());
-            }
-            if !port_has_listener(port) {
-                return Ok(());
-            }
-            if i == 4 || i == 8 {
-                killed = kill_listeners_on_port(port);
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        if Self::is_port_free(port) || !port_has_listener(port) {
-            return Ok(());
-        }
-        let manual = if cfg!(windows) {
-            format!("netstat -ano | findstr :{port}")
-        } else {
-            format!("sudo lsof -iTCP:{port} -sTCP:LISTEN")
-        };
-        let snapshot = port_socket_snapshot(port);
-        Err(AppError::Core(format!(
-            "端口 {port} 仍被占用（已尝试结束监听进程: {killed}）。可手动: {manual}\n当前端口状态: {snapshot}"
-        )))
     }
 
-    /// Ensure mixed + API ports are free (kill leftovers from previous runs).
-    ///
-    /// `residue_wait` — see [`Self::force_free_port`] — should be the long
-    /// window only when this start is dropping privilege from the just-
-    /// stopped core (elevated/setuid-root → unelevated); same-privilege
-    /// restarts and cold starts pass the short window.
-    pub fn ensure_ports_free(ports: &[u16], residue_wait: Duration) -> AppResult<()> {
-        let list: Vec<u16> = ports.iter().copied().filter(|p| *p != 0).collect();
-        if list.is_empty() {
-            return Ok(());
+    /// End the listeners on `ports` that are provably cores this instance
+    /// started on an earlier run (see `ports::is_own_leftover`). Listeners
+    /// that fail the check — another app, another Satelite instance, or a
+    /// process whose path or start time could not be read — are never
+    /// touched. Returns the number reclaimed.
+    pub fn reclaim_own_leftovers(ports: &[u16], record: &super::ports::LeftoverRecord) -> usize {
+        let mut reclaimed = 0;
+        for &port in ports {
+            if port == 0 || Self::is_port_free(port) {
+                continue;
+            }
+            for listener in listener_processes_on_port(port) {
+                if !record
+                    .entries()
+                    .iter()
+                    .any(|entry| super::ports::is_own_leftover(&listener, entry))
+                {
+                    crate::app_log::warn(
+                        "core",
+                        format!(
+                            "端口 {port} 被其他进程占用（PID {}），不结束该进程",
+                            listener.pid
+                        ),
+                    );
+                    continue;
+                }
+                crate::app_log::info(
+                    "core",
+                    format!(
+                        "回收本应用上次残留的内核进程 PID {}（端口 {port}）",
+                        listener.pid
+                    ),
+                );
+                if super::ports::terminate(listener.pid) {
+                    reclaimed += 1;
+                }
+            }
         }
-        for &p in &list {
-            Self::force_free_port(p, residue_wait)?;
-        }
-        Ok(())
+        reclaimed
     }
 
     /// Start core.
@@ -410,7 +377,9 @@ impl CoreManager {
         extra_ports: &[u16],
         elevated: bool,
         resource_dir: Option<&Path>,
+        leftovers: &super::ports::LeftoverRecord,
     ) -> AppResult<()> {
+        let record = leftovers.clone();
         match self.start_with_ports_inner(
             kind,
             binary,
@@ -421,6 +390,7 @@ impl CoreManager {
             extra_ports,
             elevated,
             resource_dir,
+            record.clone(),
         ) {
             Err(e) if is_stale_cache_db_error(&e.to_string()) => {
                 // A previous session (usually setuid-root under TUN) left
@@ -451,6 +421,7 @@ impl CoreManager {
                         extra_ports,
                         elevated,
                         resource_dir,
+                        record,
                     );
                 }
                 Err(e)
@@ -471,6 +442,7 @@ impl CoreManager {
         extra_ports: &[u16],
         elevated: bool,
         _resource_dir: Option<&Path>,
+        leftover_record: super::ports::LeftoverRecord,
     ) -> AppResult<()> {
         self.poll();
         if matches!(self.state, CoreState::Running | CoreState::Starting) {
@@ -485,7 +457,7 @@ impl CoreManager {
         // start unelevated) — a root-owned socket's teardown can lag behind
         // `wait()` returning. Same-privilege restarts (both elevated, both
         // not) and cold starts (no previous binary) release ports quickly;
-        // see `force_free_port`.
+        // see `ensure_ports_free`.
         #[cfg(target_os = "macos")]
         let dropping_privilege = !elevated
             && self
@@ -515,7 +487,12 @@ impl CoreManager {
             }
         }
         if !ports.is_empty() {
-            Self::ensure_ports_free(&ports, port_residue_wait)?;
+            // Only a core this instance started earlier (recorded in its own
+            // data directory) is reclaimed. Anything else on the port is left
+            // running; `super::ports::plan_ports` already moved our listeners
+            // away from busy ports before this call.
+            Self::reclaim_own_leftovers(&ports, &leftover_record);
+            Self::ensure_ports_free(&ports, port_residue_wait);
         }
         self.owned_ports = ports.clone();
 
@@ -554,12 +531,9 @@ impl CoreManager {
         if !skip_check {
             Self::check_config(kind, binary, config)?;
         }
-        // Light re-check only (first ensure_ports_free already waited if needed).
-        for &p in &ports {
-            if !Self::is_port_free(p) && port_has_listener(p) {
-                Self::force_free_port(p, Duration::from_millis(2000))?;
-            }
-        }
+        // Our own leftover may have reappeared during the pre-check; other
+        // holders stay and surface through the core's own bind error.
+        Self::reclaim_own_leftovers(&ports, &leftover_record);
 
         fs::create_dir_all(log_dir).map_err(|e| AppError::Core(format!("create log dir: {e}")))?;
         // One file per wall-clock hour. Core restarts within that hour append,
@@ -835,14 +809,14 @@ impl CoreManager {
     /// (process-exited and socket-released are not the same instant — the OS
     /// can lag a moment after `wait()`/`try_wait()` returns). Bounded so a
     /// stuck/leaked port never hangs a restart; the next start's own
-    /// `ensure_ports_free` sweep is the final backstop either way.
+    /// port sweep at the next start is the final backstop either way.
     ///
     /// The wait condition is true bindability (`is_port_free`), not merely
     /// the netstat LISTEN row: a killed process's accepted sockets linger in
     /// non-LISTENING states that netstat doesn't attribute to anyone, yet
     /// they still block a fresh bind (Go cores never set SO_REUSEADDR on
     /// Windows). A visible foreign listener breaks the wait early —
-    /// `ensure_ports_free` is the one allowed to kill it.
+    /// next start's `reclaim_own_leftovers` handles our own leftover.
     ///
     /// Callers opt in explicitly (rather than this running inside `stop()`
     /// itself) because it probes each port, which `force_shutdown` must
@@ -866,7 +840,7 @@ impl CoreManager {
     /// process creation once shutdown is in progress, so spawning `netstat`
     /// from the exit callback produces a visible "netstat failed to start"
     /// error. The managed sidecar/elevated PID is stopped directly above; any
-    /// stale listener is handled by `ensure_ports_free` on the next startup.
+    /// stale listener is handled by `reclaim_own_leftovers` on the next startup.
     pub fn force_shutdown(&mut self) {
         let _ = self.stop();
         self.state = CoreState::Stopped;
@@ -1119,162 +1093,82 @@ fn port_has_listener(port: u16) -> bool {
     !listener_pids_on_port(port).is_empty()
 }
 
-/// Snapshot of every socket on `port` (any TCP state, any owner) for diagnostics
-/// when `force_free_port` gives up. Unlike `listener_pids_on_port`, this is not
-/// filtered to LISTEN, so it also surfaces TIME_WAIT/CLOSE_WAIT stragglers and
-/// the owning user, to tell "not really free" apart from "kernel still cooling
-/// the port down" without asking the user to re-run `lsof` by hand.
-fn port_socket_snapshot(port: u16) -> String {
-    #[cfg(unix)]
-    {
-        let out = Command::new("lsof")
-            .args(["-nP", &format!("-iTCP:{port}")])
-            .output();
-        match out {
-            Ok(out) if !out.stdout.is_empty() => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let lines: Vec<&str> = text.lines().collect();
-                if lines.len() <= 1 {
-                    "无 lsof 记录".into()
-                } else {
-                    lines.join(" | ")
-                }
+/// Processes listening on `port`, with the image path and start time when
+/// the OS reports them. This app's own PID is excluded.
+fn listener_processes_on_port(port: u16) -> Vec<super::ports::ListenerProcess> {
+    listener_pids_on_port(port)
+        .into_iter()
+        .map(|pid| {
+            let (image_path, started_at) = super::ports::process_facts(pid);
+            super::ports::ListenerProcess {
+                pid,
+                image_path,
+                started_at,
             }
-            Ok(_) => "无 lsof 记录".into(),
-            Err(e) => format!("lsof 不可用: {e}"),
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let mut cmd = Command::new("netstat");
-        cmd.args(["-ano"]);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let needle = format!(":{port}");
-        match cmd.output() {
-            Ok(out) => {
-                let text = String::from_utf8_lossy(&out.stdout);
-                let matches: Vec<&str> = text.lines().filter(|l| l.contains(&needle)).collect();
-                if matches.is_empty() {
-                    "无 netstat 记录".into()
-                } else {
-                    matches.join(" | ")
-                }
-            }
-            Err(e) => format!("netstat 不可用: {e}"),
-        }
-    }
+        })
+        .collect()
 }
 
 fn listener_pids_on_port(port: u16) -> Vec<u32> {
-    #[cfg(unix)]
-    {
-        let out = Command::new("lsof")
-            .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
-            .output();
-        let Ok(out) = out else {
-            return Vec::new();
-        };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let mut pids: Vec<u32> = text.lines().filter_map(|l| l.trim().parse().ok()).collect();
-        pids.sort_unstable();
-        pids.dedup();
-        let self_pid = std::process::id();
-        pids.retain(|p| *p != self_pid);
-        pids
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = port;
-        Vec::new()
-    }
+    let pids = raw_listener_pids_on_port(port);
+    let self_pid = std::process::id();
+    let mut pids: Vec<u32> = pids.into_iter().filter(|p| *p != self_pid).collect();
+    pids.sort_unstable();
+    pids.dedup();
+    pids
 }
 
-/// Kill PIDs listening on `port` (TCP LISTEN). Returns a short summary string.
-fn kill_listeners_on_port(port: u16) -> String {
-    #[cfg(unix)]
-    {
-        let pids = listener_pids_on_port(port);
-        if pids.is_empty() {
-            return "未找到监听进程".into();
+#[cfg(unix)]
+fn raw_listener_pids_on_port(port: u16) -> Vec<u32> {
+    let out = Command::new("lsof")
+        .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
+        .output();
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| line.trim().parse().ok())
+        .collect()
+}
+
+/// Windows `netstat -ano` lists every TCP row with the owning PID last.
+#[cfg(not(unix))]
+fn raw_listener_pids_on_port(port: u16) -> Vec<u32> {
+    let mut cmd = Command::new("netstat");
+    cmd.args(["-ano"]);
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let needle = format!(":{port}");
+    let mut pids = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if !trimmed.to_ascii_uppercase().contains("LISTENING") {
+            continue;
         }
-        let mut killed = Vec::new();
-        for pid in pids {
-            // setuid core keeps ruid=user so TERM/KILL from the app works.
-            let _ = Command::new("kill")
-                .args(["-TERM", &pid.to_string()])
-                .status();
-            std::thread::sleep(Duration::from_millis(80));
-            let still = Command::new("kill")
-                .args(["-0", &pid.to_string()])
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if still {
-                let _ = Command::new("kill")
-                    .args(["-KILL", &pid.to_string()])
-                    .status();
-            }
-            killed.push(pid.to_string());
-        }
-        format!("已结束 PID {}", killed.join(","))
-    }
-    #[cfg(not(unix))]
-    {
-        // netstat -ano lists every TCP row with the owning PID in the last column.
-        // We find rows whose local address ends with ":<port>" in LISTENING state,
-        // then taskkill each owning PID.
-        let mut cmd = Command::new("netstat");
-        cmd.args(["-ano"]);
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        let out = match cmd.output() {
-            Ok(o) => o,
-            Err(e) => return format!("netstat 不可用: {e}"),
+        let mut fields = trimmed.split_whitespace();
+        // Row shape: "TCP  127.0.0.1:2080  0.0.0.0:0  LISTENING  10528".
+        // The local address must end with this port; a remote address or a
+        // longer port (20800) must not match.
+        let Some(local) = fields.nth(1) else {
+            continue;
         };
-        let text = String::from_utf8_lossy(&out.stdout);
-        let needle = format!(":{port}");
-        let mut pids: Vec<u32> = Vec::new();
-        for line in text.lines() {
-            let trimmed = line.trim();
-            // Row shape: "  TCP    127.0.0.1:2080     0.0.0.0:0    LISTENING    10528"
-            if !trimmed.to_ascii_uppercase().contains("LISTENING") {
-                continue;
-            }
-            if !trimmed.contains(&needle) {
-                continue;
-            }
-            // PID is the last whitespace-delimited token.
-            if let Some(pid) = trimmed
-                .split_whitespace()
-                .last()
-                .and_then(|s| s.parse().ok())
-            {
-                pids.push(pid);
-            }
+        if !local.ends_with(&needle) {
+            continue;
         }
-        pids.sort_unstable();
-        pids.dedup();
-        // Don't kill ourselves
-        let self_pid = std::process::id();
-        pids.retain(|p| *p != self_pid);
-        if pids.is_empty() {
-            return "未找到监听进程".into();
+        if let Some(pid) = trimmed
+            .split_whitespace()
+            .last()
+            .and_then(|s| s.parse().ok())
+        {
+            pids.push(pid);
         }
-        let mut killed = Vec::new();
-        for pid in pids {
-            // taskkill /F /T: force-kill the process tree (sing-box may have children).
-            let mut k = Command::new("taskkill");
-            k.args(["/F", "/T", "/PID", &pid.to_string()]);
-            #[cfg(target_os = "windows")]
-            k.creation_flags(CREATE_NO_WINDOW);
-            match k.status() {
-                Ok(s) if s.success() => killed.push(pid.to_string()),
-                _ => killed.push(format!("{pid}?(失败)")),
-            }
-        }
-        format!("已结束 PID {}", killed.join(","))
     }
+    pids
 }
 
 /// Last `limit` lines of a log file, read efficiently from the end (a 256 KB

@@ -843,6 +843,12 @@ function coreDisplayName(kind: string | null | undefined): string {
   const canStart =
     customRuntime || nodeCount > 0 || (!!currentNodeId && statusReady);
   const mixedPort = proxy?.mixed_port ?? settingsPorts.mixed;
+  // A generated-config start moves off a busy configured port (see
+  // core::ports); tell the user why the running port differs from settings.
+  const movedMixedPort =
+    !customRuntime && proxy?.running && mixedPort !== settingsPorts.mixed
+      ? { want: settingsPorts.mixed, got: mixedPort }
+      : null;
   // Multi-listen ports only matter for the generated config (custom mode
   // launches the user's own file; its inbound shows on the config card).
   const extraInbounds = customRuntime ? [] : settingsPorts.extras;
@@ -1818,6 +1824,17 @@ function coreDisplayName(kind: string | null | undefined): string {
             title={extraInbounds.length ? extraListenTooltip : undefined}
           >
             :{mixedPort}
+            {movedMixedPort ? (
+              <span
+                className="sub-type-tag"
+                title={t("dashboard.portMovedHint", {
+                  want: movedMixedPort.want,
+                  got: movedMixedPort.got,
+                })}
+              >
+                {t("dashboard.portMoved")}
+              </span>
+            ) : null}
             {extraInbounds.map((e) => ` :${e.port}`)}
           </div>
           <div className="instrument-kv mono">

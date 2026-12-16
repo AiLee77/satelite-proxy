@@ -226,6 +226,12 @@ pub struct Runtime {
     core_started_at: Option<i64>,
     /// Listen port taken from a user sing-box file (never from settings).
     custom_inbound_port: Option<u16>,
+    /// Listener ports the running (or last) generated-config core actually
+    /// bound. `None` until a generated start planned them; settings keep the
+    /// user's preferred values, so the next start returns to them when free.
+    live_ports: Option<crate::core::ports::PortPlan>,
+    /// Cores this instance started and may reclaim after a crash.
+    leftovers: crate::core::ports::LeftoverRecord,
     custom_has_clash_api: bool,
     custom_has_tun: bool,
     /// Cached (pid, rss_bytes, is_root, fetched-at) from the last successful
@@ -343,6 +349,8 @@ impl Runtime {
             journal_seq: 0,
             core_started_at: None,
             custom_inbound_port: None,
+            live_ports: None,
+            leftovers: crate::core::ports::LeftoverRecord::default(),
             custom_has_clash_api: false,
             custom_has_tun: false,
             core_memory_cache: None,
@@ -430,8 +438,12 @@ impl Runtime {
             outbound_mode: store.settings.outbound_mode.as_str().to_string(),
             mixed_port: self
                 .custom_inbound_port
+                .or_else(|| self.live_ports.as_ref().map(|plan| plan.mixed_port))
                 .unwrap_or(store.settings.mixed_port),
-            api_port: store.settings.api_port,
+            api_port: self
+                .live_ports
+                .as_ref()
+                .map_or(store.settings.api_port, |plan| plan.api_port),
             current_node_id: store.settings.current_node_id.clone(),
             error: self.core.last_error().map(|s| s.to_string()),
             core_path: self
@@ -1148,6 +1160,10 @@ impl Runtime {
         if self.core.is_running() {
             return Ok(self.status(store));
         }
+        self.live_ports = None;
+        let record_path = crate::core::ports::leftover_record_path(app_data_dir);
+        self.leftovers = crate::core::ports::LeftoverRecord::load(&record_path);
+        self.leftovers.prune(&record_path);
 
         match store.settings.runtime_source() {
             RuntimeSource::Singbox { id } => {
@@ -1221,27 +1237,8 @@ impl Runtime {
             }
         }
 
-        ensure_listen_port_available_on(
-            store.settings.mixed_port,
-            if store.settings.allow_lan {
-                "0.0.0.0"
-            } else {
-                "127.0.0.1"
-            },
-            "Mixed",
-        )?;
-        ensure_listen_port_available(store.settings.api_port, "Clash API")?;
-        for inb in &store.settings.extra_inbounds {
-            ensure_listen_port_available_on(
-                inb.port,
-                if inb.allow_lan {
-                    "0.0.0.0"
-                } else {
-                    "127.0.0.1"
-                },
-                "Inbound",
-            )?;
-        }
+        let ports = crate::core::ports::plan_ports(&store.settings);
+        note_moved_ports(&ports);
 
         let (bin, _src) = resolve_core_bin(app_data_dir, resource_dir, CoreKind::SingBox);
         let bin = bin.ok_or_else(|| AppError::Core("sing-box binary not found".into()))?;
@@ -1257,13 +1254,13 @@ impl Runtime {
         // clear it when the user has the secret toggle off (see
         // resolve_clash_api_secret / api_secret_enabled).
         let secret = resolve_clash_api_secret(store);
-        let mut opts = build_options(store, secret.clone());
+        let mut opts = build_options_on_ports(store, secret.clone(), Some(&ports));
         opts.sidecar = sidecar_plan.clone();
         // Probe lane for unified-delay tests (see `config::ProbeLane`): a
         // fresh port and secret per start, so a lane of a previous run can
         // never be reached by a stale client.
         let probe = ProbeLane {
-            port: pick_probe_port(&store.settings, sidecar_plan.as_ref()),
+            port: pick_probe_port(&store.settings, sidecar_plan.as_ref(), &ports),
             secret: generate_api_secret(),
         };
         opts.probe = Some(probe.clone());
@@ -1283,21 +1280,19 @@ impl Runtime {
             &bin,
             &config_path,
             &log_dir,
-            store.settings.mixed_port,
-            Some(store.settings.api_port),
-            &store
-                .settings
-                .extra_inbounds
-                .iter()
-                .map(|inb| inb.port)
-                .collect::<Vec<_>>(),
+            ports.mixed_port,
+            Some(ports.api_port),
+            &ports.extra_ports,
             elevated,
             resource_dir,
+            &self.leftovers,
         )?;
+        self.note_core_started(app_data_dir, &bin);
+        self.live_ports = Some(ports.clone());
         self.last_config_path = Some(config_path.clone());
         self.last_binary_path = Some(bin.clone());
 
-        let api = ClashApi::new("127.0.0.1", store.settings.api_port, &secret).with_unified_delay(
+        let api = ClashApi::new("127.0.0.1", ports.api_port, &secret).with_unified_delay(
             UnifiedDelay::Lane(UnifiedLane {
                 port: probe.port,
                 secret: probe.secret,
@@ -1307,16 +1302,15 @@ impl Runtime {
         // when the wintun adapter itself is slow to come up. Health uses a
         // short base window (we hold the runtime lock here), extended on
         // slow-TUN log evidence (see `wait_clash_api_ready`).
-        let (ok, api_seen_ok) =
-            self.wait_clash_api_ready(elevated, &api, Some(store.settings.mixed_port));
+        let (ok, api_seen_ok) = self.wait_clash_api_ready(elevated, &api, Some(ports.mixed_port));
         if !ok {
             let log_hint = self.core_startup_log_hint();
             let _ = self.core.stop();
             let what = crate::core::manager::map_core_startup_hint(&readiness_failure_detail(
                 "sing-box",
                 api_seen_ok,
-                store.settings.mixed_port,
-                store.settings.api_port,
+                ports.mixed_port,
+                ports.api_port,
             ));
             let detail = if log_hint.is_empty() {
                 what
@@ -1447,6 +1441,7 @@ impl Runtime {
             &rest,
             false,
             resource_dir,
+            &self.leftovers,
         ) {
             let _ = sc.manager.stop();
             let hint = sc.manager.last_error().unwrap_or_default();
@@ -1541,27 +1536,8 @@ impl Runtime {
             );
         }
 
-        ensure_listen_port_available_on(
-            store.settings.mixed_port,
-            if store.settings.allow_lan {
-                "0.0.0.0"
-            } else {
-                "127.0.0.1"
-            },
-            "Mixed",
-        )?;
-        ensure_listen_port_available(store.settings.api_port, "Metrics")?;
-        for inb in &store.settings.extra_inbounds {
-            ensure_listen_port_available_on(
-                inb.port,
-                if inb.allow_lan {
-                    "0.0.0.0"
-                } else {
-                    "127.0.0.1"
-                },
-                "Inbound",
-            )?;
-        }
+        let ports = crate::core::ports::plan_ports(&store.settings);
+        note_moved_ports(&ports);
 
         let (bin, _src) = resolve_core_bin(app_data_dir, resource_dir, CoreKind::Xray);
         let bin = bin.ok_or_else(|| {
@@ -1578,7 +1554,7 @@ impl Runtime {
 
         // `mut` is only consumed by the macOS utun pick below.
         #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-        let mut xray_opts = build_options(store, String::new());
+        let mut xray_opts = build_options_on_ports(store, String::new(), Some(&ports));
         #[cfg(target_os = "macos")]
         if store.settings.tun_enabled {
             xray_opts.tun_interface_name = Some(pick_free_darwin_utun_name());
@@ -1613,21 +1589,19 @@ impl Runtime {
             &bin,
             &config_path,
             &log_dir,
-            store.settings.mixed_port,
-            Some(store.settings.api_port),
-            &store
-                .settings
-                .extra_inbounds
-                .iter()
-                .map(|inb| inb.port)
-                .collect::<Vec<_>>(),
+            ports.mixed_port,
+            Some(ports.api_port),
+            &ports.extra_ports,
             elevated,
             resource_dir,
+            &self.leftovers,
         )?;
+        self.note_core_started(app_data_dir, &bin);
+        self.live_ports = Some(ports.clone());
         self.last_config_path = Some(config_path.clone());
         self.last_binary_path = Some(bin.clone());
         self.api = None;
-        let metrics = XrayMetrics::new("127.0.0.1", store.settings.api_port);
+        let metrics = XrayMetrics::new("127.0.0.1", ports.api_port);
         // Readiness = the mixed inbound accepting connections (Xray has no
         // selector/hot-switch API to lean on and nothing else proves user
         // traffic has somewhere to go). The metrics module is probed on the
@@ -1646,7 +1620,7 @@ impl Runtime {
             if !metrics_ok && metrics.health_ok() {
                 metrics_ok = true;
             }
-            if dial_mixed_ok(store.settings.mixed_port) {
+            if dial_mixed_ok(ports.mixed_port) {
                 listening = true;
                 break;
             }
@@ -1675,7 +1649,7 @@ impl Runtime {
             let _ = self.core.stop();
             let what = crate::core::manager::map_core_startup_hint(&format!(
                 "xray started but the mixed inbound never listened at 127.0.0.1:{}（代理端口不可用），已停止内核",
-                store.settings.mixed_port
+                ports.mixed_port
             ));
             let detail = if log_hint.is_empty() {
                 what
@@ -1689,7 +1663,7 @@ impl Runtime {
                 "xray_metrics",
                 format!(
                     "metrics not responding at 127.0.0.1:{} (traffic stats may be blank)",
-                    store.settings.api_port
+                    ports.api_port
                 ),
             );
         }
@@ -1757,27 +1731,8 @@ impl Runtime {
             );
         }
 
-        ensure_listen_port_available_on(
-            store.settings.mixed_port,
-            if store.settings.allow_lan {
-                "0.0.0.0"
-            } else {
-                "127.0.0.1"
-            },
-            "Mixed",
-        )?;
-        ensure_listen_port_available(store.settings.api_port, "Clash API")?;
-        for inb in &store.settings.extra_inbounds {
-            ensure_listen_port_available_on(
-                inb.port,
-                if inb.allow_lan {
-                    "0.0.0.0"
-                } else {
-                    "127.0.0.1"
-                },
-                "Inbound",
-            )?;
-        }
+        let ports = crate::core::ports::plan_ports(&store.settings);
+        note_moved_ports(&ports);
 
         let (bin, _src) = resolve_core_bin(app_data_dir, resource_dir, CoreKind::Mihomo);
         let bin = bin.ok_or_else(|| {
@@ -1791,7 +1746,10 @@ impl Runtime {
 
         // Reuse the persisted clash_api secret (same policy as sing-box).
         let secret = resolve_clash_api_secret(store);
-        let built = build_mihomo_config(&nodes, &build_options(store, secret.clone()))?;
+        let built = build_mihomo_config(
+            &nodes,
+            &build_options_on_ports(store, secret.clone(), Some(&ports)),
+        )?;
         let config_path = write_active_yaml_config(app_data_dir, &built.yaml)?;
         // Mirror the selected node onto the store when the persisted pick is
         // absent or incompatible (the generator falls back likewise), so the
@@ -1820,24 +1778,22 @@ impl Runtime {
             &bin,
             &config_path,
             &log_dir,
-            store.settings.mixed_port,
-            Some(store.settings.api_port),
-            &store
-                .settings
-                .extra_inbounds
-                .iter()
-                .map(|inb| inb.port)
-                .collect::<Vec<_>>(),
+            ports.mixed_port,
+            Some(ports.api_port),
+            &ports.extra_ports,
             elevated,
             resource_dir,
+            &self.leftovers,
         )?;
+        self.note_core_started(app_data_dir, &bin);
+        self.live_ports = Some(ports.clone());
         self.last_config_path = Some(config_path.clone());
         self.last_binary_path = Some(bin.clone());
 
         // The generated config sets `unified-delay`, so the API's answer is
         // already the warm request. Custom mihomo profiles stay unmarked:
         // whether they set it is not known.
-        let api = ClashApi::new("127.0.0.1", store.settings.api_port, &secret)
+        let api = ClashApi::new("127.0.0.1", ports.api_port, &secret)
             .with_unified_delay(UnifiedDelay::Core);
         let max_wait = if elevated {
             Duration::from_secs(10)
@@ -1852,7 +1808,7 @@ impl Runtime {
                 api_seen_ok = true;
                 // Same gate as sing-box: report running only once the mixed
                 // inbound actually accepts connections.
-                if dial_mixed_ok(store.settings.mixed_port) {
+                if dial_mixed_ok(ports.mixed_port) {
                     ok = true;
                     break;
                 }
@@ -1869,8 +1825,8 @@ impl Runtime {
             let what = crate::core::manager::map_core_startup_hint(&readiness_failure_detail(
                 "mihomo",
                 api_seen_ok,
-                store.settings.mixed_port,
-                store.settings.api_port,
+                ports.mixed_port,
+                ports.api_port,
             ));
             let detail = if log_hint.is_empty() {
                 what
@@ -1974,6 +1930,7 @@ impl Runtime {
 
         let log_dir = app_data_dir.join("logs");
         let elevated = insight.has_tun;
+        let leftovers = self.leftovers.clone();
         self.core.start_with_ports(
             CoreKind::SingBox,
             &bin,
@@ -1984,7 +1941,9 @@ impl Runtime {
             &[],
             elevated,
             resource_dir,
+            &leftovers,
         )?;
+        self.note_core_started(app_data_dir, &bin);
         self.last_config_path = Some(config_path.clone());
         self.last_binary_path = Some(bin.clone());
         self.custom_inbound_port = insight.inbound_port;
@@ -2074,6 +2033,7 @@ impl Runtime {
 
         let log_dir = app_data_dir.join("logs");
         let elevated = insight.has_tun;
+        let leftovers = self.leftovers.clone();
         self.core.start_with_ports(
             CoreKind::Mihomo,
             &bin,
@@ -2084,7 +2044,9 @@ impl Runtime {
             &[],
             elevated,
             resource_dir,
+            &leftovers,
         )?;
+        self.note_core_started(app_data_dir, &bin);
         self.last_config_path = Some(config_path.clone());
         self.last_binary_path = Some(bin.clone());
         self.custom_inbound_port = insight.inbound_port;
@@ -2167,6 +2129,7 @@ impl Runtime {
 
         let log_dir = app_data_dir.join("logs");
         let elevated = insight.has_tun;
+        let leftovers = self.leftovers.clone();
         self.core.start_with_ports(
             CoreKind::Xray,
             &bin,
@@ -2177,7 +2140,9 @@ impl Runtime {
             &[],
             elevated,
             resource_dir,
+            &leftovers,
         )?;
+        self.note_core_started(app_data_dir, &bin);
         self.last_config_path = Some(config_path.clone());
         self.last_binary_path = Some(bin.clone());
         self.custom_inbound_port = insight.inbound_port;
@@ -2235,7 +2200,11 @@ impl Runtime {
                     )
                 })?
             } else {
-                store.settings.mixed_port
+                // The OS proxy must point at the port the core bound this
+                // run, which may differ from the preferred one in settings.
+                self.live_ports
+                    .as_ref()
+                    .map_or(store.settings.mixed_port, |plan| plan.mixed_port)
             };
             let snap = self.system_proxy.enable("127.0.0.1", port)?;
             self.proxy_snapshot = Some(snap);
@@ -2369,6 +2338,41 @@ impl Runtime {
     }
 }
 
+/// Log the listener ports this start moved away from a busy configured one,
+/// so the user can find why the running port differs from the settings page.
+fn note_moved_ports(plan: &crate::core::ports::PortPlan) {
+    for (want, got) in &plan.moved {
+        crate::app_log::warn(
+            "core",
+            format!("端口 {want} 已被占用，本次改用端口 {got}（设置中的值未改动）"),
+        );
+    }
+}
+
+impl Runtime {
+    /// Remember the core this start launched, so a later run can tell its
+    /// leftover apart from any other process on the same port.
+    fn note_core_started(&mut self, app_data_dir: &Path, binary: &Path) {
+        let Some(pid) = self.core.pid() else {
+            return;
+        };
+        let started_at = crate::core::ports::process_facts(pid)
+            .1
+            .unwrap_or_else(crate::core::ports::now_epoch_secs);
+        let canonical = std::fs::canonicalize(binary).unwrap_or_else(|_| binary.to_path_buf());
+        let mut record = std::mem::take(&mut self.leftovers);
+        record.remember(
+            &crate::core::ports::leftover_record_path(app_data_dir),
+            crate::core::ports::StartedCore {
+                pid,
+                binary: canonical.display().to_string(),
+                started_at,
+            },
+        );
+        self.leftovers = record;
+    }
+}
+
 impl Default for Runtime {
     fn default() -> Self {
         Self::new()
@@ -2432,11 +2436,35 @@ fn readiness_failure_detail(
 /// Shared BuildOptions for both generators (sing-box and Xray). The api
 /// secret is only consumed by the sing-box clash_api; Xray ignores it.
 pub(crate) fn build_options(store: &AppStore, api_secret: String) -> BuildOptions {
+    build_options_on_ports(store, api_secret, None)
+}
+
+/// `ports` overrides the listener ports embedded in the generated config
+/// (the ones this start actually binds); settings keep the preferred values.
+pub(crate) fn build_options_on_ports(
+    store: &AppStore,
+    api_secret: String,
+    ports: Option<&crate::core::ports::PortPlan>,
+) -> BuildOptions {
+    let (mixed_port, api_port, extra_inbounds) = match ports {
+        Some(plan) => (plan.mixed_port, plan.api_port, {
+            let mut extra = store.settings.extra_inbounds.clone();
+            for (inbound, port) in extra.iter_mut().zip(&plan.extra_ports) {
+                inbound.port = *port;
+            }
+            extra
+        }),
+        None => (
+            store.settings.mixed_port,
+            store.settings.api_port,
+            store.settings.extra_inbounds.clone(),
+        ),
+    };
     BuildOptions {
-        mixed_port: store.settings.mixed_port,
+        mixed_port,
         allow_lan: store.settings.allow_lan,
-        api_port: store.settings.api_port,
-        extra_inbounds: store.settings.extra_inbounds.clone(),
+        api_port,
+        extra_inbounds,
         api_secret,
         current_node_id: store.settings.current_node_id.clone(),
         log_level: "info".into(),
@@ -2468,9 +2496,14 @@ pub(crate) fn build_options(store: &AppStore, api_secret: String) -> BuildOption
 /// out as free right now, as long as this start configures no other listener
 /// on it. Those are free at this moment too — the previous core has been
 /// stopped — so without the exclusion the OS could well pick the mixed port.
-fn pick_probe_port(settings: &crate::domain::AppSettings, sidecar: Option<&SidecarPlan>) -> u16 {
-    let mut taken = vec![settings.mixed_port, settings.api_port, DIAG_INBOUND_PORT];
-    taken.extend(settings.extra_inbounds.iter().map(|inbound| inbound.port));
+fn pick_probe_port(
+    _settings: &crate::domain::AppSettings,
+    sidecar: Option<&SidecarPlan>,
+    ports: &crate::core::ports::PortPlan,
+) -> u16 {
+    // Exclude the ports this start actually binds, not the preferred ones.
+    let mut taken = vec![ports.mixed_port, ports.api_port, DIAG_INBOUND_PORT];
+    taken.extend(ports.extra_ports.iter().copied());
     if let Some(plan) = sidecar {
         taken.extend(plan.ports.iter().map(|entry| entry.port));
     }
@@ -2956,7 +2989,9 @@ mod probe_port_tests {
         };
         let taken = [2080, 19090, 2081, 20890, DIAG_INBOUND_PORT];
 
-        let port = pick_probe_port(&store.settings, Some(&plan));
+        // Free ports on this machine, so the plan keeps the configured ones.
+        let ports = crate::core::ports::plan_ports(&store.settings);
+        let port = pick_probe_port(&store.settings, Some(&plan), &ports);
         assert!(
             !taken.contains(&port),
             "lane port {port} collides with a listener"
@@ -2967,7 +3002,7 @@ mod probe_port_tests {
             "the core has to be able to bind the lane port"
         );
 
-        let bare = pick_probe_port(&store.settings, None);
+        let bare = pick_probe_port(&store.settings, None, &ports);
         assert!(
             !taken[..3].contains(&bare),
             "lane port {bare} collides with a listener"
