@@ -1391,11 +1391,32 @@ mod cwd_tests {
         let config = tmp.join("active.json");
         std::fs::write(&config, "{}").unwrap();
 
+        // MSYS pwd prints /tmp/... which Windows canonicalize cannot resolve.
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = std::process::Command::new("cmd.exe");
+            cmd.args(["/D", "/U", "/C", "cd"]);
+            cmd
+        };
+        #[cfg(not(windows))]
         let mut cmd = std::process::Command::new("pwd");
         if let Some(dir) = config.parent() {
             cmd.current_dir(dir);
         }
-        let out = cmd.output().expect("spawn pwd");
+        let out = cmd.output().expect("query child cwd");
+        assert!(out.status.success(), "cwd query failed: {out:?}");
+        #[cfg(windows)]
+        let printed = {
+            use std::os::windows::ffi::OsStringExt;
+            let mut path: Vec<_> = out.stdout.chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            while matches!(path.last(), Some(10 | 13)) {
+                path.pop();
+            }
+            std::ffi::OsString::from_wide(&path)
+        };
+        #[cfg(not(windows))]
         let printed = String::from_utf8_lossy(&out.stdout).trim().to_string();
 
         // Canonicalize both sides: macOS temp dirs are often symlinks
