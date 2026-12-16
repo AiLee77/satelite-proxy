@@ -1485,6 +1485,48 @@ impl AppState {
             if !manual && !store.settings.auto_select.is_smart() {
                 return Err(crate::error::AppError::Core("智能切换已关闭".into()));
             }
+            // A chain picked as the current "node" (`chain:<id>`): only the
+            // sing-box main core on a generated config can route through it,
+            // and only as a manual pick (the smart engine never picks chains).
+            if let Some(chain_id) = node_id.strip_prefix(crate::config::CHAIN_SELECTION_PREFIX) {
+                if !manual {
+                    return Err(crate::error::AppError::Core(
+                        "智能切换不适用于代理链".into(),
+                    ));
+                }
+                if core_kind != crate::core::CoreKind::SingBox {
+                    return Err(crate::error::AppError::Core(
+                        "代理链仅在 sing-box 主内核下可用，请先切换内核".into(),
+                    ));
+                }
+                let chain = store
+                    .chains
+                    .iter()
+                    .find(|c| c.id == chain_id)
+                    .cloned()
+                    .ok_or_else(|| crate::error::AppError::NotFound(node_id.to_string()))?;
+                let nodes = store.enabled_nodes();
+                let tags: Vec<String> = nodes.iter().map(crate::config::outbound_tag).collect();
+                let entry = crate::config::chain_entry_tags(
+                    std::slice::from_ref(&chain),
+                    &store.pools,
+                    &nodes,
+                    &tags,
+                    &store.enabled_node_subscriptions(),
+                )
+                .get(chain_id)
+                .cloned()
+                .ok_or_else(|| {
+                    crate::error::AppError::Core(
+                        "该链路当前无法解析（节点或节点池失效），请先编辑链路".into(),
+                    )
+                })?;
+                return Ok((
+                    entry,
+                    close_if_enabled && store.settings.close_connections_on_switch,
+                    false,
+                ));
+            }
             let node = store
                 .find_node(node_id)
                 .ok_or_else(|| crate::error::AppError::NotFound(node_id.to_string()))?;

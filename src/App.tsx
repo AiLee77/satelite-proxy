@@ -33,6 +33,9 @@ const ConfigPage = lazy(() =>
 const NodesPage = lazy(() =>
   import("./pages/NodesPage").then((m) => ({ default: m.NodesPage })),
 );
+const ChainPage = lazy(() =>
+  import("./pages/ChainPage").then((m) => ({ default: m.ChainPage })),
+);
 const TrafficPage = lazy(() =>
   import("./pages/TrafficPage").then((m) => ({ default: m.TrafficPage })),
 );
@@ -88,6 +91,7 @@ function ProShell() {
           {nav !== "dashboard" && (
             <Suspense fallback={<PageFallback />}>
               {nav === "config" && <ConfigPage />}
+              {nav === "chain" && <ChainPage />}
               {nav === "nodes" && <NodesPage />}
               {nav === "traffic" && <TrafficPage />}
               {nav === "logs" && <LogsPage />}

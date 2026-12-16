@@ -3,6 +3,7 @@ import {
   getProxyStatus,
   getSettings,
   listAllNodes,
+  listChains,
   listSubscriptions,
   onProxySnapshot,
   peekProxyStatus,
@@ -11,6 +12,7 @@ import {
   stopProxy,
   testNodesLatency,
 } from "../../api";
+import { chainIdOf, isChainId } from "../../chainNode";
 import { GlassSeg } from "../../components/GlassSeg";
 import { ErrorModal } from "../../components/ErrorModal";
 import { HeroVisual } from "../../components/HeroVisual";
@@ -18,7 +20,7 @@ import { useCaptureModeSwitch } from "../../hooks/useCaptureModeSwitch";
 import { useVisibleInterval } from "../../hooks/useVisibleInterval";
 import { useI18n } from "../../i18n";
 import { subLabel } from "../../nodeTooltip";
-import type {
+import type { ProxyChain,
   ProxyNode,
   ProxyStatus,
   SubscriptionView,
@@ -55,6 +57,8 @@ export function SimpleConnectPage({ onGoServers, onGoTraffic }: Props) {
     peekProxyStatus(),
   );
   const [node, setNode] = useState<ProxyNode | null>(null);
+  // The chain in use when the current selection is a chain (`chain:<id>`).
+  const [currentChain, setCurrentChain] = useState<ProxyChain | null>(null);
   const [nodeCount, setNodeCount] = useState(0);
   const [subs, setSubs] = useState<SubscriptionView[]>([]);
   const [nodeReady, setNodeReady] = useState(false);
@@ -81,6 +85,14 @@ export function SimpleConnectPage({ onGoServers, onGoTraffic }: Props) {
         const id = settings?.current_node_id;
         loadedIdRef.current = id ?? null;
         setNode(id ? (nodes.find((n) => n.id === id) ?? null) : nodes[0] ?? null);
+        // A chain pick names no node: show the chain itself (sing-box only).
+        setCurrentChain(
+          isChainId(id)
+            ? (await listChains().catch(() => [] as ProxyChain[])).find(
+                (c) => c.id === chainIdOf(id as string),
+              ) ?? null
+            : null,
+        );
         setNodeCount(nodes.length);
         setSubs(subList);
         setNodeReady(true);
@@ -245,7 +257,7 @@ export function SimpleConnectPage({ onGoServers, onGoTraffic }: Props) {
           name: proxy?.runtime_profile_name || t("config.singbox"),
         })
       : running
-        ? node?.name ?? t("dashboard.disconnected")
+        ? (currentChain?.name ?? node?.name ?? t("dashboard.disconnected"))
         : isError
           ? t("dashboard.errorTitle")
           : t("dashboard.disconnected");
@@ -254,17 +266,19 @@ export function SimpleConnectPage({ onGoServers, onGoTraffic }: Props) {
     ? null
     : customRuntime
       ? t("config.customReadonly")
-      : running
-        ? [node?.protocol?.toUpperCase(), testing ? "…" : fmtLatency(node?.latency_ms)]
-            .filter(Boolean)
-            .join(" · ")
+      : running && currentChain
+        ? t("dashboard.chainSub")
+        : running
+          ? [node?.protocol?.toUpperCase(), testing ? "…" : fmtLatency(node?.latency_ms)]
+              .filter(Boolean)
+              .join(" · ")
         : t("dashboard.desc");
 
   // Owning subscription of the node in use — the same inline
   // `名字(id:末4位)` format as the node hover card and group headers.
   // Absent for custom configs and for nodes without a subscription.
   const nodeSub =
-    running && !customRuntime
+    running && !customRuntime && !currentChain
       ? subLabel(node?.subscription_name, node?.subscription_id)
       : undefined;
 

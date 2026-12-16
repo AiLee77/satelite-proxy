@@ -50,7 +50,6 @@ import type {
   ThemeId,
 } from "../types";
 import { RulesPage } from "./RulesPage";
-import { ChainPage } from "./ChainPage";
 import { DnsPage } from "./DnsPage";
 import { HostsPage } from "./HostsPage";
 
@@ -236,11 +235,6 @@ export function SettingsPage() {
           id: "rules" as const,
           label: t("settings.tabRules"),
           hint: t("settings.hintRules"),
-        },
-        {
-          id: "chain" as const,
-          label: t("settings.tabChain"),
-          hint: t("settings.hintChain"),
         },
         {
           id: "multiCore" as const,
@@ -1163,8 +1157,6 @@ export function SettingsPage() {
       >
         {servicesOpen && <ServiceStatusModal onClose={() => setServicesOpen(false)} />}
         {!customRuntime && visibleTab === "rules" && <RulesPage embedded />}
-
-        {!customRuntime && visibleTab === "chain" && <ChainPage embedded />}
 
         {visibleTab === "multiCore" && settings && (
           <section className="settings-panel" aria-label="Core settings">

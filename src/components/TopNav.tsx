@@ -16,6 +16,7 @@ const ITEMS: NavItem[] = [
   { key: "dashboard", labelKey: "dashboard.title" },
   { key: "nodes", labelKey: "nodes.title" },
   { key: "config", labelKey: "config.title" },
+  { key: "chain", labelKey: "nav.chain" },
   { key: "traffic", labelKey: "traffic.title" },
   { key: "logs", labelKey: "logs.title" },
   { key: "settings", labelKey: "settings.title" },

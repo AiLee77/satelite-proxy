@@ -2407,7 +2407,25 @@ impl AppStore {
         usage
     }
 
+    /// A chain picked as the current selection (`chain:<id>`, sing-box
+    /// main core on a generated config) cannot be deleted until another
+    /// node or chain is picked.
+    pub fn chain_in_use(&self, id: &str) -> bool {
+        self.settings.core_type == "singbox"
+            && !self.settings.runtime_source().is_custom()
+            && self
+                .settings
+                .current_node_id
+                .as_deref()
+                .is_some_and(|cur| cur == format!("{}{id}", crate::config::CHAIN_SELECTION_PREFIX))
+    }
+
     pub fn delete_chain(&mut self, id: &str) -> AppResult<()> {
+        if self.chain_in_use(id) {
+            return Err(AppError::Config(
+                "该链路正在使用中，请先切换到其他节点或链路再删除".into(),
+            ));
+        }
         let referencing_rules: Vec<String> = self
             .rule_sets
             .iter()
@@ -6090,6 +6108,45 @@ mod tests {
     }
 
     #[test]
+    #[test]
+    fn chain_in_use_cannot_be_deleted_until_another_pick() {
+        let mut s = AppStore::default();
+        s.nodes.push(mk_stored_node("n1", "A"));
+        s.nodes.push(mk_stored_node("n2", "B"));
+        let chain = s
+            .create_chain(
+                "c",
+                vec![
+                    crate::domain::ChainHop::Node {
+                        node_id: "n1".into(),
+                    },
+                    crate::domain::ChainHop::Node {
+                        node_id: "n2".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        let entry = s.nodes[0].node.clone();
+        s.chains.push(chain.clone());
+        s.settings.core_type = "singbox".into();
+        s.settings.current_node_id = Some(format!(
+            "{}{}",
+            crate::config::CHAIN_SELECTION_PREFIX,
+            chain.id
+        ));
+        assert!(s.chain_in_use(&chain.id));
+        let err = s.delete_chain(&chain.id).unwrap_err().to_string();
+        assert!(err.contains("正在使用中"), "{err}");
+        assert!(s.chains.iter().any(|c| c.id == chain.id));
+        // another core / custom config: the chain is not routable, so not "in use"
+        s.settings.core_type = "mihomo".into();
+        assert!(!s.chain_in_use(&chain.id));
+        s.settings.core_type = "singbox".into();
+        s.settings.current_node_id = Some(entry.id.clone());
+        s.delete_chain(&chain.id).unwrap();
+        assert!(s.chains.is_empty());
+    }
+
     fn delete_chain_blocked_while_a_rule_set_references_it() {
         use crate::domain::{ChainHop, Rule, RuleSet, RuleSetStrategy, RuleTarget, RuleType};
         let mut store = AppStore::default();

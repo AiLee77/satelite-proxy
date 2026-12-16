@@ -1,5 +1,6 @@
 export type NavKey =
   | "dashboard"
+  | "chain"
   | "config"
   | "nodes"
   | "traffic"

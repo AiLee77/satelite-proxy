@@ -12,6 +12,7 @@ import {
   getProxyStatus,
   getSettings,
   listAllNodes,
+  listChains,
   listCustomConfigNodes,
   listNodeIds,
   onNodeLatencyChanged,
@@ -38,6 +39,7 @@ import { RestoreDeletedNodesModal } from "../components/RestoreDeletedNodesModal
 import { NodeDetailModal } from "../components/NodeDetailModal";
 import { useI18n } from "../i18n";
 import { nodeFeatureBadges, nodeTip } from "../nodeTooltip";
+import { chainVirtualNodes, isChainId } from "../chainNode";
 import { groupNodes, type GroupBy } from "../nodeGroups";
 import { GlassSeg } from "../components/GlassSeg";
 import { waitForCoreRestart } from "../coreBusy";
@@ -46,7 +48,7 @@ import { useVirtualRange } from "../hooks/useVirtualRange";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { filterCustomNodes, applyCustomLatency, sortNodes, type CustomLatencyMap } from "../customNodes";
 import { createLatencyResultBuffer } from "../latencyStream";
-import type { AutoSelectMode, ProxyNode, SortMode, ViewMode } from "../types";
+import type { AutoSelectMode, ProxyChain, ProxyNode, SortMode, ViewMode } from "../types";
 
 const VIRTUALIZE_AFTER = 200;
 const LIST_ROW_HEIGHT = 49;
@@ -433,10 +435,20 @@ export function NodesPage() {
       // Always load the full node set — grouping needs to see everything to
       // classify correctly, and pagination made "load more" ambiguous once
       // grouped (unclear which group new items would land in).
-      const all = custom
-        ? applyCustomLatency(await listCustomConfigNodes(), customLatency)
-        : await listAllNodes();
-      const filtered = filterCustomNodes(all, query, sortMode, 0, Number.MAX_SAFE_INTEGER);
+      // Chains the running core can route through appear as virtual rows
+      // at the top of the list (see chainNode.ts); elsewhere they are hidden.
+      const singboxGenerated =
+        !custom && (settings.core_type ?? "singbox") === "singbox";
+      const [all, chains] = await Promise.all([
+        custom
+          ? applyCustomLatency(await listCustomConfigNodes(), customLatency)
+          : listAllNodes(),
+        singboxGenerated ? listChains().catch(() => []) : Promise.resolve([] as ProxyChain[]),
+      ]);
+      const withChains: ProxyNode[] = singboxGenerated
+        ? [...chainVirtualNodes(chains ?? []), ...all]
+        : all;
+      const filtered = filterCustomNodes(withChains, query, sortMode, 0, Number.MAX_SAFE_INTEGER);
       setNodes(filtered.nodes);
       setTotal(filtered.total);
     } catch (e) {
@@ -486,6 +498,7 @@ export function NodesPage() {
       nodes
         .filter(
           (n) =>
+            !isChainId(n.id) &&
             n.latency_at != null &&
             (n.latency_ms == null || n.latency_ms < 0) &&
             !unsupportedIds.has(n.id),
@@ -496,7 +509,7 @@ export function NodesPage() {
   const searchedIds = useMemo(
     () =>
       query.trim()
-        ? displayed.filter((n) => !unsupportedIds.has(n.id)).map((n) => n.id)
+        ? displayed.filter((n) => !unsupportedIds.has(n.id) && !isChainId(n.id)).map((n) => n.id)
         : [],
     [query, displayed, unsupportedIds],
   );
@@ -713,7 +726,7 @@ export function NodesPage() {
       dragSortable
         ? listItems
             .slice(listWin.first, listWin.last)
-            .flatMap((i) => (i.type === "node" ? [i.n] : []))
+            .flatMap((i) => (i.type === "node" && !isChainId(i.n.id) ? [i.n] : []))
         : [],
     // listItems/listWin are derived from the same commit; see useVirtualRange.
     [dragSortable, listWin.first, listWin.last, listItems],
@@ -1491,7 +1504,7 @@ export function NodesPage() {
                       gridTemplateColumns: NODE_LIST_COLS,
                       cursor: customRuntime ? "default" : "pointer",
                     }}
-                    data-ruleset-id={dragSortable ? n.id : undefined}
+                    data-ruleset-id={dragSortable && !isChainId(n.id) ? n.id : undefined}
                     {...(() => {
                       // Keep the original hover card; when rows can be
                       // dragged, append that hint to it instead of replacing it.
@@ -1501,9 +1514,9 @@ export function NodesPage() {
                         : tip;
                     })()}
                     onClick={customRuntime ? undefined : () => void onSelect(n.id)}
-                    onPointerDown={dragSortable ? (e) => onItemPointerDown(n.id, e) : undefined}
+                    onPointerDown={dragSortable && !isChainId(n.id) ? (e) => onItemPointerDown(n.id, e) : undefined}
                     onKeyDown={
-                      dragSortable
+                      dragSortable && !isChainId(n.id)
                         ? (e) => {
                             if (e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
                             e.preventDefault();
@@ -1511,10 +1524,10 @@ export function NodesPage() {
                           }
                         : undefined
                     }
-                    tabIndex={dragSortable ? 0 : undefined}
+                    tabIndex={dragSortable && !isChainId(n.id) ? 0 : undefined}
                   >
                     <span className="node-list-lead">
-                      {!customRuntime && (
+                      {!customRuntime && !isChainId(n.id) && (
                         <button
                           type="button"
                           className={`node-fav-btn${n.favorite ? " on" : ""}`}
@@ -1544,7 +1557,7 @@ export function NodesPage() {
                           covered by the single node hover card on the row
                           root (see nodeHoverTitle). */}
                       <span className="node-proto-tags">
-                        <code>{n.protocol}</code>
+                        <code>{isChainId(n.id) ? t("nodes.chainProto") : n.protocol}</code>
                         {nodeFeatureBadges(n).map((b) => (
                           <span key={b} className="node-proto-feat">
                             {b}
@@ -1604,7 +1617,7 @@ export function NodesPage() {
                           covered by the single node hover card on the card
                           root (see nodeHoverTitle). */}
                       <div className="node-proto-tags">
-                        <code>{n.protocol}</code>
+                        <code>{isChainId(n.id) ? t("nodes.chainProto") : n.protocol}</code>
                         {nodeFeatureBadges(n).map((b) => (
                           <span key={b} className="node-proto-feat">
                             {b}
@@ -1617,7 +1630,7 @@ export function NodesPage() {
                         ) : null}
                       </div>
                     </div>
-                    {!customRuntime && (
+                    {!customRuntime && !isChainId(n.id) && (
                       <div className="node-card-corner">
                         <span
                           role="button"
@@ -1631,7 +1644,7 @@ export function NodesPage() {
                         >
                           {n.favorite ? "♥" : "♡"}
                         </span>
-                        {renderNodeMenu(n)}
+                        {isChainId(n.id) ? null : renderNodeMenu(n)}
                       </div>
                     )}
                   </div>

@@ -373,38 +373,10 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
         crate::app_log::warn("singbox_config", format!("filtered node: {reason}"));
     }
 
-    let selected_tag = resolve_selected_tag(nodes, &tags, opts.current_node_id.as_deref());
+    let mut selected_tag = resolve_selected_tag(nodes, &tags, opts.current_node_id.as_deref());
     let effective_rules = effective_route_rules(&opts.rule_sets, &opts.rules);
 
     let mut outbounds = Vec::new();
-    // Main group: selector (manual / app smart) vs urltest (kernel auto).
-    if opts.auto_select.is_kernel() {
-        let url = if opts.probe_url.trim().is_empty() {
-            "https://www.gstatic.com/generate_204".to_string()
-        } else {
-            opts.probe_url.trim().to_string()
-        };
-        // urltest only lists real nodes (never "direct" — would win on latency).
-        outbounds.push(json!({
-            "type": "urltest",
-            "tag": "proxy",
-            "outbounds": tags.clone(),
-            "url": url,
-            "interval": "1m",
-            "tolerance": 50,
-            "idle_timeout": "30m",
-            "interrupt_exist_connections": false,
-        }));
-    } else {
-        let mut selector_outbounds = tags.clone();
-        selector_outbounds.push("direct".into());
-        outbounds.push(json!({
-            "type": "selector",
-            "tag": "proxy",
-            "outbounds": selector_outbounds,
-            "default": selected_tag,
-        }));
-    }
     // Per-rule pools: keyword-filtered and subscription-scoped node pools.
     outbounds.extend(build_smart_rule_selectors(
         &effective_rules,
@@ -437,6 +409,48 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
         &opts.node_subscriptions,
     );
     outbounds.extend(chain_outbounds);
+    // A chain picked as the current selection routes through its entry tag.
+    if let Some(chain_id) = opts
+        .current_node_id
+        .as_deref()
+        .and_then(|id| id.strip_prefix(CHAIN_SELECTION_PREFIX))
+    {
+        if let Some(tag) = chain_entry_tags.get(chain_id) {
+            selected_tag = tag.clone();
+        }
+    }
+    // Main group (after the chain outbounds so every member tag it names is
+    // already defined): selector (manual / app smart) vs urltest (kernel
+    // auto). The selector also lists each chain's entry tag, so a chain can
+    // be picked like a node; kernel url-test never auto-picks a chain.
+    if opts.auto_select.is_kernel() {
+        let url = if opts.probe_url.trim().is_empty() {
+            "https://www.gstatic.com/generate_204".to_string()
+        } else {
+            opts.probe_url.trim().to_string()
+        };
+        // urltest only lists real nodes (never "direct" — would win on latency).
+        outbounds.push(json!({
+            "type": "urltest",
+            "tag": "proxy",
+            "outbounds": tags.clone(),
+            "url": url,
+            "interval": "1m",
+            "tolerance": 50,
+            "idle_timeout": "30m",
+            "interrupt_exist_connections": false,
+        }));
+    } else {
+        let mut selector_outbounds = tags.clone();
+        selector_outbounds.extend(chain_entry_tags.values().cloned());
+        selector_outbounds.push("direct".into());
+        outbounds.push(json!({
+            "type": "selector",
+            "tag": "proxy",
+            "outbounds": selector_outbounds,
+            "default": selected_tag,
+        }));
+    }
     // Diagnostics egress (Proxy Chain feature): a loopback-only mixed inbound
     // plus an app-owned selector over every chain's exit tag. `diagnose_chain`
     // switches this selector through the Clash API and fetches an echo
@@ -1412,6 +1426,11 @@ fn build_headless_rules(rules: &[Rule]) -> Option<Vec<Value>> {
     (!headless.is_empty()).then_some(headless)
 }
 
+/// A chain picked as the current "node" is stored as `chain:<chain id>`
+/// (see `chain_selection_id`); only the sing-box main core on a generated
+/// config can route through it.
+pub const CHAIN_SELECTION_PREFIX: &str = "chain:";
+
 pub(crate) fn resolve_selected_tag(
     nodes: &[ProxyNode],
     tags: &[String],
@@ -1828,6 +1847,19 @@ pub(crate) fn chain_resolves(
     )
     .1
     .contains_key(&chain.id)
+}
+
+/// Entry (exit) outbound tag of every chain that resolves with the given
+/// pools / nodes — the tag the main `proxy` selector switches to when the
+/// chain is the current selection (`chain:<id>`).
+pub(crate) fn chain_entry_tags(
+    chains: &[crate::domain::ProxyChain],
+    pools: &[crate::domain::NodePool],
+    nodes: &[ProxyNode],
+    tags: &[String],
+    node_subscriptions: &std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    build_chain_outbounds_with_subscriptions(chains, pools, nodes, tags, node_subscriptions).1
 }
 
 fn build_chain_outbounds_with_subscriptions(
@@ -5771,6 +5803,90 @@ mod tests {
             !entry_tags.contains_key(&chain.id),
             "a broken chain must not resolve to a partial/misleading entry tag"
         );
+    }
+
+    /// A chain picked as the current selection (`chain:<id>`) is selected
+    /// through the main `proxy` selector: its entry tag is a member and the
+    /// selector's default; kernel url-test never lists chains.
+    #[test]
+    fn selected_chain_is_the_main_selector_default_and_never_url_tested() {
+        use crate::domain::{ChainHop, ProxyChain};
+        let nodes = vec![sample_node("n1", "Entry"), sample_node("n2", "Exit")];
+        let chain = ProxyChain::new(
+            "双跳",
+            vec![
+                ChainHop::Node {
+                    node_id: "n1".into(),
+                },
+                ChainHop::Node {
+                    node_id: "n2".into(),
+                },
+            ],
+        );
+        let build = |current: Option<&str>, kernel: bool| {
+            let mut o = base_build_options();
+            o.chains = vec![chain.clone()];
+            o.current_node_id = current.map(str::to_string);
+            if kernel {
+                o.auto_select = crate::domain::AutoSelectMode::Kernel;
+            }
+            build_singbox_config(&nodes, &o).unwrap().value
+        };
+        let proxy_group = |v: &Value| {
+            v["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["tag"] == json!("proxy"))
+                .cloned()
+                .unwrap()
+        };
+        let entry = chain_hop_outbound_tag(&chain, 1);
+        let chain_value = build(
+            Some(&format!("{}{}", CHAIN_SELECTION_PREFIX, chain.id)),
+            false,
+        );
+        let group = proxy_group(&chain_value);
+        assert_eq!(group["default"], json!(entry));
+        let members: Vec<String> = group["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap().to_string())
+            .collect();
+        assert!(members.contains(&entry), "chain entry listed: {members:?}");
+        // the entry tag is defined before the selector that names it
+        let order: Vec<String> = chain_value["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["tag"].as_str().map(str::to_string))
+            .collect();
+        assert!(order.iter().position(|t| *t == entry) < order.iter().position(|t| t == "proxy"));
+        // a node pick keeps the node as default; an unknown chain id falls back
+        let node_value = build(Some("n2"), false);
+        assert_eq!(
+            proxy_group(&node_value)["default"],
+            json!(outbound_tag(&nodes[1]))
+        );
+        assert_eq!(
+            proxy_group(&build(Some("chain:nope"), false))["default"],
+            json!(outbound_tag(&nodes[0]))
+        );
+        // kernel url-test: no chain entries
+        let kernel_value = build(
+            Some(&format!("{}{}", CHAIN_SELECTION_PREFIX, chain.id)),
+            true,
+        );
+        let group = proxy_group(&kernel_value);
+        assert_eq!(group["type"], json!("urltest"));
+        let members: Vec<String> = group["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m.as_str().unwrap().to_string())
+            .collect();
+        assert!(!members.contains(&entry));
     }
 
     #[test]

@@ -23,6 +23,7 @@ import {
   createPool,
   deleteChain,
   deletePool,
+  setCurrentNode,
   diagnoseChain,
   listAllNodes,
   listChainUsage,
@@ -1688,6 +1689,18 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
                         flipUp={i >= Math.ceil(chains.length / 2)}
                         items={[
                           { key: "diag", label: t("chain.diag"), onClick: () => setDiagFor(c) },
+                          {
+                            key: "use",
+                            label: t("chain.use"),
+                            // Route everything through this chain now (the
+                            // chain becomes the current "node", `chain:<id>`).
+                            onClick: () => {
+                              setError(null);
+                              setCurrentNode(`chain:${c.id}`).catch((e) =>
+                                setError(typeof e === "string" ? e : String(e)),
+                              );
+                            },
+                          },
                           {
                             key: "edit",
                             label: t("common.edit"),

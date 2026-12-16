@@ -8,6 +8,7 @@ import {
   getSettings,
   getSubscription,
   listAllNodes,
+  listChains,
   listSubscriptions,
   onNodeLatencyChanged,
   onProxySnapshot,
@@ -34,12 +35,13 @@ import { isZoomSettling } from "../hooks/viewportScale";
 import { useI18n } from "../i18n";
 import { ErrorModal } from "../components/ErrorModal";
 import { IpDetailModal } from "../components/IpDetailModal";
+import { chainIdOf, isChainId } from "../chainNode";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
 import { HeroVisual } from "../components/HeroVisual";
 import { SimpleTrafficSpark } from "../ui/simple/SimpleTrafficSpark";
 import { subLabel } from "../nodeTooltip";
-import type {
+import type { ProxyChain,
   AutoSelectMode,
   CoreKind,
   ExitIpInfo,
@@ -210,6 +212,8 @@ export function DashboardPage({
   const [subs, setSubs] = useState<SubscriptionView[]>([]);
   const [nodes, setNodes] = useState<ProxyNode[]>([]);
   const [currentNode, setCurrentNode] = useState<ProxyNode | null>(null);
+  // The chain in use when the current selection is a chain (`chain:<id>`).
+  const [currentChain, setCurrentChain] = useState<ProxyChain | null>(null);
   /** settings.current_node_id — available before full node list. */
   const [currentNodeId, setCurrentNodeId] = useState<string | null>(null);
   const [settingsPorts, setSettingsPorts] = useState({
@@ -350,8 +354,17 @@ function coreDisplayName(kind: string | null | undefined): string {
       const [subList, nodeList, coreSingbox, coreXray, coreMihomo, lan] =
         await detailP;
       setSubs(subList);
-      setNodes(nodeList);
       setLanIp(lan ?? null);
+      setNodes(nodeList);
+      // A chain selection names no node: show the chain itself instead.
+        const chains = isChainId(settings.current_node_id)
+          ? await listChains().catch(() => [] as ProxyChain[])
+          : [];
+        setCurrentChain(
+          isChainId(settings.current_node_id)
+            ? chains.find((c) => c.id === chainIdOf(settings.current_node_id as string)) ?? null
+            : null,
+        );
       const cur =
         nodeList.find((n) => n.id === settings.current_node_id) ??
         nodeList[0] ??
@@ -464,6 +477,15 @@ function coreDisplayName(kind: string | null | undefined): string {
           nid !== currentNode?.id
         ) {
           setCurrentNodeId(nid);
+          // A chain pick names no node: follow the chain instead.
+          if (isChainId(nid)) {
+            const wanted = chainIdOf(nid);
+            listChains()
+              .then((cs) => setCurrentChain(cs.find((c) => c.id === wanted) ?? null))
+              .catch(() => undefined);
+          } else {
+            setCurrentChain(null);
+          }
           const node = nodes.find((n) => n.id === nid);
           if (node) setCurrentNode(node);
         }
@@ -785,7 +807,7 @@ function coreDisplayName(kind: string | null | undefined): string {
   }
 
   async function onProbeLatency() {
-    if (!currentNode || latencyProbing) return;
+    if (!currentNode || latencyProbing || currentChain) return;
     setLatencyProbing(true);
     setError(null);
     try {
@@ -896,7 +918,7 @@ function coreDisplayName(kind: string | null | undefined): string {
           name: proxy?.runtime_profile_name || t("config.singbox"),
         })
       : running
-        ? currentNode?.name ?? t("dashboard.disconnected")
+        ? (currentChain?.name ?? currentNode?.name ?? t("dashboard.disconnected"))
         : isError
           ? t("dashboard.errorTitle")
           : t("dashboard.disconnected");
@@ -905,18 +927,23 @@ function coreDisplayName(kind: string | null | undefined): string {
     ? null
     : customRuntime
       ? t("config.customReadonly")
-      : running
-        ? [currentNode?.protocol?.toUpperCase(), fmtLatency(currentNode?.latency_ms)]
-            .filter(Boolean)
-            .join(" · ")
-        : t("dashboard.desc");
+      : running && currentChain
+        ? t("dashboard.chainSub")
+        : running
+          ? [currentNode?.protocol?.toUpperCase(), fmtLatency(currentNode?.latency_ms)]
+              .filter(Boolean)
+              .join(" · ")
+          : t("dashboard.desc");
 
   // Owning subscription of the node in use — the same inline
   // `名字(id:末4位)` format as the node hover card and group headers, so
   // same-name subscriptions stay apart. Absent for custom configs and for
   // nodes without a subscription.
   const currentNodeSub =
-    running && !customRuntime && currentNode
+    running &&
+    !customRuntime &&
+    !currentChain &&
+    currentNode
       ? subLabel(currentNode.subscription_name, currentNode.subscription_id)
       : undefined;
 
@@ -1117,9 +1144,11 @@ function coreDisplayName(kind: string | null | undefined): string {
             title={
               customRuntime
                 ? proxy?.runtime_profile_id || heroTitle || undefined
-                : currentNodeSub
-                  ? `${heroTitle}\n${currentNodeSub}`
-                  : heroTitle ?? undefined
+                : currentChain
+                  ? `${heroTitle}\n${t("dashboard.chainSub")}`
+                  : currentNodeSub
+                    ? `${heroTitle}\n${currentNodeSub}`
+                    : heroTitle ?? undefined
             }
           >
             {heroTitle == null ? (
