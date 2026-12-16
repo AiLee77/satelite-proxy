@@ -9,6 +9,7 @@ import {
   getSettings,
   getSubscription,
   getSubscriptionCoreSupport,
+  appendClipboardNodes,
   getSubscriptionRawConfig,
   listSubscriptions,
   listSubscriptionUrls,
@@ -343,6 +344,8 @@ export function ConfigPage() {
   const [menuId, setMenuId] = useState<string | null>(null);
   // ⋮ 分享 profile (URL profiles only): link + QR dialog.
   const [shareSub, setShareSub] = useState<SubscriptionView | null>(null);
+  // Short outcome line (original `.banner.ok`) after "paste nodes here".
+  const [notice, setNotice] = useState<string | null>(null);
   const [renameProfile, setRenameProfile] = useState<SubscriptionView | null>(
     null,
   );
@@ -662,6 +665,29 @@ export function ConfigPage() {
     }
   }
 
+  /** Profile card ⋮ 「粘贴节点到此处」: share links on the clipboard are
+   *  appended to this profile (see append_clipboard_nodes). */
+  async function onPasteNodesTo(subscriptionId: string) {
+    let text = "";
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      setListError(t("nodes.pasteEmpty"));
+      return;
+    }
+    if (!text.trim()) {
+      setListError(t("nodes.pasteEmpty"));
+      return;
+    }
+    try {
+      const result = await appendClipboardNodes(text, subscriptionId);
+      await reload();
+      setNotice(t("config.pasteNodesDone", { n: result.node_count, skipped: result.skipped_count }));
+    } catch (e) {
+      setListError(t("nodes.pasteFailed") + ": " + String(e));
+    }
+  }
+
   async function onRemove(id: string) {
     if (!confirm(t("config.confirmDelete"))) return;
     setActionId(id);
@@ -879,6 +905,21 @@ export function ConfigPage() {
                         }}
                       >
                         {t("config.menuViewConfig")}
+                      </button>
+                    )}
+                    {item.source_kind !== "custom" && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="sub-menu-item"
+                        disabled={busy}
+                        title={t("config.menuPasteNodesHint")}
+                        onClick={() => {
+                          setMenuId(null);
+                          void onPasteNodesTo(item.id);
+                        }}
+                      >
+                        {t("config.menuPasteNodes")}
                       </button>
                     )}
                     {item.source_kind !== "node" && (
@@ -1284,6 +1325,11 @@ export function ConfigPage() {
         </div>
       )}
 
+      {notice && (
+        <div className="banner ok" role="status">
+          {notice}
+        </div>
+      )}
       {shareSub && (
         <ShareQrModal
           title={t("config.shareTitle")}

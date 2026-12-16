@@ -3861,7 +3861,12 @@ mod tests {
         s.reorder_nodes(&[all[3].clone(), all[1].clone()]).unwrap();
         assert_eq!(
             s.ordered_node_ids(),
-            vec![all[0].clone(), all[3].clone(), all[2].clone(), all[1].clone()]
+            vec![
+                all[0].clone(),
+                all[3].clone(),
+                all[2].clone(),
+                all[1].clone()
+            ]
         );
         // A stale id is rejected instead of silently reordering the rest.
         assert!(s.reorder_nodes(&["gone".into()]).is_err());

@@ -2,6 +2,14 @@ use crate::runtime::{ConnectionView, LiveConnectionBatch, RequestBatch};
 use crate::state::AppState;
 use tauri::{AppHandle, Manager, State};
 
+/** Toolbar "close all": one Clash API call, no restart. */
+#[tauri::command(async)]
+pub fn close_all_connections(state: State<'_, AppState>) -> Result<(), String> {
+    state
+        .close_all_connections_serialized()
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 pub async fn list_connections(app: AppHandle) -> Result<Vec<ConnectionView>, String> {
     tauri::async_runtime::spawn_blocking(move || {

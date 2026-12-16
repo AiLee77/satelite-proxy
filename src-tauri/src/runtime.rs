@@ -2489,6 +2489,8 @@ pub(crate) fn build_options_on_ports(
         probe: None,
         tls_fragment_singbox: store.settings.tls_fragment_singbox,
         tls_fragment_xray: store.settings.tls_fragment_xray,
+        direct_ip_strategy: store.settings.direct_ip_strategy,
+        udp_tls_compat: store.settings.udp_tls_compat,
     }
 }
 

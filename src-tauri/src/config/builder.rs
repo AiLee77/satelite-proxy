@@ -4,9 +4,9 @@ use crate::config::dns_build::{build_dns_section, build_hosts_route_rules, exten
 use crate::config::punycode::to_ascii_domain;
 use crate::config::server_dns::{server_hostname, singbox_resolver_server, singbox_resolver_tag};
 use crate::domain::{
-    builtin_remote_ip_only, AutoSelectMode, DnsServerSpec, DnsSettings, ExtraInbound, OutboundMode,
-    Protocol, ProtocolConfig, ProxyNode, Rule, RuleSet, RuleSetStrategy, RuleTarget, RuleType,
-    ServerDns, TlsConfig, Transport,
+    builtin_remote_ip_only, AutoSelectMode, DirectIpStrategy, DnsServerSpec, DnsSettings,
+    ExtraInbound, OutboundMode, Protocol, ProtocolConfig, ProxyNode, Rule, RuleSet,
+    RuleSetStrategy, RuleTarget, RuleType, ServerDns, TlsConfig, Transport,
 };
 use crate::error::{AppError, AppResult};
 use serde_json::{json, Value};
@@ -99,6 +99,73 @@ pub struct BuildOptions {
     /// + `sockopt.dialerProxy` on TLS-bearing nodes (settings
     /// `tls_fragment_xray`).
     pub tls_fragment_xray: bool,
+    /// Address selection for the direct outbound (settings `direct_ip_strategy`;
+    /// System = the kernel's own behavior, i.e. no extra field is written).
+    pub direct_ip_strategy: DirectIpStrategy,
+    /// hy2/tuic compatibility (settings `udp_tls_compat`): accept self-signed
+    /// certificates on those nodes and give TUIC the standard `h3` ALPN when
+    /// the subscription omitted one. Applied to a copy inside the generators;
+    /// stored nodes are never rewritten.
+    pub udp_tls_compat: bool,
+}
+
+/// Normalize UDP-only subscription nodes before config generation.
+///
+/// TUIC is QUIC-based and commonly requires the standard HTTP/3 ALPN. Some
+/// subscription formats omit it even though the server requires it, so add
+/// `h3` only when no ALPN was supplied. The optional insecure compatibility
+/// path mirrors clients such as v2rayN, but is intentionally explicit
+/// (off by default) because it disables certificate verification.
+pub fn apply_udp_node_compatibility(nodes: &mut [ProxyNode], allow_insecure: bool) -> usize {
+    use crate::domain::TlsConfig;
+    let mut changed = 0;
+    for node in nodes {
+        if !matches!(node.protocol, Protocol::Hysteria2 | Protocol::Tuic) {
+            continue;
+        }
+        let tls = node.tls.get_or_insert_with(|| TlsConfig {
+            enabled: true,
+            server_name: Some(node.server.clone()),
+            ..TlsConfig::default()
+        });
+        tls.enabled = true;
+        let mut node_changed = false;
+        if matches!(node.protocol, Protocol::Tuic)
+            && tls.alpn.as_ref().is_none_or(|alpn| alpn.is_empty())
+        {
+            tls.alpn = Some(vec!["h3".into()]);
+            node_changed = true;
+        }
+        if allow_insecure && tls.insecure != Some(true) {
+            tls.insecure = Some(true);
+            node_changed = true;
+        }
+        if node_changed {
+            if let Some(raw) = node.raw.as_mut() {
+                if let Ok(mut value) = serde_yaml::from_str::<serde_yaml::Value>(raw) {
+                    if let Some(map) = value.as_mapping_mut() {
+                        if allow_insecure {
+                            map.insert(
+                                serde_yaml::Value::String("skip-cert-verify".into()),
+                                serde_yaml::Value::Bool(true),
+                            );
+                        }
+                        if node.protocol == Protocol::Tuic {
+                            map.insert(
+                                serde_yaml::Value::String("alpn".into()),
+                                serde_yaml::to_value(&tls.alpn).unwrap_or_default(),
+                            );
+                        }
+                        if let Ok(updated) = serde_yaml::to_string(&value) {
+                            *raw = updated;
+                        }
+                    }
+                }
+            }
+            changed += 1;
+        }
+    }
+    changed
 }
 
 impl BuildOptions {
@@ -232,6 +299,7 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
     // whole config. Work on a normalized copy so every tag reference inside
     // this build (selector members, route pins, smart pools) stays consistent.
     let mut owned_nodes = nodes.to_vec();
+    apply_udp_node_compatibility(&mut owned_nodes, opts.udp_tls_compat);
     let renamed = ProxyNode::ensure_unique_ids(owned_nodes.iter_mut());
     if renamed > 0 {
         crate::app_log::warn(
@@ -420,6 +488,19 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
     // DNS `final` is configured independently on the DNS page (local/domestic/
     // remote) and no longer follows the routing `final`.
     let mut built_dns = build_dns_section(&opts.dns, opts.tun_enabled, &effective_rules);
+    // Direct outbound address selection (settings `direct_ip_strategy`):
+    // the direct outbound was pushed above; System writes nothing.
+    if let Some(strategy) = opts.direct_ip_strategy.singbox_domain_resolver_strategy() {
+        if let Some(direct) = outbounds
+            .iter_mut()
+            .find(|o| o.get("type").and_then(Value::as_str) == Some("direct"))
+        {
+            direct["domain_resolver"] = json!({
+                "server": built_dns.default_resolver,
+                "strategy": strategy,
+            });
+        }
+    }
     add_server_dns(
         &mut built_dns.dns,
         &built_dns.default_resolver,
@@ -2489,6 +2570,91 @@ pub fn generate_api_secret() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Settings `direct_ip_strategy` / `udp_tls_compat` (内核设置).
+    fn udp_node(link: &str) -> ProxyNode {
+        crate::subscription::parse_subscription(link)
+            .unwrap()
+            .nodes
+            .remove(0)
+    }
+
+    fn direct_of(value: &Value) -> Value {
+        value["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["type"] == "direct")
+            .cloned()
+            .unwrap()
+    }
+
+    #[test]
+    fn direct_ip_strategy_sets_or_omits_the_direct_resolver() {
+        let nodes = vec![udp_node("vless://u1@edge.node:443?security=none#v")];
+        for (strategy, expect) in [
+            (DirectIpStrategy::System, None),
+            (DirectIpStrategy::PreferIpv4, Some("prefer_ipv4")),
+            (DirectIpStrategy::Ipv4Only, Some("ipv4_only")),
+        ] {
+            let mut opts = base_build_options();
+            opts.direct_ip_strategy = strategy;
+            let built = build_singbox_config(&nodes, &opts).unwrap();
+            let direct = direct_of(&built.value);
+            match expect {
+                Some(s) => {
+                    assert_eq!(direct["domain_resolver"]["strategy"], s);
+                    assert!(direct["domain_resolver"]["server"].is_string());
+                }
+                None => assert!(direct.get("domain_resolver").is_none()),
+            }
+        }
+    }
+
+    #[test]
+    fn udp_tls_compat_is_opt_in_and_leaves_stored_nodes_alone() {
+        let mut tuic = udp_node(
+            "tuic://00000000-0000-0000-0000-000000000000:pw@edge.node:443?sni=edge.node#t",
+        );
+        tuic.raw = Some("name: t\ntype: tuic\n".into());
+        let hy2 = udp_node("hysteria2://pw@edge.node:443?sni=edge.node#h");
+        let stored_tuic = tuic.clone();
+        let mut opts = base_build_options();
+        opts.udp_tls_compat = false;
+        let off = build_singbox_config(&[tuic.clone(), hy2.clone()], &opts).unwrap();
+        let tuic_tls = |v: &Value| {
+            v["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["type"] == "tuic")
+                .unwrap()["tls"]
+                .clone()
+        };
+        // TUIC gets the standard h3 ALPN even with the switch off …
+        assert_eq!(tuic_tls(&off.value)["alpn"][0], "h3");
+        // … but certificate checks stay on, and the stored node is untouched.
+        assert_ne!(tuic_tls(&off.value)["insecure"], true);
+        assert_eq!(stored_tuic.tls.as_ref().unwrap().insecure, None);
+        opts.udp_tls_compat = true;
+        let on = build_singbox_config(&[tuic.clone(), hy2.clone()], &opts).unwrap();
+        assert_eq!(tuic_tls(&on.value)["insecure"], true);
+        let hy2_tls = on.value["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["type"] == "hysteria2")
+            .unwrap()["tls"]
+            .clone();
+        assert_eq!(hy2_tls["insecure"], true);
+        let mut copy = vec![tuic.clone()];
+        assert_eq!(apply_udp_node_compatibility(&mut copy, true), 1);
+        assert!(copy[0]
+            .raw
+            .as_deref()
+            .unwrap()
+            .contains("skip-cert-verify: true"));
+    }
     use crate::domain::{Protocol, ProtocolConfig, ProxyNode, TlsConfig, Transport};
     use std::collections::BTreeMap;
 
@@ -2602,6 +2768,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: DirectIpStrategy::System,
+            udp_tls_compat: false,
         };
 
         // Both outbounds.
@@ -2732,6 +2900,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4026,6 +4196,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4151,6 +4323,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4201,6 +4375,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: DirectIpStrategy::System,
+            udp_tls_compat: false,
         };
 
         let localhost = build_singbox_config(&nodes, &base()).unwrap();
@@ -4258,6 +4434,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4328,6 +4506,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4375,6 +4555,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4427,6 +4609,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4498,6 +4682,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: DirectIpStrategy::System,
+            udp_tls_compat: false,
         };
 
         let v4_only = build_singbox_config(&nodes, &base(false)).unwrap();
@@ -4550,6 +4736,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4592,6 +4780,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: DirectIpStrategy::System,
+            udp_tls_compat: false,
         };
 
         let off = build_singbox_config(&nodes, &base(false)).unwrap();
@@ -4664,6 +4854,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: DirectIpStrategy::System,
+            udp_tls_compat: false,
         };
 
         let off = build_singbox_config(&nodes, &base(false)).unwrap();
@@ -4784,6 +4976,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap_err();
@@ -4824,6 +5018,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4865,6 +5061,8 @@ mod tests {
                     probe: None,
                     tls_fragment_singbox: false,
                     tls_fragment_xray: false,
+                    direct_ip_strategy: DirectIpStrategy::System,
+                    udp_tls_compat: false,
                 },
             )
             .unwrap();
@@ -4912,6 +5110,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -4965,6 +5165,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -5019,6 +5221,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -5077,6 +5281,8 @@ mod tests {
                 probe: None,
                 tls_fragment_singbox: false,
                 tls_fragment_xray: false,
+                direct_ip_strategy: DirectIpStrategy::System,
+                udp_tls_compat: false,
             },
         )
         .unwrap();
@@ -5276,6 +5482,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: DirectIpStrategy::System,
+            udp_tls_compat: false,
         };
         let nodes = vec![sample_node("n1", "A"), sample_node("n2", "B")];
         let chain = ProxyChain::new(
@@ -5755,6 +5963,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: DirectIpStrategy::System,
+            udp_tls_compat: false,
         }
     }
 
@@ -6095,6 +6305,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: DirectIpStrategy::System,
+            udp_tls_compat: false,
         }
     }
 

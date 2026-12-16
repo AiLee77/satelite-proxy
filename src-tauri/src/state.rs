@@ -1174,6 +1174,21 @@ impl AppState {
         Ok(status)
     }
 
+    /// Close every active connection through the current Clash API session,
+    /// serialized with core transitions (the endpoint is never replaced
+    /// mid-request). sing-box / mihomo only; Xray has no such API.
+    pub fn close_all_connections_serialized(&self) -> AppResult<()> {
+        let _operation = self.begin_core_transition()?;
+        let api = {
+            let runtime = self.lock_runtime();
+            runtime.clash_api_clone()
+        }
+        .ok_or_else(|| crate::error::AppError::Core("内核未启动，无法关闭连接".into()))?;
+        api.close_all_connections()?;
+        app_log::info("connections", "all active connections closed");
+        Ok(())
+    }
+
     pub fn live_connection_views(&self) -> Vec<ConnectionView> {
         self.note_conn_query();
         if self.is_core_transitioning() {

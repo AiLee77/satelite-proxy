@@ -121,6 +121,9 @@ pub fn update_settings(
     // mihomo's kernel has no equivalent, hence no switch for it.
     tls_fragment_singbox: Option<bool>,
     tls_fragment_xray: Option<bool>,
+    // 内核设置: direct address selection / hy2-tuic certificate compatibility.
+    direct_ip_strategy: Option<String>,
+    udp_tls_compat: Option<bool>,
 ) -> Result<AppSettings, String> {
     let mut launch_changed: Option<bool> = None;
     let mut auto_select_changed: Option<(
@@ -413,6 +416,20 @@ pub fn update_settings(
                 if store.settings.tls_fragment_xray != v {
                     core_config_changed = true;
                     store.settings.tls_fragment_xray = v;
+                }
+            }
+            if let Some(raw) = direct_ip_strategy {
+                let strategy = crate::domain::DirectIpStrategy::parse(&raw)
+                    .ok_or_else(|| AppError::Config("无效的直连 IP 策略".into()))?;
+                if store.settings.direct_ip_strategy != strategy {
+                    core_config_changed = true;
+                    store.settings.direct_ip_strategy = strategy;
+                }
+            }
+            if let Some(v) = udp_tls_compat {
+                if store.settings.udp_tls_compat != v {
+                    core_config_changed = true;
+                    store.settings.udp_tls_compat = v;
                 }
             }
             Ok(store.settings.clone())
@@ -1081,6 +1098,8 @@ pub async fn generate_singbox_config(
             sidecar,
             tls_fragment_singbox: settings.tls_fragment_singbox,
             tls_fragment_xray: settings.tls_fragment_xray,
+            direct_ip_strategy: settings.direct_ip_strategy,
+            udp_tls_compat: settings.udp_tls_compat,
             // Preview / manual generation: the probe lane is allocated per
             // core start (see `runtime::start_proxy`), never here.
             probe: None,
@@ -1217,6 +1236,8 @@ pub async fn preview_singbox_config(
             sidecar,
             tls_fragment_singbox: settings.tls_fragment_singbox,
             tls_fragment_xray: settings.tls_fragment_xray,
+            direct_ip_strategy: settings.direct_ip_strategy,
+            udp_tls_compat: settings.udp_tls_compat,
             // Preview / manual generation: the probe lane is allocated per
             // core start (see `runtime::start_proxy`), never here.
             probe: None,

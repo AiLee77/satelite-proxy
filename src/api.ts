@@ -451,6 +451,10 @@ export interface SettingsUpdatePayload {
   tlsFragmentSingbox?: boolean | null;
   /** TLS ClientHello fragmentation, Xray core (freedom fragment). */
   tlsFragmentXray?: boolean | null;
+  /** hy2/tuic certificate compatibility (内核设置). */
+  udpTlsCompat?: boolean | null;
+  /** Direct outbound address selection (内核设置). */
+  directIpStrategy?: import("./types").AppSettings["direct_ip_strategy"] | null;
   /** Per-protocol core routing rows (delegations only). */
   protocolCores?: import("./types").ProtocolCoreItem[] | null;
   /** Base loopback port for the sidecar's per-node inbounds. */
@@ -508,6 +512,8 @@ function scheduleSettingsWrite() {
       multiCoreEnabled: payload.multiCoreEnabled ?? null,
       tlsFragmentSingbox: payload.tlsFragmentSingbox ?? null,
       tlsFragmentXray: payload.tlsFragmentXray ?? null,
+      udpTlsCompat: payload.udpTlsCompat ?? null,
+      directIpStrategy: payload.directIpStrategy ?? null,
       protocolCores: payload.protocolCores ?? null,
       sidecarPort: payload.sidecarPort ?? null,
     })
@@ -1065,6 +1071,17 @@ export function deleteChain(id: string) {
 /** Probe each chain hop solo + through the chain prefix (sing-box only). */
 export function diagnoseChain(chainId: string) {
   return invoke<ChainDiagnosis>("diagnose_chain", { chainId });
+}
+
+/** Exempt the current user's UWP packages from the loopback restriction
+ *  (Windows; one UAC prompt). */
+export function enableUwpLoopback() {
+  return invoke<import("./types").UwpLoopbackResult>("enable_uwp_loopback");
+}
+
+/** Close every active connection through the core (sing-box / mihomo). */
+export function closeAllConnections() {
+  return invoke<void>("close_all_connections");
 }
 
 export function listConnections() {

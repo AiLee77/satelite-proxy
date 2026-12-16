@@ -5363,6 +5363,24 @@ tr.dns-diag-tr:hover {
   line-height: 1.4;
 }
 
+/* Small inline action under a form field (manual node form: UUID "生成"). */
+.field-inline-btn {
+  margin-top: 0.3rem;
+  align-self: flex-start;
+  font-size: 0.75rem;
+  padding: 0.15rem 0.6rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.field-inline-btn:hover {
+  color: var(--text);
+  border-color: var(--primary);
+}
+
 .field-hint-warn {
   font-size: 0.75rem;
   display: block;

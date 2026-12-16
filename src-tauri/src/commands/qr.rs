@@ -240,5 +240,4 @@ mod tests {
         drop(file);
         std::fs::remove_file(path).unwrap();
     }
-
 }

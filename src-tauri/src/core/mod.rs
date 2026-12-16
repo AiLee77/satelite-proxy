@@ -3,6 +3,8 @@ mod download;
 #[cfg(target_os = "windows")]
 mod elevate;
 #[cfg(target_os = "windows")]
+pub(crate) use elevate::run_elevated_with_cancel_message;
+#[cfg(target_os = "windows")]
 mod job;
 pub mod kind;
 #[cfg(target_os = "macos")]

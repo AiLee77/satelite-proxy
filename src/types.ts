@@ -598,6 +598,14 @@ export interface AppSettings {
   tls_fragment_xray?: boolean;
 }
 
+/** Result of the Windows UWP loopback exemption helper. */
+export interface UwpLoopbackResult {
+  packages: number;
+  applied: number;
+  failed: number;
+  error?: string | null;
+}
+
 /** One protocol→core row of the multi-core settings table. */
 export interface ProtocolCoreItem {
   /** `Protocol::as_str` value, e.g. "vless". */

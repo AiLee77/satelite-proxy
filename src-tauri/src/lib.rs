@@ -23,6 +23,26 @@ mod storage;
 mod subscription;
 mod subscription_auto;
 mod tray;
+/// Windows UWP/AppContainer loopback exemptions (Settings → 内核设置).
+#[cfg(target_os = "windows")]
+pub(crate) mod uwp_loopback;
+#[cfg(not(target_os = "windows"))]
+pub(crate) mod uwp_loopback {
+    /// Non-Windows platforms have no AppContainer loopback restriction.
+    #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+    pub struct UwpLoopbackResult {
+        pub packages: usize,
+        pub applied: usize,
+        pub failed: usize,
+        pub error: Option<String>,
+    }
+
+    pub fn enable(_app_data_dir: &std::path::Path) -> crate::error::AppResult<UwpLoopbackResult> {
+        Err(crate::error::AppError::Core(
+            "UWP 回环豁免仅适用于 Windows。".into(),
+        ))
+    }
+}
 mod url_scheme;
 mod window_ctrl;
 mod window_icon;
@@ -103,6 +123,10 @@ pub async fn download_core_to(
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(target_os = "windows")]
+    if let Some(code) = uwp_loopback::try_run_helper() {
+        std::process::exit(code);
+    }
     #[cfg(target_os = "windows")]
     if let Some(code) = core::manager::try_run_elevated_log_helper() {
         std::process::exit(code);
@@ -449,6 +473,8 @@ pub fn run() {
             commands::list_deleted_nodes,
             commands::restore_deleted_nodes,
             commands::get_node_share_uri,
+            commands::enable_uwp_loopback,
+            commands::close_all_connections,
             commands::read_qr_image,
             commands::capture_qr_screen,
             commands::toggle_favorite_node,

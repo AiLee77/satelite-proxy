@@ -74,6 +74,33 @@ pub async fn set_tun_enabled(app: AppHandle, enabled: bool) -> Result<ProxyStatu
     result
 }
 
+/// Add the current user's installed UWP/AppContainer packages to Windows'
+/// loopback exemption list (Store apps cannot reach 127.0.0.1 otherwise);
+/// same step v2rayN exposes. One UAC prompt; never clears existing entries.
+#[tauri::command]
+pub async fn enable_uwp_loopback(
+    state: State<'_, AppState>,
+) -> Result<crate::uwp_loopback::UwpLoopbackResult, String> {
+    // AppState's dir already follows portable mode, so the helper's result
+    // file lands in the installed/portable data root, never %LOCALAPPDATA%.
+    let app_data_dir = state.app_data_dir.clone();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        crate::uwp_loopback::enable(&app_data_dir).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| format!("UWP loopback task: {error}"))?;
+    if let Ok(summary) = &result {
+        crate::app_log::info(
+            "system_proxy",
+            format!(
+                "UWP loopback exemptions: {} packages, {} applied, {} failed",
+                summary.packages, summary.applied, summary.failed
+            ),
+        );
+    }
+    result
+}
+
 /// Traffic capture: `off` | `system` | `tun` (mutually exclusive).
 ///
 /// Async + spawn_blocking so the webview IPC is not stuck on a sync command

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { getProxyStatus, listConnectionChanges } from "../api";
+import { closeAllConnections, getProxyStatus, listConnectionChanges } from "../api";
+import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
 import { useVirtualRange } from "../hooks/useVirtualRange";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
@@ -108,6 +109,9 @@ export function ConnectionsPage({ embedded = false }: Props) {
     [t],
   );
 
+  // "Close all" (toolbar): in flight flag only; the next poll reflects it.
+  const [closing, setClosing] = useState(false);
+
   const toolbar = (
     <div className={`traffic-toolbar ${embedded ? "" : "page-header"}`}>
       {!embedded && (
@@ -137,6 +141,20 @@ export function ConnectionsPage({ embedded = false }: Props) {
             ? t("conn.active", { n: filtered.length })
             : t("common.coreStopped")}
         </span>
+        {running && (
+          <GlassButton
+            disabled={closing}
+            title={t("conn.closeAllHint")}
+            onClick={() => {
+              setClosing(true);
+              closeAllConnections()
+                .catch((e) => setError(String(e)))
+                .finally(() => setClosing(false));
+            }}
+          >
+            {t("conn.closeAll")}
+          </GlassButton>
+        )}
       </div>
     </div>
   );

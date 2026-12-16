@@ -18,10 +18,12 @@ import {
   updateSettings,
 } from "../api";
 import { GlassButton } from "../components/GlassButton";
+import { enableUwpLoopback } from "../api";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { SolidSelect } from "../components/SolidSelect";
 import { GlassSeg } from "../components/GlassSeg";
 import { GlassSwitchControl } from "../components/GlassSwitchControl";
+import type { UwpLoopbackResult } from "../types";
 import { ErrorModal } from "../components/ErrorModal";
 import { TrayIconPicker } from "../components/TrayIconPicker";
 import { CoreMark } from "../components/CoreMark";
@@ -109,6 +111,11 @@ export function SettingsPage() {
   const { theme, setTheme, accent, setAccent, glow, setGlow, heroStyle, setHeroStyle, glassFrost, setGlassFrost } =
     useTheme();
   const [tab, setTab] = useState<SettingsTab>("app");
+  // Windows only: UWP loopback exemption helper (one UAC prompt).
+  const [uwpBusy, setUwpBusy] = useState(false);
+  const [uwpResult, setUwpResult] = useState<UwpLoopbackResult | null>(null);
+  // The backend refuses elsewhere; hide the card off Windows.
+  const [uwpSupported] = useState(() => /Win/i.test(navigator.userAgent));
   const [settings, setSettings] = useState<AppSettings | null>(null);
   /** Custom accent color picker (the extra swatch after the presets). */
   const [accentPickerOpen, setAccentPickerOpen] = useState(false);
@@ -896,6 +903,23 @@ export function SettingsPage() {
     );
   }
 
+
+
+  /** Settings → 内核设置 → UWP loopback: runs the elevated helper, then
+   *  reports how many packages were exempted (failures keep their reason). */
+  async function onUwpLoopback() {
+    setUwpBusy(true);
+    try {
+      const r = await enableUwpLoopback();
+      setUwpResult(r);
+      if (r.error) setError(r.error);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setUwpBusy(false);
+    }
+  }
+
   async function patchApp(partial: Parameters<typeof updateSettings>[0]) {
     setError(null);
     try {
@@ -1159,6 +1183,77 @@ export function SettingsPage() {
                 </div>
               </div>
             </div>
+
+            {/* Compatibility + direct dialing + (Windows) UWP loopback. */}
+            <div className="card sidecar-card">
+              <div className="via-proxy-row">
+                <div>
+                  <div className="sys-proxy-title">{t("settings.compatTitle")}</div>
+                  <div className="sys-proxy-desc">{t("settings.compatDesc")}</div>
+                </div>
+              </div>
+              <div className="sidecar-body">
+                <div className="multicore-grid">
+                  <div className="multicore-row">
+                    <code>{t("settings.udpTlsCompat")}</code>
+                    <GlassSwitchControl
+                      checked={!!settings.udp_tls_compat}
+                      title={t("settings.udpTlsCompatHint")}
+                      disabled={customRuntime}
+                      onChange={(v) => void patchApp({ udpTlsCompat: v })}
+                    />
+                  </div>
+                  <div className="multicore-row">
+                    <code>{t("settings.directIpStrategy")}</code>
+                    <GlassSeg
+                      value={settings.direct_ip_strategy ?? "system"}
+                      ariaLabel={t("settings.directIpStrategy")}
+                      disabled={customRuntime}
+                      onChange={(v) =>
+                        void patchApp({ directIpStrategy: v as AppSettings["direct_ip_strategy"] })
+                      }
+                      options={[
+                        { value: "system", label: t("settings.directIpSystem") },
+                        { value: "prefer_ipv4", label: t("settings.directIpPreferV4") },
+                        { value: "ipv4_only", label: t("settings.directIpV4Only") },
+                      ]}
+                    />
+                  </div>
+                </div>
+                <div className="field-hint muted">{t("settings.directIpHint")}</div>
+              </div>
+            </div>
+            {uwpSupported && (
+              <div className="card sidecar-card">
+                <div className="via-proxy-row">
+                  <div>
+                    <div className="sys-proxy-title">{t("settings.uwpLoopback")}</div>
+                    <div className="sys-proxy-desc">{t("settings.uwpLoopbackDesc")}</div>
+                  </div>
+                </div>
+                <div className="sidecar-body">
+                  <div className="multicore-row">
+                    <code>CheckNetIsolation</code>
+                    <GlassButton
+                      disabled={uwpBusy}
+                      onClick={() => void onUwpLoopback()}
+                      title={t("settings.uwpLoopbackHint")}
+                    >
+                      {uwpBusy ? t("settings.uwpBusy") : t("settings.uwpEnable")}
+                    </GlassButton>
+                  </div>
+                  <div className="field-hint muted">
+                    {uwpResult
+                      ? t("settings.uwpResult", {
+                          n: uwpResult.packages,
+                          ok: uwpResult.applied,
+                          failed: uwpResult.failed,
+                        })
+                      : t("settings.uwpLoopbackHint")}
+                  </div>
+                </div>
+              </div>
+            )}
 
             <div className="card sidecar-card">
               <div className="via-proxy-row">

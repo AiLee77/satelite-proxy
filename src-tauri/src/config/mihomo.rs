@@ -67,6 +67,7 @@ pub fn build_mihomo_config(
         }
         supported.push(node.clone());
     }
+    crate::config::builder::apply_udp_node_compatibility(&mut supported, opts.udp_tls_compat);
     if supported.is_empty() {
         return Err(AppError::Config(
             "no mihomo-compatible nodes (supports ss/vmess/vless(non-reality)/trojan/hysteria2/anytls/snell/masque/socks5/http)"
@@ -888,6 +889,12 @@ fn build_dns(
 
     let mut dns = Mapping::new();
     dns.insert(str_yaml("enable"), Yaml::Bool(true));
+    // "IPv4 only" for direct dialing: mihomo's magic DIRECT takes no
+    // ip-version, so stop resolving AAAA altogether (the kernel then dials
+    // IPv4 for every domain). System / prefer-ipv4 keep the default.
+    if opts.direct_ip_strategy == crate::domain::DirectIpStrategy::Ipv4Only {
+        dns.insert(str_yaml("ipv6"), Yaml::Bool(false));
+    }
     if !hosts.is_empty() {
         dns.insert(str_yaml("hosts"), Yaml::Mapping(hosts));
     }
@@ -1415,6 +1422,19 @@ fn apply_transport(m: &mut Mapping, node: &ProxyNode) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_ip_strategy_ipv4_only_disables_aaaa_in_dns() {
+        let nodes = vec![vless_node("v", None)];
+        let system = build_mihomo_config(&nodes, &default_opts()).unwrap();
+        let yaml: Yaml = serde_yaml::from_str(&system.yaml).unwrap();
+        assert!(yaml["dns"].get("ipv6").is_none());
+        let mut opts = default_opts();
+        opts.direct_ip_strategy = crate::domain::DirectIpStrategy::Ipv4Only;
+        let on = build_mihomo_config(&nodes, &opts).unwrap();
+        let yaml: Yaml = serde_yaml::from_str(&on.yaml).unwrap();
+        assert_eq!(yaml["dns"]["ipv6"], Yaml::Bool(false));
+    }
     use crate::domain::{AutoSelectMode, DnsSettings, TlsConfig};
 
     fn vless_node(name: &str, flow: Option<&str>) -> ProxyNode {
@@ -1517,6 +1537,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: crate::domain::DirectIpStrategy::System,
+            udp_tls_compat: false,
         }
     }
 

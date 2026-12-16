@@ -86,6 +86,7 @@ pub fn build_xray_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResult<
         .filter(|n| CoreKind::Xray.supports(n.protocol))
         .cloned()
         .collect();
+    crate::config::builder::apply_udp_node_compatibility(&mut supported, opts.udp_tls_compat);
     if supported.is_empty() {
         return Err(AppError::Config(
             "no Xray-compatible nodes (supports vmess/vless/shadowsocks/trojan/hysteria2(no obfs)/socks5/http/wireguard)".into(),
@@ -209,7 +210,11 @@ pub fn build_xray_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResult<
         apply_xray_tls_fragment(&mut outbounds);
     }
 
-    outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
+    let mut direct = json!({ "tag": "direct", "protocol": "freedom" });
+    if let Some(domain_strategy) = xray_direct_domain_strategy(opts.direct_ip_strategy) {
+        direct["settings"] = json!({ "domainStrategy": domain_strategy });
+    }
+    outbounds.push(direct);
     outbounds.push(json!({ "tag": "block", "protocol": "blackhole" }));
     if opts.tun_enabled {
         // Hand raw UDP/53 traffic arriving through the tun inbound to the
@@ -344,6 +349,16 @@ pub fn build_xray_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResult<
     })
 }
 
+/// Xray freedom `domainStrategy` for the direct IP strategy; System leaves
+/// the field out (kernel default).
+fn xray_direct_domain_strategy(strategy: crate::domain::DirectIpStrategy) -> Option<&'static str> {
+    match strategy {
+        crate::domain::DirectIpStrategy::PreferIpv4 => Some("UseIPv4v6"),
+        crate::domain::DirectIpStrategy::Ipv4Only => Some("ForceIPv4"),
+        crate::domain::DirectIpStrategy::System => None,
+    }
+}
+
 fn xray_log_level(level: &str) -> &'static str {
     match level.to_ascii_lowercase().as_str() {
         "trace" | "debug" => "debug",
@@ -462,7 +477,8 @@ pub fn build_xray_sidecar_config(
         apply_xray_tls_fragment(&mut outbounds);
     }
     if has_server_dns {
-        outbounds.push(json!({ "tag": "direct", "protocol": "freedom" }));
+        let direct = json!({ "tag": "direct", "protocol": "freedom" });
+        outbounds.push(direct);
     }
 
     let mut config = Map::new();
@@ -1540,6 +1556,33 @@ fn stream_settings(node: &ProxyNode) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_ip_strategy_maps_to_freedom_domain_strategy() {
+        let nodes = vec![vless_node("v", None)];
+        for (strategy, expect) in [
+            (crate::domain::DirectIpStrategy::System, None),
+            (
+                crate::domain::DirectIpStrategy::PreferIpv4,
+                Some("UseIPv4v6"),
+            ),
+            (crate::domain::DirectIpStrategy::Ipv4Only, Some("ForceIPv4")),
+        ] {
+            let mut opts = default_opts();
+            opts.direct_ip_strategy = strategy;
+            let built = build_xray_config(&nodes, &opts).unwrap();
+            let direct = built.value["outbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["tag"] == "direct")
+                .unwrap();
+            match expect {
+                Some(s) => assert_eq!(direct["settings"]["domainStrategy"], s),
+                None => assert!(direct.get("settings").is_none()),
+            }
+        }
+    }
     use crate::domain::{
         DnsSettings, OutboundMode, Protocol, ProtocolConfig, ProxyNode, Rule, RuleType, TlsConfig,
         Transport, REMOTE_DNS_POOL,
@@ -1608,6 +1651,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: crate::domain::DirectIpStrategy::System,
+            udp_tls_compat: false,
         }
     }
 
@@ -3652,6 +3697,8 @@ mod tests {
             probe: None,
             tls_fragment_singbox: false,
             tls_fragment_xray: false,
+            direct_ip_strategy: crate::domain::DirectIpStrategy::System,
+            udp_tls_compat: false,
         };
 
         // Off (default): no fragment wiring.
