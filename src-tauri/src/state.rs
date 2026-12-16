@@ -456,6 +456,9 @@ mod kernel_selection_poll_tests {
 
 pub struct AppState {
     pub app_data_dir: PathBuf,
+    /// Last answered "is the running config generated" (see
+    /// `traffic_generated`); spare lock-free read for busy frames.
+    traffic_generated_flag: std::sync::atomic::AtomicBool,
     /// Tauri resource dir (bundled assets); used to scan `resources/rules/`.
     pub resource_dir: Option<PathBuf>,
     pub store_path: PathBuf,
@@ -584,6 +587,7 @@ impl AppState {
             runtime: Mutex::new(runtime),
             status_cache: Mutex::new(status_cache),
             traffic_view_cache: Mutex::new(TrafficViewCache::default()),
+            traffic_generated_flag: std::sync::atomic::AtomicBool::new(true),
             ui_visible: AtomicBool::new(true),
             last_conn_query: Mutex::new(None),
             last_snapshot_connections: AtomicUsize::new(0),
@@ -780,12 +784,41 @@ impl AppState {
         {
             return false;
         }
-        runtime.apply_snapshot(crate::api::ConnectionsSnapshot {
-            upload_total: totals.upload_total,
-            download_total: totals.download_total,
-            connections: Vec::new(),
-        });
+        runtime.apply_totals_snapshot(totals);
         true
+    }
+
+    /// Whether the running config is app-generated (custom profiles report
+    /// chains the traffic accounting cannot classify). Reads the store
+    /// without waiting; a busy store reuses the last known answer so one
+    /// dropped frame never flips the accounting's source back and forth.
+    fn traffic_generated(&self) -> bool {
+        match self.store.try_lock() {
+            Ok(store) => {
+                let generated = !store.settings.runtime_source().is_custom();
+                self.traffic_generated_flag
+                    .store(generated, Ordering::Relaxed);
+                generated
+            }
+            Err(TryLockError::WouldBlock) => self.traffic_generated_flag.load(Ordering::Relaxed),
+            Err(TryLockError::Poisoned(poisoned)) => {
+                app_log::error("lock", "store lock was poisoned — recovering");
+                let store = poisoned.into_inner();
+                let generated = !store.settings.runtime_source().is_custom();
+                self.traffic_generated_flag
+                    .store(generated, Ordering::Relaxed);
+                generated
+            }
+        }
+    }
+
+    /// Session traffic split for the traffic page's statistics view.
+    pub fn traffic_breakdown(&self) -> crate::traffic_stats::TrafficBreakdown {
+        match self.runtime.try_lock() {
+            Ok(runtime) => runtime.traffic_breakdown(),
+            Err(TryLockError::WouldBlock) => crate::traffic_stats::TrafficBreakdown::default(),
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner().traffic_breakdown(),
+        }
     }
 
     /// Apply only a snapshot from the currently active core session. If the
@@ -831,7 +864,8 @@ impl AppState {
         }
         // Feed the journal's adaptive interval (TUN-sized frames back off).
         self.set_last_snapshot_connections(snapshot.connections.len());
-        runtime.apply_snapshot(snapshot);
+        let generated = self.traffic_generated();
+        runtime.apply_snapshot(snapshot, generated);
         true
     }
 

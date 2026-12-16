@@ -22,6 +22,7 @@ mod state;
 mod storage;
 mod subscription;
 mod subscription_auto;
+mod traffic_stats;
 mod tray;
 /// Windows UWP/AppContainer loopback exemptions (Settings → 内核设置).
 #[cfg(target_os = "windows")]
@@ -475,6 +476,9 @@ pub fn run() {
             commands::get_node_share_uri,
             commands::enable_uwp_loopback,
             commands::close_all_connections,
+            commands::get_traffic_breakdown,
+            commands::check_ip_metadata,
+            commands::check_service_status,
             commands::read_qr_image,
             commands::capture_qr_screen,
             commands::toggle_favorite_node,

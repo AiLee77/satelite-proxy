@@ -4,6 +4,8 @@ pub mod dns_diag;
 pub mod exit_ip;
 pub mod http_body;
 pub mod import;
+pub mod ip_metadata;
 pub mod latency;
 pub mod node_dns;
+pub mod service_status;
 pub mod unified_delay;

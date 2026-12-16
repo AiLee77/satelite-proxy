@@ -183,6 +183,9 @@ impl SidecarProc {
 
 pub struct Runtime {
     pub core: CoreManager,
+    /// Session traffic split proxy / direct / unclassified (see
+    /// `traffic_stats.rs`); fed by every applied snapshot.
+    pub(crate) traffic_accounting: crate::traffic_stats::TrafficAccounting,
     /// Companion sidecar processes (sing-box main mode + delegation
     /// settings), one per delegated core kind in plan order.
     sidecars: Vec<SidecarProc>,
@@ -325,6 +328,7 @@ impl Runtime {
     pub fn new() -> Self {
         Self {
             core: CoreManager::default(),
+            traffic_accounting: crate::traffic_stats::TrafficAccounting::default(),
             sidecars: Vec::new(),
             system_proxy_on: false,
             proxy_snapshot: None,
@@ -738,13 +742,38 @@ impl Runtime {
     }
 
     /// Apply a pre-fetched snapshot (journal / HTTP fallback). Prefer calling I/O outside the lock.
-    pub fn apply_snapshot(&mut self, snap: crate::api::ConnectionsSnapshot) {
+    /// Journal snapshot of the active core. `generated` = the running config
+    /// is app-generated (its chains use the `node-<id>` / `direct` tags the
+    /// accounting classifies by); a custom config's chains mean nothing to us.
+    /// Totals-only snapshot (Xray metrics: no per-connection data): the
+    /// whole increment stays unclassified.
+    pub fn apply_totals_snapshot(&mut self, totals: TrafficTotals) {
+        let now = Instant::now();
+        self.traffic_accounting.apply_unavailable(&totals, now);
+        self.apply_snapshot(
+            crate::api::ConnectionsSnapshot {
+                upload_total: totals.upload_total,
+                download_total: totals.download_total,
+                connections: Vec::new(),
+            },
+            false,
+        );
+    }
+
+    /// Current session split; speeds read zero while the core is stopped.
+    pub fn traffic_breakdown(&self) -> crate::traffic_stats::TrafficBreakdown {
+        self.traffic_accounting.snapshot(self.core.is_running())
+    }
+
+    pub fn apply_snapshot(&mut self, snap: crate::api::ConnectionsSnapshot, generated: bool) {
         let now = Instant::now();
         let totals = TrafficTotals {
             upload_total: snap.upload_total,
             download_total: snap.download_total,
             connections: snap.connections.len() as u32,
         };
+        self.traffic_accounting
+            .apply_connections(&totals, &snap.connections, generated, now);
         if let Some((prev_t, prev)) = &self.traffic_prev {
             let dt = now.duration_since(*prev_t).as_secs_f64();
             if dt > 0.05 {

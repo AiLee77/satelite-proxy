@@ -33,6 +33,7 @@ import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { isZoomSettling } from "../hooks/viewportScale";
 import { useI18n } from "../i18n";
 import { ErrorModal } from "../components/ErrorModal";
+import { IpDetailModal } from "../components/IpDetailModal";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
 import { HeroVisual } from "../components/HeroVisual";
@@ -264,6 +265,8 @@ export function DashboardPage({
    *  version stamps each probe so a slow stale answer can never overwrite
    *  a newer one (races auto + click triggers). */
   const [exitIp, setExitIp] = useState<ExitIpInfo | null>(null);
+  // Exit-IP details dialog (click the IP value; queried on open only).
+  const [ipDetail, setIpDetail] = useState<string | null>(null);
   const [exitIpProbing, setExitIpProbing] = useState(false);
   const exitIpVersionRef = useRef(0);
   /** `running:nodeId` the auto-probe last fired for (dedupes the triggers). */
@@ -1072,6 +1075,7 @@ function coreDisplayName(kind: string | null | undefined): string {
   return (
     <div className="page dashboard-page">
       {toast && <div className="toast">{toast}</div>}
+      {ipDetail && <IpDetailModal ip={ipDetail} onClose={() => setIpDetail(null)} />}
       {error && (
         <ErrorModal
           message={error}
@@ -1684,8 +1688,21 @@ function coreDisplayName(kind: string | null | undefined): string {
             <div>
               <span className="kv-k">{t("dashboard.exitIp")}</span>
               <span
-                className={`kv-v exit-ip ${exitIp ? "" : "lat-none"}`}
-                title={exitIp?.ip ?? undefined}
+                className={`kv-v exit-ip ${exitIp ? "clickable" : "lat-none"}`}
+                title={
+                  exitIp
+                    ? `${exitIp.ip}\n${t("dashboard.ipDetailOpenHint")}`
+                    : undefined
+                }
+                onClick={
+                  exitIp && !exitIpProbing
+                    ? (e) => {
+                        // The card's own click re-probes; this one opens details.
+                        e.stopPropagation();
+                        setIpDetail(exitIp.ip);
+                      }
+                    : undefined
+                }
               >
                 {exitIpProbing ? (
                   <span

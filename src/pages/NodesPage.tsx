@@ -159,13 +159,18 @@ function withLocated(
  *  the element itself (Web Animations, not a class) so a repeated locate
  *  always replays it — a class React drops and re-adds may never be seen
  *  off by the browser. Reduced motion gets the same outline held still. */
+/** Reduced motion: the OS preference, or the app's own motion setting
+ *  (Settings → 应用 → 界面动效) set to "reduced". */
+function appMotionReduced(): boolean {
+  if (document.documentElement.dataset.motion === "reduced") return true;
+  return !!window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+}
+
 function flashRow(el: HTMLElement) {
   const accent =
     getComputedStyle(el).getPropertyValue("--primary").trim() || "currentColor";
   const ring = `inset 0 0 0 2px ${accent}`;
-  const keyframes = window.matchMedia?.(
-    "(prefers-reduced-motion: reduce)",
-  ).matches
+  const keyframes = appMotionReduced()
     ? [{ boxShadow: ring }, { boxShadow: ring }]
     : [
         { boxShadow: "inset 0 0 0 2px transparent", offset: 0 },

@@ -340,6 +340,11 @@ pub struct AppSettings {
     /// available for low-end GPUs.
     #[serde(default = "default_glass_frost")]
     pub glass_frost: bool,
+    /// Interface motion: `standard` (original behavior), `system` (follow
+    /// the OS reduced-motion preference) or `reduced` (animations and
+    /// transitions off). App-only; the OS setting itself is never touched.
+    #[serde(default = "default_motion_level")]
+    pub motion_level: String,
     /// Menu-bar / tray mark: badge | mark | ghost | buddy.
     #[serde(default)]
     pub tray_icon: TrayIconStyle,
@@ -496,6 +501,10 @@ fn default_unload_ui_on_tray() -> bool {
 
 /// Frosted controls by default: measured memory delta is ~0 (blur costs
 /// compositing time, not resident memory) — see the plan doc's P0-1 correction.
+fn default_motion_level() -> String {
+    "standard".to_string()
+}
+
 fn default_glass_frost() -> bool {
     true
 }
@@ -554,6 +563,7 @@ impl Default for AppSettings {
             glow_color: default_glow_color(),
             hero_style: default_hero_style(),
             glass_frost: default_glass_frost(),
+            motion_level: default_motion_level(),
             tray_icon: TrayIconStyle::default(),
             unload_ui_on_tray: default_unload_ui_on_tray(),
             auto_select: AutoSelectMode::Off,

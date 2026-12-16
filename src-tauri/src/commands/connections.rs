@@ -10,6 +10,14 @@ pub fn close_all_connections(state: State<'_, AppState>) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/** Session traffic split (proxy / direct / unclassified) with speeds. */
+#[tauri::command(async)]
+pub fn get_traffic_breakdown(
+    state: State<'_, AppState>,
+) -> Result<crate::traffic_stats::TrafficBreakdown, String> {
+    Ok(state.traffic_breakdown())
+}
+
 #[tauri::command]
 pub async fn list_connections(app: AppHandle) -> Result<Vec<ConnectionView>, String> {
     tauri::async_runtime::spawn_blocking(move || {

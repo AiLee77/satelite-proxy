@@ -80,6 +80,16 @@ pub async fn regenerate_api_secret(app: AppHandle) -> Result<AppSettings, String
     .map_err(|e| format!("regenerate secret task: {e}"))?
 }
 
+/// Motion levels the backend accepts; anything else reads as `standard`.
+pub(crate) fn normalize_motion_level(raw: &str) -> String {
+    match raw.trim() {
+        "system" => "system",
+        "reduced" => "reduced",
+        _ => "standard",
+    }
+    .to_string()
+}
+
 #[tauri::command(async)]
 pub fn update_settings(
     app: AppHandle,
@@ -121,6 +131,8 @@ pub fn update_settings(
     // mihomo's kernel has no equivalent, hence no switch for it.
     tls_fragment_singbox: Option<bool>,
     tls_fragment_xray: Option<bool>,
+    // 应用: interface motion (standard | system | reduced).
+    motion_level: Option<String>,
     // 内核设置: direct address selection / hy2-tuic certificate compatibility.
     direct_ip_strategy: Option<String>,
     udp_tls_compat: Option<bool>,
@@ -410,6 +422,12 @@ pub fn update_settings(
                 if store.settings.tls_fragment_singbox != v {
                     core_config_changed = true;
                     store.settings.tls_fragment_singbox = v;
+                }
+            }
+            if let Some(raw) = motion_level {
+                let level = normalize_motion_level(&raw);
+                if store.settings.motion_level != level {
+                    store.settings.motion_level = level;
                 }
             }
             if let Some(v) = tls_fragment_xray {

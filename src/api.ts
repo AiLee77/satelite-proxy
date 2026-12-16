@@ -458,6 +458,8 @@ export interface SettingsUpdatePayload {
   tlsFragmentSingbox?: boolean | null;
   /** TLS ClientHello fragmentation, Xray core (freedom fragment). */
   tlsFragmentXray?: boolean | null;
+  /** Interface motion: standard | system | reduced (应用). */
+  motionLevel?: string | null;
   /** hy2/tuic certificate compatibility (内核设置). */
   udpTlsCompat?: boolean | null;
   /** Direct outbound address selection (内核设置). */
@@ -520,6 +522,7 @@ function scheduleSettingsWrite() {
       tlsFragmentSingbox: payload.tlsFragmentSingbox ?? null,
       tlsFragmentXray: payload.tlsFragmentXray ?? null,
       udpTlsCompat: payload.udpTlsCompat ?? null,
+      motionLevel: payload.motionLevel ?? null,
       directIpStrategy: payload.directIpStrategy ?? null,
       protocolCores: payload.protocolCores ?? null,
       sidecarPort: payload.sidecarPort ?? null,
@@ -1084,6 +1087,22 @@ export function diagnoseChain(chainId: string) {
  *  (Windows; one UAC prompt). */
 export function enableUwpLoopback() {
   return invoke<import("./types").UwpLoopbackResult>("enable_uwp_loopback");
+}
+
+/** One batch of service reachability checks (on demand; empty ids = all). */
+export function checkServiceStatus(ids: string[]) {
+  return invoke<import("./types").ServiceStatusBatch>("check_service_status", { ids });
+}
+
+/** Session traffic split: proxy / direct / unclassified bytes and speeds. */
+export function getTrafficBreakdown() {
+  return invoke<import("./types").TrafficBreakdown>("get_traffic_breakdown");
+}
+
+/** Exit-IP details (organization, ASN, network type, risk flags); on demand,
+ *  cached per address for a few minutes on the backend side. */
+export function checkIpMetadata(ip: string) {
+  return invoke<import("./types").IpMetadata>("check_ip_metadata", { ip });
 }
 
 /** Close every active connection through the core (sing-box / mihomo). */

@@ -8,7 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { getSettings, updateSettings } from "../api";
-import type { HeroStyle, ThemeId } from "../types";
+import type { HeroStyle, MotionLevel, ThemeId } from "../types";
 import { applyAccentToDom, applyGlowToDom, normalizeGlowId, resolveAccent } from "./accents";
 
 const THEME_KEY = "satelite.theme";
@@ -96,6 +96,18 @@ export function applyGlassFrostToDom(frost: boolean) {
   else delete document.documentElement.dataset.glassFrost;
 }
 
+/** Interface motion (see App.css `[data-motion]`): standard = the
+ *  original behavior; system = follow the OS reduced-motion preference;
+ *  reduced = animations and transitions off. App-only. */
+export function applyMotionToDom(level: MotionLevel) {
+  if (level === "standard") delete document.documentElement.dataset.motion;
+  else document.documentElement.dataset.motion = level;
+}
+
+export function normalizeMotionLevel(raw: unknown): MotionLevel {
+  return raw === "system" || raw === "reduced" ? raw : "standard";
+}
+
 interface ThemeContextValue {
   theme: ThemeId;
   setTheme: (next: ThemeId) => Promise<void>;
@@ -106,6 +118,8 @@ interface ThemeContextValue {
   heroStyle: HeroStyle;
   setHeroStyle: (next: HeroStyle) => Promise<void>;
   glassFrost: boolean;
+  motionLevel: MotionLevel;
+  setMotionLevel: (next: MotionLevel) => Promise<void>;
   setGlassFrost: (next: boolean) => Promise<void>;
   ready: boolean;
 }
@@ -124,6 +138,7 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
   // Mirrors the backend default (default_glass_frost) to avoid a flash of
   // solid controls before settings land.
   const [glassFrost, setGlassFrostState] = useState(true);
+  const [motionLevel, setMotionLevelState] = useState<MotionLevel>("standard");
   const [ready, setReady] = useState(false);
 
   useEffect(() => {
@@ -143,6 +158,9 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
         setGlassFrostState(s.glass_frost === true);
         applyThemeToDom(nextTheme, nextAccent, nextGlow);
         applyGlassFrostToDom(s.glass_frost === true);
+        const nextMotion = normalizeMotionLevel(s.motion_level);
+        setMotionLevelState(nextMotion);
+        applyMotionToDom(nextMotion);
       })
       .catch(() => {
         applyThemeToDom(readStoredTheme(), readStoredAccent(), readStoredGlow());
@@ -222,6 +240,16 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
+  const setMotionLevel = useCallback(async (next: MotionLevel) => {
+    setMotionLevelState(next);
+    applyMotionToDom(next);
+    try {
+      await updateSettings({ motionLevel: next });
+    } catch {
+      /* UI already switched */
+    }
+  }, []);
+
   const value = useMemo(
     () => ({
       theme,
@@ -234,6 +262,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       setHeroStyle,
       glassFrost,
       setGlassFrost,
+      motionLevel,
+      setMotionLevel,
       ready,
     }),
     [
@@ -247,6 +277,8 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
       setHeroStyle,
       glassFrost,
       setGlassFrost,
+      motionLevel,
+      setMotionLevel,
       ready,
     ],
   );

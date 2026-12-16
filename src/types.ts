@@ -596,6 +596,66 @@ export interface AppSettings {
   /** Same for the Xray generator (freedom `fragment` outbound +
    * `sockopt.dialerProxy`). Effective only under the Xray core. */
   tls_fragment_xray?: boolean;
+  /** Interface motion: standard (original) | system (OS reduced-motion) | reduced. */
+  motion_level?: "standard" | "system" | "reduced" | string;
+}
+
+/** Interface motion levels (AppSettings.motion_level). */
+export type MotionLevel = "standard" | "system" | "reduced";
+
+/** One service reachability result (see checkServiceStatus). */
+export interface ServiceStatus {
+  id: string;
+  /** null = no HTTP response at all (DNS/TCP/TLS/timeout). */
+  ok?: boolean | null;
+  httpStatus?: number | null;
+  latencyMs: number;
+  error?: string | null;
+  viaProxy: boolean;
+}
+
+export interface ServiceStatusBatch {
+  results: ServiceStatus[];
+  viaProxy: boolean;
+  unknownIds: string[];
+}
+
+/** One classified traffic bucket of the current core session. */
+export interface TrafficBucket {
+  uploadSpeed: number;
+  downloadSpeed: number;
+  uploadTotal: number;
+  downloadTotal: number;
+}
+
+/** Session traffic split. `source`: "connections" (classified from
+ *  per-connection snapshots), "outbound" (exact per-outbound counters) or
+ *  "unavailable" (totals only — everything lands in `unclassified`). */
+export interface TrafficBreakdown {
+  source: "connections" | "outbound" | "unavailable" | string;
+  proxy: TrafficBucket;
+  direct: TrafficBucket;
+  unclassified: TrafficBucket;
+}
+
+/** Exit-IP details from public IP-info sources (see checkIpMetadata). */
+export interface IpMetadata {
+  ip: string;
+  organization?: string | null;
+  isp?: string | null;
+  asn?: string | null;
+  networkType: string;
+  residentialInferred: boolean;
+  riskScore?: number | null;
+  quality: string;
+  isVpn?: boolean | null;
+  isProxy?: boolean | null;
+  isTor?: boolean | null;
+  isAbuser?: boolean | null;
+  source: string;
+  riskSource?: string | null;
+  ipQuality: string;
+  checkedAt: number;
 }
 
 /** Result of the Windows UWP loopback exemption helper. */

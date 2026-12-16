@@ -4278,6 +4278,40 @@ button.mix-on {
   color: var(--danger);
 }
 
+/* Interface motion setting (Settings → 应用 → 界面动效). "reduced" turns
+   CSS animations/transitions off app-wide; "system" does the same only
+   while the OS asks for reduced motion. "standard" writes no attribute. */
+[data-motion="reduced"] *,
+[data-motion="reduced"] *::before,
+[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-motion="system"] *,
+  [data-motion="system"] *::before,
+  [data-motion="system"] *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* Exit-IP value on the Dashboard opens a details dialog (cursor only);
+   the two dialog tables reuse the connection table look. */
+.kv-v.exit-ip.clickable {
+  cursor: pointer;
+}
+
+.traffic-stats-table,
+.ip-detail-table {
+  margin-top: 0.4rem;
+}
+
 /* Non-interactive heading inside a ⋮ menu (node ⋮ → 使用内核). */
 .sub-menu-label {
   font-size: 0.7rem;

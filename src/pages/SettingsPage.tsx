@@ -18,12 +18,13 @@ import {
   updateSettings,
 } from "../api";
 import { GlassButton } from "../components/GlassButton";
+import { ServiceStatusModal } from "../components/ServiceStatusModal";
 import { enableUwpLoopback } from "../api";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { SolidSelect } from "../components/SolidSelect";
 import { GlassSeg } from "../components/GlassSeg";
 import { GlassSwitchControl } from "../components/GlassSwitchControl";
-import type { UwpLoopbackResult } from "../types";
+import type { MotionLevel, UwpLoopbackResult } from "../types";
 import { ErrorModal } from "../components/ErrorModal";
 import { TrayIconPicker } from "../components/TrayIconPicker";
 import { CoreMark } from "../components/CoreMark";
@@ -108,12 +109,27 @@ const CUSTOM_DOT_RAINBOW =
 
 export function SettingsPage() {
   const { t, locale, setLocale } = useI18n();
-  const { theme, setTheme, accent, setAccent, glow, setGlow, heroStyle, setHeroStyle, glassFrost, setGlassFrost } =
+  const {
+    theme,
+    setTheme,
+    accent,
+    setAccent,
+    glow,
+    setGlow,
+    heroStyle,
+    setHeroStyle,
+    glassFrost,
+    setGlassFrost,
+    motionLevel,
+    setMotionLevel,
+  } =
     useTheme();
   const [tab, setTab] = useState<SettingsTab>("app");
   // Windows only: UWP loopback exemption helper (one UAC prompt).
   const [uwpBusy, setUwpBusy] = useState(false);
   const [uwpResult, setUwpResult] = useState<UwpLoopbackResult | null>(null);
+  // Service reachability dialog (内核设置 → 服务状态); on demand only.
+  const [servicesOpen, setServicesOpen] = useState(false);
   // The backend refuses elsewhere; hide the card off Windows.
   const [uwpSupported] = useState(() => /Win/i.test(navigator.userAgent));
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -1144,6 +1160,7 @@ export function SettingsPage() {
         }`}
         key={visibleTab}
       >
+        {servicesOpen && <ServiceStatusModal onClose={() => setServicesOpen(false)} />}
         {!customRuntime && visibleTab === "rules" && <RulesPage embedded />}
 
         {!customRuntime && visibleTab === "chain" && <ChainPage embedded />}
@@ -1254,6 +1271,23 @@ export function SettingsPage() {
                 </div>
               </div>
             )}
+            <div className="card sidecar-card">
+              <div className="via-proxy-row">
+                <div>
+                  <div className="sys-proxy-title">{t("services.title")}</div>
+                  <div className="sys-proxy-desc">{t("services.desc")}</div>
+                </div>
+              </div>
+              <div className="sidecar-body">
+                <div className="multicore-row">
+                  <code>{t("services.count")}</code>
+                  <GlassButton onClick={() => setServicesOpen(true)} title={t("services.hint")}>
+                    {t("services.check")}
+                  </GlassButton>
+                </div>
+                <div className="field-hint muted">{t("services.onDemand")}</div>
+              </div>
+            </div>
 
             <div className="card sidecar-card">
               <div className="via-proxy-row">
@@ -1621,7 +1655,7 @@ export function SettingsPage() {
                   ]}
                 />
               </div>
-              <div className="settings-app-row settings-app-pref settings-tray-icon-row settings-duo-col">
+              <div className="settings-app-row settings-app-pref settings-hero-row settings-duo-col">
                 <div className="settings-app-text">
                   <div className="settings-app-title">{t("settings.trayIcon")}</div>
                 </div>
@@ -1630,6 +1664,23 @@ export function SettingsPage() {
                   disabled={busy}
                   aria-label={t("settings.trayIcon")}
                   onChange={(v) => void patchApp({ trayIcon: v })}
+                />
+              </div>
+              <div className="settings-app-row settings-app-pref settings-hero-row settings-duo-col">
+                <div className="settings-app-text">
+                  <div className="settings-app-title">{t("settings.uiMotion")}</div>
+                  <div className="settings-app-desc muted">{t("settings.uiMotionDesc")}</div>
+                </div>
+                <GlassSeg
+                  value={motionLevel}
+                  ariaLabel={t("settings.uiMotion")}
+                  disabled={busy}
+                  onChange={(v) => void setMotionLevel(v as MotionLevel)}
+                  options={[
+                    { value: "standard", label: t("settings.motionStandard") },
+                    { value: "system", label: t("settings.motionSystem") },
+                    { value: "reduced", label: t("settings.motionReduced") },
+                  ]}
                 />
               </div>
             </div>

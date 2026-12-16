@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { GlassSeg } from "../components/GlassSeg";
+import { TrafficStatsModal } from "../components/TrafficStatsModal";
 import { useI18n } from "../i18n";
 import { getProxyStatus, peekProxyStatus } from "../api";
 import type { ProxyStatus } from "../types";
@@ -12,6 +13,11 @@ type TrafficTab = "live" | "history" | "failures";
 export function TrafficPage() {
   const { t } = useI18n();
   const [tab, setTab] = useState<TrafficTab>("live");
+  // Header ⋮: session traffic split dialog. The trigger sits after the tab
+  // segment (same ⋮ pattern as the node/subscription cards), so the header
+  // keeps its single row at the design width.
+  const [statsOpen, setStatsOpen] = useState(false);
+  const [statsModal, setStatsModal] = useState(false);
   const [coreType, setCoreType] = useState<string | null>(
     () => peekProxyStatus()?.core_type ?? null,
   );
@@ -56,6 +62,33 @@ export function TrafficPage() {
           onChange={(v) => setTab(v as TrafficTab)}
           options={tabOptions}
         />
+        <div className="sub-menu" data-traffic-menu>
+          <button
+            type="button"
+            className="sub-menu-trigger"
+            aria-label={t("common.actions")}
+            aria-haspopup="menu"
+            aria-expanded={statsOpen}
+            onClick={() => setStatsOpen((v) => !v)}
+          >
+            ⋮
+          </button>
+          {statsOpen && (
+            <div className="sub-menu-pop" role="menu">
+              <button
+                type="button"
+                role="menuitem"
+                className="sub-menu-item"
+                onClick={() => {
+                  setStatsOpen(false);
+                  setStatsModal(true);
+                }}
+              >
+                {t("traffic.statsTitle")}
+              </button>
+            </div>
+          )}
+        </div>
       </header>
 
       {/* key remounts on tab switch → page-enter fade/slide. */}
@@ -68,6 +101,7 @@ export function TrafficPage() {
           <FailuresPage embedded />
         )}
       </div>
+      {statsModal && <TrafficStatsModal onClose={() => setStatsModal(false)} />}
     </div>
   );
 }
