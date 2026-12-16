@@ -378,6 +378,8 @@ const en = {
   "settings.multiCoreMasqueDisabled": "Disabled",
   "settings.multiCoreTableHint":
     "Pinned protocols egress through the chosen sidecar core (Xray or mihomo — e.g. Hysteria2 works on either). MASQUE is mihomo-only (sing-box and Xray have no masque outbound): unpinned it reads Disabled and its nodes are filtered from the config. OpenVPN* covers unmodeled mihomo-native types (OpenVPN / SSR / Mieru, carried as verbatim raw entries): pinning it routes those nodes through the mihomo sidecar, and under the mihomo main core they are always usable. Unsupported transport combinations fall back to native sing-box outbounds automatically.",
+  "settings.multiCoreNodeOverrideHint":
+    "A node's own choice (node ⋮ → Use core) overrides its protocol's row here. Both apply only with the switch above on, under the sing-box main core; protocols sing-box cannot serve (e.g. MASQUE) still need a row here.",
   "settings.multiCoreNoProtocols":
     "No protocol is pinned to a sidecar yet — the sidecar process starts once you route at least one protocol below.",
   "settings.multiCorePort": "Sidecar base port",
@@ -1146,6 +1148,13 @@ const en = {
   "uiMenu.restartFailed": "Restart failed",
   "uiMenu.copyFailed": "Copy failed",
   "nodes.ctxDelete": "Delete node",
+  "nodes.ctxUseCore": "Use core",
+  "nodes.ctxUseCore.auto": "Follow settings",
+  "nodes.ctxUseCore.singbox": "sing-box (native)",
+  "nodes.ctxUseCore.xray": "Xray",
+  "nodes.ctxUseCore.mihomo": "mihomo",
+  "nodes.ctxUseCoreUnavailable": "Multi-core mode is off",
+  "nodes.ctxUseCoreUnavailableHint": "The per-node core choice takes effect only with multi-core mode on under the sing-box main core (Settings → Cores).",
   "nodes.ctxShare": "Share",
   "nodes.restoreDeleted": "Restore deleted",
   "nodes.restoreDeletedHint": "Bring back nodes you deleted from a subscription",
@@ -1618,6 +1627,8 @@ const zh: Record<MessageKey, string> = {
   "settings.multiCoreMasqueDisabled": "未启用",
   "settings.multiCoreTableHint":
     "已钉选的协议经所选副内核转发（Xray 或 mihomo——如 Hysteria2 两者皆可）。MASQUE 仅 mihomo 支持（sing-box 与 Xray 均无 masque 出站），未钉选时显示未启用、其节点被过滤出配置；OpenVPN* 覆盖未建模的 mihomo 原生类型（OpenVPN / SSR / Mieru，以原文条目透传承载），钉选后这些节点经 mihomo 副进程转发、mihomo 主内核下始终可用；传输组合不被目标内核支持时自动回退 sing-box 原生出站。",
+  "settings.multiCoreNodeOverrideHint":
+    "节点自身的选择（节点 ⋮ → 使用内核）优先于此处的协议设置。两者都仅在上方开关开启、sing-box 主内核模式下生效；sing-box 不支持的协议（如 MASQUE）仍需在此手动指定。",
   "settings.multiCoreNoProtocols":
     "尚未把任何协议钉到副内核——至少在下方把一个协议选为 Xray / mihomo 后，副进程才会启动。",
   "settings.multiCorePort": "副进程端口基址",
@@ -2348,6 +2359,13 @@ const zh: Record<MessageKey, string> = {
   "uiMenu.restartFailed": "重启失败",
   "uiMenu.copyFailed": "复制失败",
   "nodes.ctxDelete": "删除节点",
+  "nodes.ctxUseCore": "使用内核",
+  "nodes.ctxUseCore.auto": "跟随设置",
+  "nodes.ctxUseCore.singbox": "sing-box（原生）",
+  "nodes.ctxUseCore.xray": "Xray",
+  "nodes.ctxUseCore.mihomo": "mihomo",
+  "nodes.ctxUseCoreUnavailable": "多核模式未开启",
+  "nodes.ctxUseCoreUnavailableHint": "节点的内核选择仅在 sing-box 主内核并开启多核模式时生效（设置 → 内核设置）。",
   "nodes.ctxShare": "分享",
   "nodes.restoreDeleted": "恢复已删除节点",
   "nodes.restoreDeletedHint": "找回从订阅中删除的节点",

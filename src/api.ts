@@ -250,6 +250,13 @@ export function appendClipboardNodes(content: string, subscriptionId?: string) {
   return invoke<ImportResult>("append_clipboard_nodes", { content, subscriptionId });
 }
 
+/** Per-node core choice (node ⋮ → 使用内核): "singbox" | "xray" | "mihomo",
+ *  or null/undefined to follow the protocol defaults. Folded into multi-core
+ *  delegation; effective only with multi-core on under the sing-box core. */
+export function setNodeCoreOverride(id: string, core?: string | null) {
+  return invoke<void>("set_node_core_override", { id, core: core ?? null });
+}
+
 /** Save the user's drag-and-drop order for the given node ids. */
 export function reorderNodes(ids: string[]) {
   return invoke<void>("reorder_nodes", { ids });

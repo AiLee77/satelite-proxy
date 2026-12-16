@@ -25,6 +25,7 @@ import {
   deleteNode,
   deleteNodes,
   listDeletedNodes,
+  setNodeCoreOverride,
   reorderNodes,
 } from "../api";
 import { GlassButton } from "../components/GlassButton";
@@ -283,6 +284,11 @@ export function NodesPage() {
   const [delegatedCores, setDelegatedCores] = useState<Map<string, string>>(
     new Map(),
   );
+  // Per-node core choices (settings.node_core_overrides, node id → core) and
+  // whether delegation can apply at all (multi-core on, sing-box main core,
+  // generated config). A choice made while it cannot apply is kept.
+  const [coreOverrides, setCoreOverrides] = useState<Map<string, string>>(new Map());
+  const [delegationOn, setDelegationOn] = useState(false);
   // "Locate current node" (toolbar): the node to scroll to, from the click
   // until the virtualizer has re-measured at the new scroll position (see
   // the locate effects below). The tick makes every click its own request,
@@ -412,6 +418,12 @@ export function NodesPage() {
               ]),
             )
           : new Map(),
+      );
+      setCoreOverrides(new Map(Object.entries(settings.node_core_overrides ?? {})));
+      setDelegationOn(
+        !!settings.multi_core_enabled &&
+          (settings.core_type ?? "singbox") === "singbox" &&
+          !custom,
       );
       // Always load the full node set — grouping needs to see everything to
       // classify correctly, and pagination made "load more" ambiguous once
@@ -830,6 +842,30 @@ export function NodesPage() {
     }
   }
 
+  /** Companion core this node is shown as delegated to: the node's own
+   *  choice first (`singbox` = native, hides the badge), else the
+   *  protocol table. Mirrors runtime::delegated_core_for. */
+  function effectiveSidecar(n: ProxyNode): "xray" | "mihomo" | null {
+    if (!delegationOn) return null;
+    const own = coreOverrides.get(n.id);
+    if (own === "singbox") return null;
+    if (own === "xray" || own === "mihomo") return own;
+    const byProtocol = delegatedCores.get(n.protocol);
+    return byProtocol === "xray" || byProtocol === "mihomo" ? byProtocol : null;
+  }
+
+  /** Node ⋮ → 使用内核: save the choice (kept even when delegation is
+   *  off; it applies once multi-core is on under the sing-box core). */
+  async function onPickNodeCore(id: string, core: string | null) {
+    setMenuId(null);
+    try {
+      await setNodeCoreOverride(id, core);
+      await reload();
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
   /** Toolbar "locate current node": scroll the row of the node in use to
    *  the middle of the list and flash it (see the locate effects). Asks the
    *  backend which node that is right now — smart switch / kernel
@@ -1203,6 +1239,46 @@ export function NodesPage() {
                 {t("nodes.ctxEdit")}
               </button>
             )}
+            {!customRuntime && (
+              <>
+                {/* The heading carries the hint: a disabled item gets no
+                    hover events, so its own tooltip would never show. */}
+                <div
+                  className="sub-menu-label"
+                  role="separator"
+                  title={delegationOn ? undefined : t("nodes.ctxUseCoreUnavailableHint")}
+                >
+                  {t("nodes.ctxUseCore")}
+                </div>
+                {delegationOn ? (
+                  (["auto", "singbox", "xray", "mihomo"] as const).map((value) => {
+                    const current = coreOverrides.get(n.id) ?? "auto";
+                    return (
+                      <button
+                        key={value}
+                        type="button"
+                        role="menuitemradio"
+                        aria-checked={current === value}
+                        className="sub-menu-item"
+                        onClick={() => void onPickNodeCore(n.id, value === "auto" ? null : value)}
+                      >
+                        {current === value ? "● " : ""}
+                        {t(`nodes.ctxUseCore.${value}`)}
+                      </button>
+                    );
+                  })
+                ) : (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="sub-menu-item"
+                    disabled
+                  >
+                    {t("nodes.ctxUseCoreUnavailable")}
+                  </button>
+                )}
+              </>
+            )}
             <button
               type="button"
               role="menuitem"
@@ -1469,11 +1545,9 @@ export function NodesPage() {
                             {b}
                           </span>
                         ))}
-                        {delegatedCores.get(n.protocol) ? (
+                        {effectiveSidecar(n) ? (
                           <span className="sidecar-tag">
-                            {delegatedCores.get(n.protocol) === "xray"
-                              ? "Xray"
-                              : "mihomo"}
+                            {effectiveSidecar(n) === "xray" ? "Xray" : "mihomo"}
                           </span>
                         ) : null}
                       </span>
@@ -1531,11 +1605,9 @@ export function NodesPage() {
                             {b}
                           </span>
                         ))}
-                        {delegatedCores.get(n.protocol) ? (
+                        {effectiveSidecar(n) ? (
                           <span className="sidecar-tag">
-                            {delegatedCores.get(n.protocol) === "xray"
-                              ? "Xray"
-                              : "mihomo"}
+                            {effectiveSidecar(n) === "xray" ? "Xray" : "mihomo"}
                           </span>
                         ) : null}
                       </div>

@@ -1326,7 +1326,7 @@ export function SettingsPage() {
                     })}
                   </div>
                   <div className="field-hint muted">
-                    {t("settings.multiCoreTableHint")}
+                    {t("settings.multiCoreTableHint")} {t("settings.multiCoreNodeOverrideHint")}
                   </div>
                   {pinnedCores.size === 0 && (
                     <div className="field-hint sidecar-warn">

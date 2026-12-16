@@ -4278,6 +4278,16 @@ button.mix-on {
   color: var(--danger);
 }
 
+/* Non-interactive heading inside a ⋮ menu (node ⋮ → 使用内核). */
+.sub-menu-label {
+  font-size: 0.7rem;
+  color: var(--muted);
+  padding: 0.35rem 0.6rem 0.15rem;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 0.25rem;
+  white-space: nowrap;
+}
+
 .sub-menu-item.danger:hover:not(:disabled) {
   background: var(--danger-bg);
 }

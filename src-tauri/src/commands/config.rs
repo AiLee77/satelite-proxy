@@ -557,6 +557,63 @@ pub fn delete_node(app: AppHandle, state: State<'_, AppState>, id: String) -> Re
 
 /// Hide several subscription nodes at once. The whole batch is validated
 /// before the first change, so a stale selection never deletes half of it.
+/// Per-node core choice (node ⋮ → 使用内核), folded into multi-core
+/// delegation: `xray` / `mihomo` delegate that node to the companion
+/// core, `singbox` keeps it native, `auto` (or None) follows the protocol
+/// defaults. Only effective with the multi-core switch on under the sing-box
+/// main core; the setting itself is kept either way.
+#[tauri::command(async)]
+pub fn set_node_core_override(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    core: Option<String>,
+) -> Result<(), String> {
+    let changed = state
+        .with_store_mut(|store| {
+            store
+                .find_node(&id)
+                .ok_or_else(|| AppError::NotFound(id.clone()))?;
+            let raw = core.as_deref().map(str::trim).unwrap_or("");
+            let value = match raw {
+                "" | "auto" => None,
+                "singbox" | "xray" | "mihomo" => Some(raw.to_string()),
+                _ => return Err(AppError::Config("无效的节点内核选择".into())),
+            };
+            let previous = store.settings.node_core_overrides.get(&id).cloned();
+            let same = match (&previous, &value) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a == b,
+                _ => false,
+            };
+            if same {
+                return Ok(false);
+            }
+            match &value {
+                Some(v) => {
+                    store
+                        .settings
+                        .node_core_overrides
+                        .insert(id.clone(), v.clone());
+                }
+                None => {
+                    store.settings.node_core_overrides.remove(&id);
+                }
+            }
+            Ok(true)
+        })
+        .map_err(|e| e.to_string())?;
+    // A running generated config carries the companion plan; rebuild it.
+    if changed && state.is_core_running() {
+        crate::app_log::info(
+            "subscription",
+            "node core choice changed; queued core rebuild",
+        );
+        crate::rule_apply::request_restart(app, Vec::new());
+    }
+    Ok(())
+}
+
 #[tauri::command(async)]
 pub fn delete_nodes(
     app: AppHandle,

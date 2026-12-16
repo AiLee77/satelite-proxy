@@ -478,6 +478,7 @@ pub fn run() {
             commands::read_qr_image,
             commands::capture_qr_screen,
             commands::toggle_favorite_node,
+            commands::set_node_core_override,
             commands::get_node_draft,
             commands::update_node,
             commands::generate_singbox_config,

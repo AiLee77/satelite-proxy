@@ -2564,17 +2564,9 @@ pub(crate) fn compute_sidecar_plan(
     // Only entries pinned to a sidecar core delegate — one companion
     // process per target kind (Xray, mihomo). Unknown core values parse
     // back to SingBox and are skipped.
-    let mut wanted: std::collections::HashMap<&str, CoreKind> = std::collections::HashMap::new();
-    for e in &settings.protocol_cores {
-        let kind = CoreKind::parse(&e.core);
-        if kind == CoreKind::SingBox {
-            continue;
-        }
-        wanted.entry(e.protocol.as_str()).or_insert(kind);
-    }
-    if wanted.is_empty() {
-        return None;
-    }
+    // protocol_cores rows are consulted per node through delegated_core_for
+    // (after the node's own choice and protocol_core_defaults), so an empty
+    // table alone does not rule out delegation.
     // Chain hop pins keep native semantics (v1): a detour chain that routed
     // through a loopback socks hop would technically work, but the hop dial
     // direction gets confusing to reason about and to diagnose.
@@ -2609,7 +2601,7 @@ pub(crate) fn compute_sidecar_plan(
         // natively (xhttp / masque under sing-box) are filtered at config
         // generation with a logged reason unless their protocol is pinned
         // to a sidecar here.
-        let Some(&target) = wanted.get(node.protocol.as_str()) else {
+        let Some(target) = delegated_core_for(settings, node) else {
             continue;
         };
         if node.protocol == Protocol::WireGuard {
@@ -2676,18 +2668,66 @@ pub(crate) fn compute_sidecar_plan(
 /// under the sing-box main core + mihomo sidecar) stay visible and usable
 /// there too.
 pub(crate) fn node_delegatable(settings: &crate::domain::AppSettings, node: &ProxyNode) -> bool {
-    if !settings.multi_core_enabled
-        || CoreKind::parse(&settings.core_type) != CoreKind::SingBox
-        || settings.runtime_source().is_custom()
-    {
-        return false;
+    delegated_core_for(settings, node).is_some_and(|k| k.supports_node(node))
+}
+
+/// Delegation is only possible on the generated sing-box path with the
+/// multi-core switch on (Xray/mihomo main modes and custom configs never
+/// run a companion core).
+pub(crate) fn delegation_active(settings: &crate::domain::AppSettings) -> bool {
+    settings.multi_core_enabled
+        && CoreKind::parse(&settings.core_type) == CoreKind::SingBox
+        && !settings.runtime_source().is_custom()
+}
+
+/// Core names accepted in `node_core_overrides` / `protocol_core_defaults`.
+pub(crate) fn strict_core(raw: &str) -> Option<CoreKind> {
+    match raw.trim() {
+        "singbox" => Some(CoreKind::SingBox),
+        "xray" => Some(CoreKind::Xray),
+        "mihomo" => Some(CoreKind::Mihomo),
+        _ => None,
     }
-    settings
-        .protocol_cores
+}
+
+/// Which companion core this node is delegated to (`None` = native on the
+/// main sing-box core). Resolution order:
+/// 1. the node's own choice (`settings.node_core_overrides`): `singbox`
+///    keeps it native, `xray`/`mihomo` names the companion;
+/// 2. the protocol default (`settings.protocol_core_defaults`, then the
+///    multi-core table `settings.protocol_cores`): `singbox` native, a
+///    companion name delegates;
+/// 3. otherwise native.
+/// Whether the named core can actually serve the node is checked by the
+/// callers (`supports_node`); an unservable choice falls back to native
+/// with a logged reason. Inactive delegation (see `delegation_active`)
+/// always resolves to native.
+pub(crate) fn delegated_core_for(
+    settings: &crate::domain::AppSettings,
+    node: &ProxyNode,
+) -> Option<CoreKind> {
+    if !delegation_active(settings) {
+        return None;
+    }
+    let strict_row = |core: &str| strict_core(core);
+    if let Some(kind) = settings
+        .node_core_overrides
+        .get(&node.id)
+        .and_then(|raw| strict_row(raw))
+    {
+        return (kind != CoreKind::SingBox).then_some(kind);
+    }
+    for row in settings
+        .protocol_core_defaults
         .iter()
-        .find(|e| e.protocol == node.protocol.as_str())
-        .map(|e| CoreKind::parse(&e.core))
-        .is_some_and(|k| k != CoreKind::SingBox && k.supports_node(node))
+        .chain(settings.protocol_cores.iter())
+        .filter(|e| e.protocol == node.protocol.as_str())
+    {
+        if let Some(kind) = strict_row(&row.core) {
+            return (kind != CoreKind::SingBox).then_some(kind);
+        }
+    }
+    None
 }
 
 /// macOS-only: find a `utunN` index with no existing interface, for Xray's
@@ -3016,6 +3056,77 @@ mod probe_port_tests {
 mod sidecar_plan_tests {
     use super::*;
     use crate::domain::{ProtocolConfig, ProxyChain, TlsConfig, Transport};
+
+    /// C5/C6 (scheme two): node choice > protocol default > multi-core
+    /// table > native; off / non-sing-box main / custom = always native.
+    #[test]
+    fn node_and_protocol_core_choices_fold_into_delegation() {
+        let mut store = sidecar_store();
+        let vless = node("v", Protocol::Vless);
+        let trojan = node("t", Protocol::Trojan);
+        // table: vless → xray; nothing for trojan
+        assert_eq!(
+            delegated_core_for(&store.settings, &vless),
+            Some(CoreKind::Xray)
+        );
+        assert_eq!(delegated_core_for(&store.settings, &trojan), None);
+        // node choice wins over the table, both directions
+        store
+            .settings
+            .node_core_overrides
+            .insert("v".into(), "singbox".into());
+        assert_eq!(delegated_core_for(&store.settings, &vless), None);
+        store
+            .settings
+            .node_core_overrides
+            .insert("v".into(), "mihomo".into());
+        assert_eq!(
+            delegated_core_for(&store.settings, &vless),
+            Some(CoreKind::Mihomo)
+        );
+        // an unknown value is ignored (falls through to the table)
+        store
+            .settings
+            .node_core_overrides
+            .insert("v".into(), "bogus".into());
+        assert_eq!(
+            delegated_core_for(&store.settings, &vless),
+            Some(CoreKind::Xray)
+        );
+        // protocol default beats the table, and applies without a table row
+        store.settings.protocol_core_defaults = vec![
+            crate::domain::ProtocolCoreItem {
+                protocol: "vless".into(),
+                core: "singbox".into(),
+            },
+            crate::domain::ProtocolCoreItem {
+                protocol: "trojan".into(),
+                core: "mihomo".into(),
+            },
+        ];
+        assert_eq!(delegated_core_for(&store.settings, &vless), None);
+        assert_eq!(
+            delegated_core_for(&store.settings, &trojan),
+            Some(CoreKind::Mihomo)
+        );
+        let plan = compute_sidecar_plan(&store.settings, &[], &[vless.clone(), trojan.clone()])
+            .expect("trojan delegates");
+        assert_eq!(plan.ports.len(), 1);
+        assert_eq!(plan.ports[0].node_id, "t");
+        assert_eq!(plan.ports[0].kind, CoreKind::Mihomo);
+        assert!(node_delegatable(&store.settings, &trojan));
+        assert!(!node_delegatable(&store.settings, &vless));
+        // inactive delegation: choice kept in settings but never applied
+        store.settings.multi_core_enabled = false;
+        assert_eq!(delegated_core_for(&store.settings, &trojan), None);
+        assert!(compute_sidecar_plan(&store.settings, &[], &[trojan.clone()]).is_none());
+        store.settings.multi_core_enabled = true;
+        store.settings.core_type = "mihomo".into();
+        assert_eq!(delegated_core_for(&store.settings, &trojan), None);
+        store.settings.core_type = "singbox".into();
+        store.settings.runtime_source = "singbox:c1".into();
+        assert_eq!(delegated_core_for(&store.settings, &trojan), None);
+    }
 
     fn node(id: &str, protocol: Protocol) -> ProxyNode {
         let config = match protocol {
