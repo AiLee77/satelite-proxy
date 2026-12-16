@@ -23,6 +23,7 @@ import {
   type ConfigFormValues,
 } from "../components/AddConfigModal";
 import { EditLocalNodesModal } from "../components/EditLocalNodesModal";
+import { ShareQrModal } from "../components/ShareQrModal";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSwitch } from "../components/GlassSwitch";
 import { useImportIntent } from "../ImportIntentContext";
@@ -340,6 +341,8 @@ export function ConfigPage() {
   const [actionId, setActionId] = useState<string | null>(null);
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [menuId, setMenuId] = useState<string | null>(null);
+  // ⋮ 分享 profile (URL profiles only): link + QR dialog.
+  const [shareSub, setShareSub] = useState<SubscriptionView | null>(null);
   const [renameProfile, setRenameProfile] = useState<SubscriptionView | null>(
     null,
   );
@@ -892,6 +895,20 @@ export function ConfigPage() {
                         {t("config.menuSupport")}
                       </button>
                     )}
+                    {item.source_kind === "url" && (
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="sub-menu-item"
+                        disabled={busy}
+                        onClick={() => {
+                          setMenuId(null);
+                          setShareSub(item);
+                        }}
+                      >
+                        {t("config.menuShare")}
+                      </button>
+                    )}
                     {item.source_kind !== "url" &&
                       item.source_kind !== "custom" && (
                         <button
@@ -1267,6 +1284,21 @@ export function ConfigPage() {
         </div>
       )}
 
+      {shareSub && (
+        <ShareQrModal
+          title={t("config.shareTitle")}
+          heading={shareSub.name}
+          loadText={async () => {
+            // The list view masks URLs; the edit form carries the real one.
+            const url = (await getSubscription(shareSub.id)).url;
+            if (!url) throw new Error("no url");
+            return url;
+          }}
+          hint={t("config.shareSubHint")}
+          unsupportedText={t("config.shareUnsupported")}
+          onClose={() => setShareSub(null)}
+        />
+      )}
       <EditLocalNodesModal
         open={!!renameProfile}
         profileId={renameProfile?.id ?? null}

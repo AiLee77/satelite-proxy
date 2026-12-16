@@ -449,6 +449,8 @@ pub fn run() {
             commands::list_deleted_nodes,
             commands::restore_deleted_nodes,
             commands::get_node_share_uri,
+            commands::read_qr_image,
+            commands::capture_qr_screen,
             commands::toggle_favorite_node,
             commands::get_node_draft,
             commands::update_node,

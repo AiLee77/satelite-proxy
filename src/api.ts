@@ -44,6 +44,17 @@ export function listSubscriptionUrls() {
   return invoke<SubscriptionUrlEntry[]>("list_subscription_urls");
 }
 
+/** Local raster image (PNG/JPEG/WebP/BMP/GIF) as a data URL, for QR decoding. */
+export function readQrImage(path: string) {
+  return invoke<string>("read_qr_image", { path });
+}
+
+/** Capture the desktop (Windows) as a PNG data URL; the window is hidden
+ *  while capturing and brought back afterwards. */
+export function captureQrScreen() {
+  return invoke<string>("capture_qr_screen");
+}
+
 export function getSubscription(id: string) {
   return invoke<SubscriptionDetail>("get_subscription", { id });
 }

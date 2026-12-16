@@ -1227,7 +1227,15 @@ button {
   box-shadow: 0 0 0 2px var(--primary-glow);
 }
 
-.settings-form .field-hint {
+.settings-form /* Add-config subscription tab: the two QR scan buttons under the URL. */
+.qr-scan-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin: 0.35rem 0 0.1rem;
+}
+
+.field-hint {
   font-size: 0.75rem;
   line-height: 1.4;
 }

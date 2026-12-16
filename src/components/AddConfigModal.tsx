@@ -1,5 +1,7 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { open } from "@tauri-apps/plugin-dialog";
+import { captureQrScreen, readQrImage } from "../api";
+import { classifyQrText, decodeQrImage } from "../qrScan";
 import { readImportFile } from "../api";
 import { GlassButton } from "./GlassButton";
 import { ErrorModal } from "./ErrorModal";
@@ -150,9 +152,60 @@ export function AddConfigModal({
   const [userAgent, setUserAgent] = useState("");
   const [fileLabel, setFileLabel] = useState("");
   const [fileError, setFileError] = useState<string | null>(null);
+  // QR scan (screen / image file): fills the subscription URL, or switches
+  // to the pasted-text form when the code holds node links or a config body.
+  const [scanning, setScanning] = useState(false);
+  const [qrError, setQrError] = useState<string | null>(null);
+  const scanAbortRef = useRef<AbortController | null>(null);
+
+  async function scanQr(source: "screen" | "image") {
+    if (busy || scanAbortRef.current) return;
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    setScanning(true);
+    setQrError(null);
+    try {
+      let image: string;
+      if (source === "image") {
+        const path = await open({
+          multiple: false,
+          filters: [{ name: "QR image", extensions: ["png", "jpg", "jpeg", "webp", "bmp", "gif"] }],
+        });
+        if (typeof path !== "string" || controller.signal.aborted) return;
+        image = await readQrImage(path);
+      } else {
+        image = await captureQrScreen();
+      }
+      if (controller.signal.aborted) return;
+      const raw = await decodeQrImage(image, controller.signal);
+      if (controller.signal.aborted) return;
+      const result = raw ? classifyQrText(raw) : null;
+      if (!result) {
+        setQrError(t("modal.qrNotFound"));
+        return;
+      }
+      if (result.kind === "url") {
+        setProfile("subscription");
+        setUrl(result.url);
+        if (result.name) setName(result.name);
+      } else {
+        setProfile("local");
+        setLocalKind("multi");
+        setConfigMode("paste");
+        setContent(result.content);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setQrError(t("modal.qrFailed"));
+    } finally {
+      if (scanAbortRef.current === controller) scanAbortRef.current = null;
+      if (!controller.signal.aborted) setScanning(false);
+    }
+  }
 
   useEffect(() => {
     if (!isOpen) return;
+    setQrError(null);
+    setScanning(false);
     if (initial) {
       setProfile(kindToProfile(initial.kind));
       setLocalKind(
@@ -394,6 +447,27 @@ export function AddConfigModal({
                   </span>
                 )}
               </label>
+              <div className="qr-scan-row">
+                <GlassButton
+                  disabled={busy || scanning}
+                  title={t("modal.qrImageHint")}
+                  onClick={() => void scanQr("image")}
+                >
+                  {scanning ? t("modal.qrScanning") : t("modal.qrImage")}
+                </GlassButton>
+                <GlassButton
+                  disabled={busy || scanning}
+                  title={t("modal.qrScreenHint")}
+                  onClick={() => void scanQr("screen")}
+                >
+                  {t("modal.qrScreen")}
+                </GlassButton>
+              </div>
+              {qrError && (
+                <span className="field-hint-warn" role="alert">
+                  {qrError}
+                </span>
+              )}
               <div className="via-proxy-row">
                 <div>
                   <div className="sys-proxy-title">{t("modal.viaProxy")}</div>

@@ -7,6 +7,7 @@ mod dns;
 mod latency;
 mod logs;
 mod proxy;
+mod qr;
 mod rules;
 pub mod subscription;
 
@@ -19,5 +20,6 @@ pub use dns::*;
 pub use latency::*;
 pub use logs::*;
 pub use proxy::*;
+pub use qr::*;
 pub use rules::*;
 pub use subscription::*;
