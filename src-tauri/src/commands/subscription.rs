@@ -542,6 +542,12 @@ async fn refresh_subscription_once(
     if latest.source != existing.source {
         return Err("订阅地址或文件已在更新期间改变，已丢弃旧结果".into());
     }
+    let previous = crate::config::read_raw_subscription(&state.app_data_dir, &id);
+    reconcile_provider_yaml(
+        &mut outcome.subscription.clash_config,
+        latest.clash_config,
+        previous.as_deref(),
+    );
     outcome.subscription.name = latest.name;
     outcome.subscription.enabled = latest.enabled;
     outcome.subscription.via_proxy = via_proxy.unwrap_or(latest.via_proxy);
@@ -553,6 +559,31 @@ async fn refresh_subscription_once(
         latest.auto_update_interval_min,
     );
     persist_import(app, state, outcome)
+}
+
+/// Only a matching old snapshot proves the embedded document was a mirror.
+fn reconcile_provider_yaml(
+    next: &mut Option<String>,
+    embedded: Option<String>,
+    snapshot: Option<&str>,
+) {
+    if embedded.is_some() && embedded.as_deref() != snapshot {
+        *next = embedded;
+    }
+}
+
+#[test]
+fn refresh_preserves_independent_provider_yaml() {
+    for (old, disk, expected) in [
+        (Some("old"), Some("old"), "new"),
+        (Some("local"), Some("old"), "local"),
+        (Some("local"), None, "local"),
+        (None, Some("old"), "new"),
+    ] {
+        let mut next = Some("new".to_owned());
+        reconcile_provider_yaml(&mut next, old.map(str::to_owned), disk);
+        assert_eq!(next.as_deref(), Some(expected));
+    }
 }
 
 async fn import_file_blocking(
@@ -663,12 +694,8 @@ fn stored_raw_body(state: &AppState, store: &crate::storage::AppStore, id: &str)
             ))
             .unwrap_or_else(|_| content.clone()),
         ),
-        _ => std::fs::read_to_string(crate::config::raw_subscription_path(
-            &state.app_data_dir,
-            id,
-        ))
-        .ok()
-        .filter(|body| !body.trim().is_empty()),
+        _ => crate::config::read_raw_subscription(&state.app_data_dir, id)
+            .or_else(|| sub.clash_config.clone()),
     }
 }
 

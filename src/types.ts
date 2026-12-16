@@ -583,6 +583,11 @@ export interface AppSettings {
   /** Per-protocol core routing rows (delegations only; missing protocols
    * follow the main core). */
   protocol_cores?: ProtocolCoreItem[];
+  preferred_core_type?: string | null;
+  protocol_core_defaults?: ProtocolCoreItem[];
+  node_core_overrides?: Record<string, string>;
+  udp_tls_compat?: boolean;
+  direct_ip_strategy?: "system" | "prefer_ipv4" | "ipv4_only";
   /** Base loopback port for the sidecar's per-node inbounds. */
   sidecar_port?: number;
   /** TLS ClientHello fragmentation on the sing-box generator (`tls.fragment`

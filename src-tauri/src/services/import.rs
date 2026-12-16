@@ -160,7 +160,7 @@ pub async fn import_from_url_with_id(
     // Priority: HTTP header > body comment > remark node names
     outcome.subscription.traffic =
         SubscriptionTraffic::merge(traffic, outcome.subscription.traffic);
-    outcome.raw_body = Some(raw_body);
+    outcome.set_provider_body(raw_body);
     Ok(outcome)
 }
 
@@ -869,6 +869,7 @@ mod tests {
             auto_update: false,
             auto_update_interval_min: 1440,
             traffic: None,
+            clash_config: None,
             user_agent: None,
         });
         let second = unique_subscription_id(&store, subscription_id(&source));
@@ -1119,7 +1120,7 @@ pub fn import_from_text(
         existing_id,
     )?;
     outcome.subscription.auto_update = false;
-    outcome.raw_body = Some(content);
+    outcome.set_provider_body(content);
     Ok(outcome)
 }
 
@@ -1262,6 +1263,7 @@ fn build_outcome(
         auto_update: false,
         auto_update_interval_min: 1440,
         traffic: remark_traffic,
+        clash_config: None,
         user_agent: None,
     };
 
@@ -1298,6 +1300,15 @@ fn build_outcome(
         nodes,
         skipped: parsed.skipped,
         raw_body: None,
+    }
+}
+
+impl ImportOutcome {
+    fn set_provider_body(&mut self, body: String) {
+        if self.subscription.format.as_deref() == Some("clash_yaml") {
+            self.subscription.clash_config = Some(body.clone());
+        }
+        self.raw_body = Some(body);
     }
 }
 

@@ -64,6 +64,8 @@ pub struct AppStore {
     pub mihomo_group_order: Vec<String>,
     #[serde(default)]
     pub mihomo_template_subscriptions: std::collections::BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mihomo_template: Option<crate::domain::MihomoTemplate>,
     /// Legacy single-active field; migrated into `RuleSet.enabled`.
     #[serde(default)]
     pub active_rule_set_id: Option<String>,
@@ -2610,6 +2612,9 @@ fn store_from_json(value: Value) -> AppStore {
             store.mihomo_group_order = parsed;
         }
     }
+    if let Some(value) = obj.get("mihomo_template") {
+        store.mihomo_template = serde_json::from_value(value.clone()).ok();
+    }
     if let Some(value) = obj.get("mihomo_template_subscriptions") {
         if let Ok(parsed) = serde_json::from_value(value.clone()) {
             store.mihomo_template_subscriptions = parsed;
@@ -2817,6 +2822,9 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, serde_json::to_vec_pretty(&fixture).unwrap()).unwrap();
 
+        let dir = path.parent().unwrap();
+        let snapshot = "# independent\nproxies: []\n";
+        crate::config::write_raw_subscription(dir, "sub-legacy", snapshot).unwrap();
         let loaded = AppStore::load(&path, None).unwrap();
         assert_eq!(
             loaded.settings.current_node_id.as_deref(),
@@ -2840,6 +2848,38 @@ mod tests {
         assert!(loaded.deleted_node_ids.contains("sub-old|node-removed"));
         let check = |s: &AppStore| {
             assert_eq!(s.schema_version, 11);
+            assert_eq!(
+                serde_json::json!(s.mihomo_template),
+                fixture["mihomo_template"]
+            );
+            assert!(s.mihomo_template_subscriptions.contains("sub-legacy"));
+            assert_eq!(s.mihomo_group_order, ["proxy"]);
+            let sub = s.get_subscription("sub-legacy").unwrap();
+            assert_eq!(
+                sub.clash_config.as_deref(),
+                Some("# embedded\nproxies: []\n")
+            );
+            assert_eq!(
+                crate::config::read_raw_subscription(dir, "sub-legacy").as_deref(),
+                Some(snapshot)
+            );
+            assert!(serde_json::json!(sub.to_view())
+                .get("clash_config")
+                .is_none());
+            assert!(serde_json::json!(s.get_subscription("sub-exit").unwrap())
+                .get("clash_config")
+                .is_none());
+            let settings = serde_json::json!(s.settings);
+            for key in [
+                "core_type",
+                "preferred_core_type",
+                "protocol_core_defaults",
+                "protocol_cores",
+                "udp_tls_compat",
+                "direct_ip_strategy",
+            ] {
+                assert_eq!(settings[key], fixture["settings"][key], "{key}");
+            }
             assert_eq!(s.node_order, [entry_id.clone(), exit_id.clone()]);
             assert_eq!(s.nodes[0].node.id, entry_id);
             assert_eq!(s.nodes[1].node.id, exit_id);
@@ -4204,6 +4244,7 @@ mod tests {
             auto_update: false,
             auto_update_interval_min: 1440,
             traffic: None,
+            clash_config: None,
             user_agent: None,
         }
     }

@@ -136,6 +136,7 @@ mod kernel_selection_poll_tests {
                         auto_update: false,
                         auto_update_interval_min: 1440,
                         traffic: None,
+                        clash_config: None,
                         user_agent: None,
                     },
                     vec![crate::domain::ProxyNode {
@@ -205,6 +206,7 @@ mod kernel_selection_poll_tests {
                         auto_update: false,
                         auto_update_interval_min: 1440,
                         traffic: None,
+                        clash_config: None,
                         user_agent: None,
                     },
                     vec![crate::domain::ProxyNode {

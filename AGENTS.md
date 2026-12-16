@@ -1,5 +1,7 @@
 # AGENTS.md — Satelite Proxy 项目地图
 
+§5.2/5.3 兼容字段：`Subscription.clash_config` 仅留后端，URL/文件查看优先独立快照。刷新前旧快照与内嵌正文不同或快照缺失时保留原内嵌正文。`AppStore.mihomo_template` 可缺省且不自动启用。`preferred_core_type`、`protocol_core_defaults`、`node_core_overrides` 独立于主核及多核委托。`direct_ip_strategy` 缺省 system，`udp_tls_compat` 缺省关闭。
+
 `AppStore.subscription_scoped_node_ids_initialized` 独立于规则预设。`storage/store.rs` 仅对带二开模板、覆盖表和选核设置特征的 v12 配置补偿迁移，核对订阅归属及旧哈希，目标 ID 已占用或来源不明时保留。与原版 v11 共用引用重映射。离线回归 `chenzai_v12_roundtrip_and_text_refresh`。
 
 `feature-zn0wii-v1048` 规则预设由 `AppStore.user_rule_presets_initialized` 独立记录，不占用原版 schema。仅新安装和具备原版 v11/v12 特征的配置补齐 `domain/rule.rs` 中的 22 项用户规则，已知二开及来源不明的配置保留原有集合。`remote_rule_auto.rs` 将 Clash classical 列表转换为 source JSON，复用原版计数与 IP 分类。

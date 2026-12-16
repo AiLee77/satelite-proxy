@@ -62,6 +62,58 @@ impl OutboundMode {
     }
 }
 
+/// How the direct outbound resolves a domain before dialing it.
+///
+/// This is intentionally independent from the DNS page. A DNS resolver may
+/// return both A and AAAA records, while the direct outbound still needs a
+/// deterministic dial policy on hosts whose IPv6 stack is unavailable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum DirectIpStrategy {
+    /// Keep dual-stack support, but attempt IPv4 before IPv6.
+    #[serde(rename = "prefer_ipv4", alias = "prefer-ipv4", alias = "ipv4_prefer")]
+    PreferIpv4,
+    /// Never dial an IPv6 address through the direct outbound.
+    #[serde(rename = "ipv4_only", alias = "ipv4-only", alias = "ipv4")]
+    Ipv4Only,
+    /// Leave the choice to the operating system and sing-box defaults.
+    #[default]
+    #[serde(rename = "system", alias = "default", alias = "auto")]
+    System,
+}
+
+impl DirectIpStrategy {
+    fn is_system(&self) -> bool {
+        *self == Self::System
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PreferIpv4 => "prefer_ipv4",
+            Self::Ipv4Only => "ipv4_only",
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "prefer_ipv4" | "prefer-ipv4" | "ipv4_prefer" => Some(Self::PreferIpv4),
+            "ipv4_only" | "ipv4-only" | "ipv4" => Some(Self::Ipv4Only),
+            "system" | "default" | "auto" => Some(Self::System),
+            _ => None,
+        }
+    }
+
+    /// The resolver strategy is omitted for System so sing-box uses its
+    /// native behavior instead of a second app-level policy. This maps to
+    /// the supported `domain_resolver.strategy`, not legacy dial fields.
+    pub fn singbox_domain_resolver_strategy(self) -> Option<&'static str> {
+        match self {
+            Self::PreferIpv4 => Some("prefer_ipv4"),
+            Self::Ipv4Only => Some("ipv4_only"),
+            Self::System => None,
+        }
+    }
+}
+
 /// How the main `proxy` outbound picks a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -316,6 +368,14 @@ pub struct AppSettings {
     /// a running core); plain `update_settings` never touches it.
     #[serde(default = "default_core_type")]
     pub core_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_core_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub protocol_core_defaults: Vec<ProtocolCoreItem>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub udp_tls_compat: bool,
+    #[serde(default, skip_serializing_if = "DirectIpStrategy::is_system")]
+    pub direct_ip_strategy: DirectIpStrategy,
 
     /// Multi-core mode master switch (sing-box main mode only): protocols
     /// pinned to a non-main core in `protocol_cores` are forwarded through a
@@ -501,6 +561,10 @@ impl Default for AppSettings {
             smart_switch: false,
             runtime_source: default_runtime_source(),
             core_type: default_core_type(),
+            preferred_core_type: None,
+            protocol_core_defaults: Vec::new(),
+            udp_tls_compat: false,
+            direct_ip_strategy: DirectIpStrategy::System,
             multi_core_enabled: false,
             protocol_cores: Vec::new(),
             sidecar_port: default_sidecar_port(),
