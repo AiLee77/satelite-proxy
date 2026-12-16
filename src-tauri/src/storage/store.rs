@@ -927,9 +927,10 @@ impl AppStore {
     pub fn upsert_subscription(
         &mut self,
         sub: Subscription,
-        nodes: Vec<ProxyNode>,
+        mut nodes: Vec<ProxyNode>,
     ) -> AppResult<()> {
         let id = sub.id.clone();
+        let appended = super::refresh::reconcile(self, &id, &mut nodes);
         self.nodes.retain(|n| n.subscription_id != id);
         if let Some(existing) = self.subscriptions.iter_mut().find(|s| s.id == id) {
             *existing = sub;
@@ -944,6 +945,7 @@ impl AppStore {
                 latency_method: None,
             });
         }
+        self.nodes.extend(appended);
         self.gc_favorite_nodes();
         self.refresh_auto_chain_names();
         Ok(())
@@ -1272,23 +1274,12 @@ impl AppStore {
             .iter_mut()
             .find(|n| n.node.id == id)
             .ok_or_else(|| AppError::NotFound(id.to_string()))?;
-        let identity = node.node.identity_key();
-        let old_name = node.node.name.clone();
-        let parsed_key = format!("{identity}|{old_name}");
-        let prefix = format!("{identity}|");
-        let source_key = self
-            .node_aliases
-            .iter()
-            .find_map(|(key, value)| {
-                if key.starts_with(&prefix) && value == &old_name {
-                    Some(key.clone())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(parsed_key);
-        node.node.name = name.clone();
-        self.node_aliases.insert(source_key, name);
+        let key = format!("{}|{}", node.subscription_id, node.node.id);
+        self.node_override_bases
+            .entry(key.clone())
+            .or_insert_with(|| node.node.clone());
+        node.node.name = name;
+        self.node_overrides.insert(key, node.node.clone());
         let result = node.node.clone();
         self.refresh_auto_chain_names();
         Ok(result)
@@ -2379,7 +2370,15 @@ fn migrate_nodes_to_scoped_ids(store: &mut AppStore, legacy_only: bool) {
             stored.node.id.clone(),
         );
     }
-    store.remap_node_refs(&map);
+    remap_all_refs(store, &map, &scoped);
+}
+
+pub(super) fn remap_all_refs(
+    store: &mut AppStore,
+    map: &std::collections::HashMap<String, String>,
+    scoped: &std::collections::HashMap<(String, String), String>,
+) {
+    store.remap_node_refs(map);
     let scoped_key = |key: &str| {
         let (sub, old) = key.split_once('|')?;
         scoped
@@ -3195,6 +3194,185 @@ mod tests {
             .unwrap();
         check(&again);
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn refresh_rotation_moves_refs_and_rebases_edits() {
+        let mut s = AppStore::default();
+        let sub = sample_url_sub("rotate");
+        let scope = sub.id.clone();
+        let old = ss_node("alpha", "one.invalid").with_scoped_id(&scope);
+        let manual = ss_node("manual", "manual.invalid").with_scoped_id(&scope);
+        let id = old.id.clone();
+        let key = format!("{scope}|{id}");
+        s.upsert_subscription(sub.clone(), vec![old.clone(), manual.clone()])
+            .unwrap();
+        s.appended_node_ids.insert(format!("{scope}|{}", manual.id));
+        s.node_override_bases.insert(key.clone(), old.clone());
+        let mut edited = old.clone();
+        edited.name = "my label".into();
+        edited.udp = Some(true);
+        s.node_overrides.insert(key.clone(), edited);
+        s.settings.current_node_id = Some(id.clone());
+        s.favorite_nodes.insert(id.clone());
+        s.settings
+            .node_core_overrides
+            .insert(id.clone(), "mihomo".into());
+        s.node_order.push(id.clone());
+        s.selected_nodes_by_subscription
+            .insert(scope.clone(), id.clone());
+        s.pools.push(crate::domain::NodePool::new(
+            "p",
+            PoolMode::Explicit {
+                node_ids: vec![id.clone()],
+            },
+        ));
+        s.chains.push(ProxyChain::new(
+            "c",
+            vec![
+                ChainHop::Node {
+                    node_id: id.clone(),
+                },
+                ChainHop::Node {
+                    node_id: manual.id.clone(),
+                },
+            ],
+        ));
+        let mut r = Rule::new(
+            RuleType::Domain,
+            "example.invalid".into(),
+            RuleTarget::Node,
+            0,
+        );
+        r.node_id = Some(id.clone());
+        s.rules.push(r.clone());
+        let mut set = RuleSet::new_remote("s", "https://example.invalid/s", RuleTarget::Proxy);
+        set.node_id = Some(id.clone());
+        set.node_ids.push(id.clone());
+        set.rules.push(r);
+        s.rule_sets.push(set);
+        for server in ["two.invalid", "three.invalid"] {
+            let fresh = ss_node("alpha", server).with_scoped_id(&scope);
+            let new = &fresh.id;
+            s.upsert_subscription(sub.clone(), vec![fresh.clone()])
+                .unwrap();
+            assert_eq!(s.nodes.len(), 2);
+            assert_eq!(s.find_node(&manual.id), Some(&manual));
+            assert_eq!(s.settings.current_node_id.as_ref(), Some(new));
+            assert!(s.favorite_nodes.contains(new));
+            assert_eq!(s.settings.node_core_overrides[new], "mihomo");
+            assert_eq!(&s.node_order[0], new);
+            assert_eq!(&s.selected_nodes_by_subscription[&scope], new);
+            assert_eq!(s.rules[0].node_id.as_ref(), Some(new));
+            assert_eq!(s.rule_sets[0].node_id.as_ref(), Some(new));
+            assert_eq!(&s.rule_sets[0].node_ids[0], new);
+            assert_eq!(s.rule_sets[0].rules[0].node_id.as_ref(), Some(new));
+            assert!(matches!(&s.chains[0].hops[0],ChainHop::Node{node_id} if node_id==new));
+            assert!(matches!(&s.pools[0].mode,PoolMode::Explicit{node_ids} if &node_ids[0]==new));
+            let dest = format!("{scope}|{new}");
+            assert!(!s.node_overrides.contains_key(&key));
+            assert_eq!(s.node_override_bases[&dest], fresh);
+            assert_eq!(s.node_overrides[&dest].name, "my label");
+            assert_eq!(s.find_node(new).unwrap().server, server);
+            assert_eq!(s.find_node(new).unwrap().udp, Some(true));
+        }
+    }
+
+    #[test]
+    fn refresh_rotation_rejects_ambiguity_and_isolates_subscriptions() {
+        for case in [
+            "old-name",
+            "new-name",
+            "old-backend",
+            "new-backend",
+            "foreign",
+            "unique",
+        ] {
+            let mut s = AppStore::default();
+            let a = sample_url_sub("a");
+            let b = sample_url_sub("b");
+            let make = |name, host| ss_node(name, host).with_scoped_id(&a.id);
+            let mut old = vec![make("alpha", "a.invalid")];
+            let mut next = vec![make("alpha", "b.invalid")];
+            match case {
+                "old-name" => old.push(make("alpha", "c.invalid")),
+                "new-name" => next.push(make("alpha", "c.invalid")),
+                "old-backend" => old.push(make("beta", "a.invalid")),
+                "new-backend" => next.push(make("beta", "b.invalid")),
+                "foreign" => old.clear(),
+                _ => (),
+            }
+            ProxyNode::ensure_unique_ids(old.iter_mut());
+            ProxyNode::ensure_unique_ids(next.iter_mut());
+            let target = next[0].id.clone();
+            let foreign = ss_node("alpha", "a.invalid").with_scoped_id(&b.id);
+            s.upsert_subscription(b, vec![foreign.clone()]).unwrap();
+            s.favorite_nodes.insert(foreign.id.clone());
+            s.upsert_subscription(a.clone(), old.clone()).unwrap();
+            if let Some(first) = old.first() {
+                s.favorite_nodes.insert(first.id.clone());
+            }
+            s.upsert_subscription(a, next).unwrap();
+            assert!(s.favorite_nodes.contains(&foreign.id));
+            assert_eq!(
+                s.favorite_nodes.contains(&target),
+                case == "unique",
+                "{case}"
+            );
+        }
+    }
+
+    /// `node_aliases` predates subscription-scoped ids and carries no owner, so
+    /// the original release applies a saved alias to every subscription listing
+    /// that backend under the same name. New renames use per-subscription
+    /// overrides instead (`refresh_rotation_scopes_local_names_and_password_changes`).
+    #[test]
+    fn legacy_aliases_match_backend_and_name_in_every_subscription() {
+        let mut s = AppStore::default();
+        let a = sample_url_sub("a");
+        let b = sample_url_sub("b");
+        let original = ss_node("alpha", "same.invalid");
+        let first = original.clone().with_scoped_id(&a.id);
+        let second = original.clone().with_scoped_id(&b.id);
+        s.upsert_subscription(a.clone(), vec![first.clone()])
+            .unwrap();
+        // A store saved by the original release records renames this way.
+        s.node_aliases.insert(
+            crate::domain::ProxyNode::instance_key(&original),
+            "alias".into(),
+        );
+        s.upsert_subscription(a, vec![first.clone()]).unwrap();
+        assert_eq!(s.find_node(&first.id).unwrap().name, "alias");
+        s.upsert_subscription(b, vec![second.clone()]).unwrap();
+        assert_eq!(s.find_node(&second.id).unwrap().name, "alias");
+    }
+
+    #[test]
+    fn refresh_rotation_scopes_local_names_and_password_changes() {
+        use crate::domain::ProtocolConfig;
+        let mut s = AppStore::default();
+        let a = sample_url_sub("a");
+        let b = sample_url_sub("b");
+        let original = ss_node("alpha", "same.invalid");
+        let first = original.clone().with_scoped_id(&a.id);
+        let second = original.clone().with_scoped_id(&b.id);
+        s.upsert_subscription(a.clone(), vec![first.clone()])
+            .unwrap();
+        s.rename_node(&first.id, "local".into()).unwrap();
+        s.favorite_nodes.insert(first.id.clone());
+        s.upsert_subscription(b, vec![second.clone()]).unwrap();
+        assert_eq!(s.find_node(&second.id).unwrap().name, "alpha");
+        let mut rotated = original;
+        if let ProtocolConfig::Shadowsocks { password, .. } = &mut rotated.config {
+            *password = "changed".into();
+        }
+        let rotated = rotated.with_scoped_id(&a.id);
+        s.upsert_subscription(a, vec![rotated.clone()]).unwrap();
+        let current = s.find_node(&rotated.id).unwrap();
+        assert_eq!(current.name, "local");
+        assert_eq!(current.config, rotated.config);
+        assert!(s.favorite_nodes.contains(&rotated.id));
+        assert!(!s.favorite_nodes.contains(&second.id));
     }
 
     fn test_store_path(name: &str) -> PathBuf {

@@ -1,5 +1,7 @@
 # AGENTS.md — Satelite Proxy 项目地图
 
+`feature-zn0wii-v1048` 订阅刷新协调（`storage/refresh.rs`，由 `upsert_subscription` 在替换节点前调用）：节点 ID 算法不变，仍按订阅作用域哈希；仅在**同一订阅内**旧节点与新节点的名称和规范化后端都唯一、且新 ID 未被其他订阅占用时，把当前选中、收藏、规则与规则集钉定、显式池成员、链固定跳点、`node_order`、`appended_node_ids`/`deleted_node_ids`、`selected_nodes_by_subscription`、`node_overrides`/`node_override_bases`、`node_core_overrides` 迁到新 ID（`remap_all_refs`，与 v11/补偿迁移共用）。SS2022 的百分号编码密钥先经 `clash::normalize_ss_password` 规范化再比较，修复后引用保留。同名多节点、重复后端、Unknown 原文节点、目标 ID 冲突一律不合并。手动追加节点保留本地数据与顺序；局部编辑按「相对上次订阅原文的差异」重新套用到新节点（`rebase`），不再冻结订阅的地址与协议字段。新改名写入按订阅的 `node_overrides`；存量 `node_aliases` 保持原版语义（后端+原名匹配，不含订阅维度）。回归：`refresh_rotation_*`、`legacy_aliases_match_backend_and_name_in_every_subscription`、`clash_ss2022_refresh_repairs_saved_key_and_moves_references`。
+
 §5.2/5.3 兼容字段：`Subscription.clash_config` 仅留后端，URL/文件查看优先独立快照。刷新前旧快照与内嵌正文不同或快照缺失时保留原内嵌正文。`AppStore.mihomo_template` 可缺省且不自动启用。`preferred_core_type`、`protocol_core_defaults`、`node_core_overrides` 独立于主核及多核委托。`direct_ip_strategy` 缺省 system，`udp_tls_compat` 缺省关闭。
 
 `AppStore.subscription_scoped_node_ids_initialized` 独立于规则预设。`storage/store.rs` 仅对带二开模板、覆盖表和选核设置特征的 v12 配置补偿迁移，核对订阅归属及旧哈希，目标 ID 已占用或来源不明时保留。与原版 v11 共用引用重映射。离线回归 `chenzai_v12_roundtrip_and_text_refresh`。
