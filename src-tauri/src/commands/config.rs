@@ -480,6 +480,133 @@ pub fn rename_node(
         .map_err(|e| e.to_string())
 }
 
+/// Portable share URI for one node. Nodes without an interoperable URI form
+/// (raw passthrough, WireGuard, Tor) are refused with a reason instead of a
+/// misleading link.
+#[tauri::command(async)]
+pub fn get_node_share_uri(state: State<'_, AppState>, id: String) -> Result<String, String> {
+    state
+        .with_store(|store| {
+            let node = store
+                .find_node(&id)
+                .ok_or_else(|| AppError::NotFound(id.clone()))?;
+            crate::subscription::serialize_share_uri(node).map_err(|reason| {
+                AppError::InvalidProxy {
+                    name: node.name.clone(),
+                    reason,
+                }
+            })
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Hide a subscription node for good (it is skipped on later refreshes
+/// until restored). Refuses nodes a chain hop or an explicit pool uses.
+#[tauri::command(async)]
+pub fn delete_node(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+    let (name, enabled, no_enabled_nodes) = state
+        .with_store_mut(|store| {
+            let enabled = store.enabled_nodes().iter().any(|n| n.id == id);
+            let node = store.delete_node_permanently(&id)?;
+            Ok((node.name, enabled, store.enabled_nodes().is_empty()))
+        })
+        .map_err(|e| e.to_string())?;
+    if state.is_core_running() {
+        if no_enabled_nodes {
+            crate::app_log::info(
+                "subscription",
+                "last enabled node deleted; stopping proxy core",
+            );
+            state.stop_proxy().map_err(|e| e.to_string())?;
+            crate::tray::refresh_icon(&app);
+        } else if enabled {
+            crate::app_log::info(
+                "subscription",
+                format!("{name}: node deleted; queued core rebuild"),
+            );
+            crate::rule_apply::request_restart(app, Vec::new());
+        }
+    }
+    Ok(())
+}
+
+/// Hide several subscription nodes at once. The whole batch is validated
+/// before the first change, so a stale selection never deletes half of it.
+#[tauri::command(async)]
+pub fn delete_nodes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<usize, String> {
+    let ids: std::collections::BTreeSet<String> =
+        ids.into_iter().filter(|id| !id.trim().is_empty()).collect();
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let (deleted, enabled, no_enabled_nodes) = state
+        .with_store_mut(|store| {
+            for id in &ids {
+                store
+                    .find_node(id)
+                    .ok_or_else(|| AppError::NotFound(id.clone()))?;
+            }
+            let enabled = store.enabled_nodes().iter().any(|n| ids.contains(&n.id));
+            let mut deleted = 0;
+            for id in &ids {
+                store.delete_node_permanently(id)?;
+                deleted += 1;
+            }
+            Ok((deleted, enabled, store.enabled_nodes().is_empty()))
+        })
+        .map_err(|e| e.to_string())?;
+    if state.is_core_running() {
+        if no_enabled_nodes {
+            state.stop_proxy().map_err(|e| e.to_string())?;
+            crate::tray::refresh_icon(&app);
+        } else if enabled {
+            crate::app_log::info(
+                "subscription",
+                format!("{deleted} nodes deleted; queued core rebuild"),
+            );
+            crate::rule_apply::request_restart(app, Vec::new());
+        }
+    }
+    Ok(deleted)
+}
+
+/// Nodes hidden by `delete_node`/`delete_nodes`, for the restore entry.
+#[tauri::command(async)]
+pub fn list_deleted_nodes(
+    state: State<'_, AppState>,
+    subscription_id: Option<String>,
+) -> Result<Vec<ProxyNode>, String> {
+    state
+        .with_store(|store| {
+            Ok(store
+                .list_deleted_nodes(subscription_id.as_deref())
+                .into_iter()
+                .map(|(_, node)| node)
+                .collect())
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// Bring hidden nodes back and stop skipping them on refresh.
+#[tauri::command(async)]
+pub fn restore_deleted_nodes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<usize, String> {
+    let restored = state
+        .with_store_mut(|store| store.restore_deleted_nodes(&ids))
+        .map_err(|e| e.to_string())?;
+    if restored > 0 && state.is_core_running() {
+        crate::rule_apply::request_restart(app, Vec::new());
+    }
+    Ok(restored)
+}
+
 /// Toggle a node's favorite flag; returns the new state (true = now
 /// favorited). Fails if the node id doesn't exist in the store.
 #[tauri::command(async)]

@@ -5790,6 +5790,64 @@ tr.dns-diag-tr:hover {
   user-select: text;
 }
 
+/* Confirm dialog body text and node-share QR (same modal chrome as
+   ErrorModal; only spacing/centering, no new layout system). */
+.confirm-text {
+  margin: 0;
+  font-size: 0.84rem;
+  line-height: 1.55;
+  color: var(--text);
+  user-select: text;
+}
+
+.node-share-qr {
+  display: flex;
+  justify-content: center;
+  padding: 0.9rem 0;
+}
+
+.node-share-qr canvas {
+  border-radius: var(--radius);
+  background: #fff;
+}
+
+.node-share-uri {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border);
+  max-height: 8rem;
+}
+
+/* Restore-deleted-nodes picker rows (plain checkbox rows in the dialog). */
+.restore-deleted-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  max-height: min(50vh, 360px);
+  overflow: auto;
+  padding: 0.4rem 0;
+}
+
+.restore-deleted-row {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.restore-deleted-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.restore-deleted-error {
+  color: var(--danger);
+  font-size: 0.76rem;
+  margin-right: auto;
+}
+
 /* ═══════════════════════════════════════════
    style3 — Dashboard mission + instruments
    ═══════════════════════════════════════════ */

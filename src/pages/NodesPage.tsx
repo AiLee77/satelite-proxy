@@ -20,11 +20,16 @@ import {
   testCustomNodesLatency,
   testNodesLatency,
   toggleFavoriteNode,
+  deleteNode,
+  listDeletedNodes,
 } from "../api";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSwitch } from "../components/GlassSwitch";
 import { ErrorModal } from "../components/ErrorModal";
 import { EditNodeModal } from "../components/EditNodeModal";
+import { ConfirmModal } from "../components/ConfirmModal";
+import { NodeShareModal } from "../components/NodeShareModal";
+import { RestoreDeletedNodesModal } from "../components/RestoreDeletedNodesModal";
 import { NodeDetailModal } from "../components/NodeDetailModal";
 import { useI18n } from "../i18n";
 import { nodeFeatureBadges, nodeTip } from "../nodeTooltip";
@@ -241,6 +246,13 @@ export function NodesPage() {
   // Parameter-edit modal (⋮ 编辑节点). Store-backed nodes only — custom
   // runtime nodes are parsed on demand from a raw config body.
   const [editNode, setEditNode] = useState<ProxyNode | null>(null);
+  // ⋮ 删除节点 confirmation target; ⋮ 分享 modal target; toolbar "Restore
+  // deleted nodes" dialog. All store-backed nodes only (custom mode is
+  // read-only: its nodes are parsed from the user's own config).
+  const [deleteTarget, setDeleteTarget] = useState<ProxyNode | null>(null);
+  const [shareNode, setShareNode] = useState<ProxyNode | null>(null);
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [deletedCount, setDeletedCount] = useState(0);
 
   const [customRuntime, setCustomRuntime] = useState(false);
   // Xray has no Clash-style delay API — the "real latency" button would
@@ -371,6 +383,14 @@ export function NodesPage() {
     setError(null);
     try {
       const settings = await getSettings();
+      // Hidden (deleted) nodes decide whether the toolbar offers restoring.
+      if (!(settings.runtime_source ?? "generated").startsWith("singbox:")) {
+        listDeletedNodes()
+          .then((list) => setDeletedCount(list.length))
+          .catch(() => setDeletedCount(0));
+      } else {
+        setDeletedCount(0);
+      }
       const custom = (settings.runtime_source ?? "generated").startsWith("singbox:");
       setCustomRuntime(custom);
       setXrayCore((settings.core_type ?? "singbox") === "xray");
@@ -1054,6 +1074,30 @@ export function NodesPage() {
               type="button"
               role="menuitem"
               className="sub-menu-item"
+              onClick={() => {
+                setMenuId(null);
+                setShareNode(n);
+              }}
+            >
+              {t("nodes.ctxShare")}
+            </button>
+            {!customRuntime && (
+              <button
+                type="button"
+                role="menuitem"
+                className="sub-menu-item danger"
+                onClick={() => {
+                  setMenuId(null);
+                  setDeleteTarget(n);
+                }}
+              >
+                {t("nodes.ctxDelete")}
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitem"
+              className="sub-menu-item"
               disabled={busy || xrayCore}
               title={xrayCore ? t("nodes.realLatencyXrayUnsupported") : undefined}
               onClick={() => {
@@ -1429,6 +1473,17 @@ export function NodesPage() {
             </GlassButton>
           )}
 
+          {!customRuntime && deletedCount > 0 && (
+            <GlassButton
+              icon="↺"
+              disabled={loading}
+              onClick={() => setRestoreOpen(true)}
+              title={t("nodes.restoreDeletedHint")}
+            >
+              {t("nodes.restoreDeleted")}
+            </GlassButton>
+          )}
+
           <GlassSeg
             value={sortMode}
             ariaLabel="sort"
@@ -1593,6 +1648,43 @@ export function NodesPage() {
 
       {detailNode && (
         <NodeDetailModal node={detailNode} onClose={() => setDetailNode(null)} />
+      )}
+      {deleteTarget && (
+        <ConfirmModal
+          title={t("nodes.deleteTitle")}
+          message={t("nodes.deleteConfirm", { name: deleteTarget.name })}
+          confirmLabel={t("common.delete")}
+          danger
+          onClose={() => setDeleteTarget(null)}
+          onConfirm={() => {
+            const target = deleteTarget;
+            setDeleteTarget(null);
+            void (async () => {
+              try {
+                await deleteNode(target.id);
+                await reload();
+              } catch (e) {
+                setError(t("nodes.deleteFailed") + ": " + String(e));
+              }
+            })();
+          }}
+        />
+      )}
+      {shareNode && (
+        <NodeShareModal
+          nodeId={shareNode.id}
+          nodeName={shareNode.name}
+          onClose={() => setShareNode(null)}
+        />
+      )}
+      {restoreOpen && (
+        <RestoreDeletedNodesModal
+          onClose={() => setRestoreOpen(false)}
+          onRestored={() => {
+            setRestoreOpen(false);
+            void reload();
+          }}
+        />
       )}
       {editNode && (
         <EditNodeModal

@@ -54,6 +54,11 @@ pub struct AppStore {
     pub node_override_bases: std::collections::BTreeMap<String, ProxyNode>,
     #[serde(default)]
     pub deleted_node_ids: std::collections::BTreeSet<String>,
+    /// Snapshot of each node in `deleted_node_ids` (same `subscription|id`
+    /// key), so "restore deleted nodes" can bring a node back after a
+    /// refresh skipped it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub deleted_nodes: std::collections::BTreeMap<String, ProxyNode>,
     #[serde(default)]
     pub node_order: Vec<String>,
     #[serde(default)]
@@ -948,6 +953,15 @@ impl AppStore {
         self.nodes.extend(appended);
         self.gc_favorite_nodes();
         self.refresh_auto_chain_names();
+        // Hidden (deleted) nodes are not in the list, so the count shown on
+        // the subscription card must follow what is actually listed.
+        if let Some(entry) = self.subscriptions.iter_mut().find(|s| s.id == id) {
+            entry.node_count = self
+                .nodes
+                .iter()
+                .filter(|n| n.subscription_id == id)
+                .count() as u32;
+        }
         Ok(())
     }
 
@@ -958,6 +972,7 @@ impl AppStore {
             return Err(AppError::NotFound(id.to_string()));
         }
         self.nodes.retain(|n| n.subscription_id != id);
+        self.clear_node_records_for_subscription(id);
         if self.settings.runtime_source().singbox_id() == Some(id) {
             self.settings
                 .set_runtime_source(crate::domain::RuntimeSource::Generated);
@@ -1246,6 +1261,163 @@ impl AppStore {
     fn gc_favorite_nodes(&mut self) {
         self.favorite_nodes
             .retain(|id| self.nodes.iter().any(|n| &n.node.id == id));
+    }
+
+    fn node_record_key(subscription_id: &str, node_id: &str) -> String {
+        format!("{subscription_id}|{node_id}")
+    }
+
+    /// Drop every per-node record of a subscription that is being removed.
+    pub(crate) fn clear_node_records_for_subscription(&mut self, subscription_id: &str) {
+        let prefix = format!("{subscription_id}|");
+        for set in [&mut self.appended_node_ids, &mut self.deleted_node_ids] {
+            set.retain(|key| !key.starts_with(&prefix));
+        }
+        for map in [
+            &mut self.node_overrides,
+            &mut self.node_override_bases,
+            &mut self.deleted_nodes,
+        ] {
+            map.retain(|key, _| !key.starts_with(&prefix));
+        }
+        self.selected_nodes_by_subscription.remove(subscription_id);
+    }
+
+    /// Permanently hide a subscription node (it stays hidden across
+    /// refreshes until restored). Refuses nodes a chain hop or an explicit
+    /// pool still points at, so deleting never silently breaks a chain.
+    pub fn delete_node_permanently(&mut self, id: &str) -> AppResult<ProxyNode> {
+        let stored = self
+            .nodes
+            .iter()
+            .find(|n| n.node.id == id)
+            .ok_or_else(|| AppError::NotFound(id.to_string()))?;
+        let (subscription_id, node) = (stored.subscription_id.clone(), stored.node.clone());
+        if self.chains.iter().any(|chain| {
+            chain
+                .hops
+                .iter()
+                .any(|hop| matches!(hop, ChainHop::Node { node_id } if node_id == id))
+        }) {
+            return Err(AppError::Config(format!(
+                "节点「{}」被代理链作为固定跳点使用，请先在代理链中移除它",
+                node.name
+            )));
+        }
+        if self.pools.iter().any(|pool| {
+            matches!(&pool.mode, PoolMode::Explicit { node_ids } if node_ids.iter().any(|entry| entry == id))
+        }) {
+            return Err(AppError::Config(format!(
+                "节点「{}」被指定节点池使用，请先把它从池中移除",
+                node.name
+            )));
+        }
+        self.nodes.retain(|n| n.node.id != id);
+        let key = Self::node_record_key(&subscription_id, id);
+        self.deleted_node_ids.insert(key.clone());
+        self.deleted_nodes.insert(key, node.clone());
+        self.clear_node_references(id);
+        if let Some(sub) = self
+            .subscriptions
+            .iter_mut()
+            .find(|s| s.id == subscription_id)
+        {
+            sub.node_count = sub.node_count.saturating_sub(1);
+        }
+        self.ensure_current_node_valid();
+        self.refresh_auto_chain_names();
+        Ok(node)
+    }
+
+    /// Remove every id-keyed reference to a node that is gone.
+    fn clear_node_references(&mut self, id: &str) {
+        self.favorite_nodes.remove(id);
+        self.node_order.retain(|entry| entry != id);
+        self.settings.node_core_overrides.remove(id);
+        for (_, selected) in &mut self.selected_nodes_by_subscription {
+            if selected == id {
+                *selected = String::new();
+            }
+        }
+        self.selected_nodes_by_subscription
+            .retain(|_, selected| !selected.is_empty());
+        for rule in self.rules.iter_mut() {
+            if rule.node_id.as_deref() == Some(id) {
+                rule.node_id = None;
+            }
+        }
+        for set in self.rule_sets.iter_mut() {
+            if set.node_id.as_deref() == Some(id) {
+                set.node_id = None;
+            }
+            set.node_ids.retain(|entry| entry != id);
+            for rule in set.rules.iter_mut() {
+                if rule.node_id.as_deref() == Some(id) {
+                    rule.node_id = None;
+                }
+            }
+        }
+        self.gc_favorite_nodes();
+    }
+
+    /// Nodes hidden by `delete_node_permanently`, grouped per subscription.
+    pub fn list_deleted_nodes(&self, subscription_id: Option<&str>) -> Vec<(String, ProxyNode)> {
+        let prefix = subscription_id.map(|id| format!("{id}|"));
+        let mut out: Vec<_> = self
+            .deleted_nodes
+            .iter()
+            .filter(|(key, _)| prefix.as_deref().is_none_or(|p| key.starts_with(p)))
+            .filter(|(key, _)| self.deleted_node_ids.contains(*key))
+            .map(|(key, node)| {
+                let sub = key.split_once('|').map_or("", |(s, _)| s).to_string();
+                (sub, node.clone())
+            })
+            .collect();
+        out.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        out
+    }
+
+    /// Bring hidden nodes back. The node itself is returned to the list and
+    /// its hide marker removed, so the next refresh keeps it. A restored node
+    /// whose id is already present (the subscription re-listed it under the
+    /// same identity) just drops the marker.
+    pub fn restore_deleted_nodes(&mut self, ids: &[String]) -> AppResult<usize> {
+        let mut restored = 0;
+        let targets: Vec<_> = self
+            .deleted_nodes
+            .iter()
+            .filter(|(_, node)| ids.contains(&node.id))
+            .map(|(key, node)| (key.clone(), node.clone()))
+            .collect();
+        for (key, node) in targets {
+            let Some((subscription_id, _)) = key.split_once('|') else {
+                continue;
+            };
+            if !self.subscriptions.iter().any(|s| s.id == subscription_id) {
+                // Subscription gone: nothing to restore into.
+                self.deleted_nodes.remove(&key);
+                self.deleted_node_ids.remove(&key);
+                continue;
+            }
+            if !self.nodes.iter().any(|n| n.node.id == node.id) {
+                self.nodes.push(StoredNode {
+                    subscription_id: subscription_id.to_string(),
+                    node: node.clone(),
+                    latency_method: None,
+                });
+                if let Some(sub) = self
+                    .subscriptions
+                    .iter_mut()
+                    .find(|s| s.id == subscription_id)
+                {
+                    sub.node_count = sub.node_count.saturating_add(1);
+                }
+                restored += 1;
+            }
+            self.deleted_nodes.remove(&key);
+            self.deleted_node_ids.remove(&key);
+        }
+        Ok(restored)
     }
 
     pub fn node_alias_key(node: &ProxyNode) -> String {
@@ -2570,6 +2742,20 @@ fn store_from_json(value: Value) -> AppStore {
             ),
         }
     }
+    if let Some(value) = obj.get("deleted_nodes") {
+        store.deleted_nodes = value
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .filter_map(|(k, v)| {
+                        serde_json::from_value(v.clone())
+                            .ok()
+                            .map(|n| (k.clone(), n))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
     if let Some(value) = obj.get("deleted_node_ids") {
         match serde_json::from_value(value.clone()) {
             Ok(parsed) => store.deleted_node_ids = parsed,
@@ -3373,6 +3559,111 @@ mod tests {
         assert_eq!(current.config, rotated.config);
         assert!(s.favorite_nodes.contains(&rotated.id));
         assert!(!s.favorite_nodes.contains(&second.id));
+    }
+
+    #[test]
+    fn deleted_subscription_nodes_stay_hidden_across_refresh_and_can_be_restored() {
+        use crate::services::import::import_from_text;
+        let body = "proxies:\n  - {name: a, type: socks5, server: a.example.invalid, port: 1080}\n  - {name: b, type: socks5, server: b.example.invalid, port: 1080}";
+        let mut s = AppStore::default();
+        let first = import_from_text(None, body.into(), None).unwrap();
+        let sub = first.subscription.id.clone();
+        s.upsert_subscription(first.subscription, first.nodes.clone())
+            .unwrap();
+        let (a, b) = (first.nodes[0].id.clone(), first.nodes[1].id.clone());
+        s.favorite_nodes.insert(a.clone());
+        s.settings.current_node_id = Some(a.clone());
+        s.settings
+            .node_core_overrides
+            .insert(a.clone(), "mihomo".into());
+        s.delete_node_permanently(&a).unwrap();
+        assert!(!s.nodes.iter().any(|n| n.node.id == a));
+        assert!(s.deleted_node_ids.contains(&format!("{sub}|{a}")));
+        assert!(!s.favorite_nodes.contains(&a));
+        assert_eq!(s.settings.current_node_id.as_ref(), Some(&b));
+        assert!(!s.settings.node_core_overrides.contains_key(&a));
+        assert_eq!(s.get_subscription(&sub).unwrap().node_count, 1);
+        // A refresh must not bring the hidden node back.
+        let again = import_from_text(None, body.into(), Some(sub.clone())).unwrap();
+        s.upsert_subscription(again.subscription, again.nodes.clone())
+            .unwrap();
+        assert_eq!(s.nodes.len(), 1, "hidden node came back after refresh");
+        assert_eq!(s.nodes[0].node.id, b);
+        // Survives a save/load round trip.
+        let path = test_store_path("deleted-nodes");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        s.save(&path).unwrap();
+        let mut reloaded = AppStore::load(&path, None).unwrap();
+        assert!(reloaded.deleted_node_ids.contains(&format!("{sub}|{a}")));
+        assert_eq!(reloaded.list_deleted_nodes(None).len(), 1);
+        assert_eq!(reloaded.restore_deleted_nodes(&[a.clone()]).unwrap(), 1);
+        assert!(reloaded.nodes.iter().any(|n| n.node.id == a));
+        assert!(!reloaded.deleted_node_ids.contains(&format!("{sub}|{a}")));
+        assert_eq!(reloaded.get_subscription(&sub).unwrap().node_count, 2);
+        // Restored, the next refresh keeps it like any other node.
+        let third = import_from_text(None, body.into(), Some(sub.clone())).unwrap();
+        reloaded
+            .upsert_subscription(third.subscription, third.nodes.clone())
+            .unwrap();
+        assert_eq!(reloaded.nodes.len(), 2);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn deleting_a_node_used_by_a_chain_or_explicit_pool_is_refused() {
+        let mut s = AppStore::default();
+        let sub = sample_url_sub("guard");
+        let (n1, n2) = (ss_node("one", "one.invalid"), ss_node("two", "two.invalid"));
+        s.upsert_subscription(sub, vec![n1.clone(), n2.clone()])
+            .unwrap();
+        let chain = ProxyChain::new(
+            "c",
+            vec![
+                ChainHop::Node {
+                    node_id: n1.id.clone(),
+                },
+                ChainHop::Node {
+                    node_id: n2.id.clone(),
+                },
+            ],
+        );
+        s.chains.push(chain);
+        assert!(s.delete_node_permanently(&n1.id).is_err());
+        assert!(s.nodes.iter().any(|n| n.node.id == n1.id));
+        assert!(s.deleted_node_ids.is_empty());
+        s.chains.clear();
+        s.pools.push(crate::domain::NodePool::new(
+            "p",
+            PoolMode::Explicit {
+                node_ids: vec![n2.id.clone()],
+            },
+        ));
+        assert!(s.delete_node_permanently(&n2.id).is_err());
+        assert!(s.nodes.iter().any(|n| n.node.id == n2.id));
+    }
+
+    #[test]
+    fn removing_a_subscription_drops_its_node_records() {
+        use crate::services::import::import_from_text;
+        let body = "proxies:\n  - {name: a, type: socks5, server: a.example.invalid, port: 1080}";
+        let mut s = AppStore::default();
+        let imported = import_from_text(None, body.into(), None).unwrap();
+        let sub = imported.subscription.id.clone();
+        let id = imported.nodes[0].id.clone();
+        s.upsert_subscription(imported.subscription, imported.nodes.clone())
+            .unwrap();
+        let key = format!("{sub}|{id}");
+        s.node_overrides
+            .insert(key.clone(), imported.nodes[0].clone());
+        s.appended_node_ids.insert(key.clone());
+        s.delete_node_permanently(&id).unwrap();
+        assert!(s.deleted_nodes.contains_key(&key));
+        s.remove_subscription(&sub).unwrap();
+        assert!(!s.deleted_node_ids.contains(&key));
+        assert!(!s.deleted_nodes.contains_key(&key));
+        assert!(!s.node_overrides.contains_key(&key));
+        assert!(!s.appended_node_ids.contains(&key));
+        assert!(!s.selected_nodes_by_subscription.contains_key(&sub));
     }
 
     fn test_store_path(name: &str) -> PathBuf {

@@ -227,6 +227,32 @@ export function toggleFavoriteNode(id: string) {
   return invoke<boolean>("toggle_favorite_node", { id });
 }
 
+/** Hide a subscription node for good (skipped on later refreshes until
+ * restored). Refuses nodes a chain hop or an explicit pool uses. */
+export function deleteNode(id: string) {
+  return invoke<void>("delete_node", { id });
+}
+
+/** Hide several nodes at once; the batch is validated before any change. */
+export function deleteNodes(ids: string[]) {
+  return invoke<number>("delete_nodes", { ids });
+}
+
+/** Nodes hidden by deleteNode, optionally limited to one subscription. */
+export function listDeletedNodes(subscriptionId?: string) {
+  return invoke<ProxyNode[]>("list_deleted_nodes", { subscriptionId });
+}
+
+/** Bring hidden nodes back; returns how many were restored. */
+export function restoreDeletedNodes(ids: string[]) {
+  return invoke<number>("restore_deleted_nodes", { ids });
+}
+
+/** Portable share URI for one node (rejected for nodes without a URI form). */
+export function getNodeShareUri(id: string) {
+  return invoke<string>("get_node_share_uri", { id });
+}
+
 /**
  * Cross-mount snapshots of the latest resolved settings / proxy status.
  * Tab switches remount pages (key={nav} page-enter animation), so control
