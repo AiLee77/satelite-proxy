@@ -20,6 +20,7 @@ import {
   testCustomNodesLatency,
   testNodesLatency,
   toggleFavoriteNode,
+  appendClipboardNodes,
   deleteNode,
   listDeletedNodes,
 } from "../api";
@@ -253,6 +254,8 @@ export function NodesPage() {
   const [shareNode, setShareNode] = useState<ProxyNode | null>(null);
   const [restoreOpen, setRestoreOpen] = useState(false);
   const [deletedCount, setDeletedCount] = useState(0);
+  // Short-lived outcome line (original `.banner.ok`), e.g. paste result.
+  const [notice, setNotice] = useState<string | null>(null);
 
   const [customRuntime, setCustomRuntime] = useState(false);
   // Xray has no Clash-style delay API — the "real latency" button would
@@ -775,6 +778,31 @@ export function NodesPage() {
    *  backend which node that is right now — smart switch / kernel
    *  auto-select move it without a reload — and drops the search and
    *  favorites filters so the row is in the displayed set. */
+  /** Toolbar "Paste nodes": read share links from the clipboard and append
+   * them to the current profile (see append_clipboard_nodes). */
+  async function onPasteNodes() {
+    let text = "";
+    try {
+      text = await navigator.clipboard.readText();
+    } catch {
+      setError(t("nodes.pasteEmpty"));
+      return;
+    }
+    if (!text.trim()) {
+      setError(t("nodes.pasteEmpty"));
+      return;
+    }
+    try {
+      const result = await appendClipboardNodes(text);
+      await reload();
+      // Outcome through the original success banner, briefly.
+      setNotice(t("nodes.pasteDone", { n: result.node_count, skipped: result.skipped_count }));
+      window.setTimeout(() => setNotice(null), 2500);
+    } catch (e) {
+      setError(t("nodes.pasteFailed") + ": " + String(e));
+    }
+  }
+
   async function onLocateCurrent() {
     setError(null);
     let id = currentId;
@@ -1484,6 +1512,16 @@ export function NodesPage() {
             </GlassButton>
           )}
 
+          {!customRuntime && (
+            <GlassButton
+              icon="+"
+              disabled={loading}
+              onClick={() => void onPasteNodes()}
+              title={t("nodes.pasteNodesHint")}
+            >
+              {t("nodes.pasteNodes")}
+            </GlassButton>
+          )}
           <GlassSeg
             value={sortMode}
             ariaLabel="sort"
@@ -1569,6 +1607,11 @@ export function NodesPage() {
         <ErrorModal message={error} onClose={() => setError(null)} />
       )}
 
+      {notice && (
+        <div className="banner ok" role="status">
+          {notice}
+        </div>
+      )}
       {switching && (
         <div className="banner busy" role="status">
           <span className="lat-spinner" aria-hidden />

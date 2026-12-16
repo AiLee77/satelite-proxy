@@ -500,6 +500,14 @@ pub fn get_node_share_uri(state: State<'_, AppState>, id: String) -> Result<Stri
         .map_err(|e| e.to_string())
 }
 
+/// Save the user's drag-and-drop order for the given (visible) node ids.
+#[tauri::command(async)]
+pub fn reorder_nodes(state: State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
+    state
+        .with_store_mut(|store| store.reorder_nodes(&ids))
+        .map_err(|e| e.to_string())
+}
+
 /// Hide a subscription node for good (it is skipped on later refreshes
 /// until restored). Refuses nodes a chain hop or an explicit pool uses.
 #[tauri::command(async)]
@@ -724,7 +732,25 @@ pub fn list_all_nodes(state: State<'_, AppState>) -> Result<Vec<ListedNode>, Str
 /// Shared display sort for node listings. `list_nodes_page` and
 /// `list_node_ids` must agree so the Nodes-page latency test can run in
 /// the exact order the list is showing.
-fn sort_listed_nodes(nodes: &mut [ListedNode], sort_mode: Option<&str>) {
+/// Default order follows the user's drag-and-drop order once one exists;
+/// without a saved order it is the store's natural order, as before.
+fn sort_listed_nodes(
+    nodes: &mut [ListedNode],
+    sort_mode: Option<&str>,
+    store: &crate::storage::AppStore,
+) {
+    if !matches!(sort_mode, Some("name" | "latency")) {
+        let saved = store.ordered_node_ids();
+        let order: HashMap<&str, usize> = saved
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (id.as_str(), i))
+            .collect();
+        if order.len() > 1 {
+            nodes.sort_by_key(|n| order.get(n.node.id.as_str()).copied().unwrap_or(usize::MAX));
+        }
+        return;
+    }
     match sort_mode {
         Some("name") => nodes.sort_by_cached_key(|n| n.node.name.to_lowercase()),
         Some("latency") => nodes.sort_by(|a, b| {
@@ -793,7 +819,7 @@ pub fn list_nodes_page(
                     favorite: store.favorite_nodes.contains(&n.node.id),
                 })
                 .collect();
-            sort_listed_nodes(&mut nodes, sort_mode.as_deref());
+            sort_listed_nodes(&mut nodes, sort_mode.as_deref(), store);
             let total = nodes.len();
             let offset = offset.unwrap_or(0).min(total);
             let limit = limit.unwrap_or(200).clamp(1, 500);
@@ -860,7 +886,7 @@ pub fn list_node_ids(
                     favorite: store.favorite_nodes.contains(&n.node.id),
                 })
                 .collect();
-            sort_listed_nodes(&mut nodes, sort_mode.as_deref());
+            sort_listed_nodes(&mut nodes, sort_mode.as_deref(), store);
             Ok(nodes.into_iter().map(|n| n.node.id).collect())
         })
         .map_err(|e| e.to_string())

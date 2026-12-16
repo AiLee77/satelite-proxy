@@ -442,6 +442,8 @@ pub fn run() {
             commands::regenerate_api_secret,
             commands::set_current_node,
             commands::rename_node,
+            commands::append_clipboard_nodes,
+            commands::reorder_nodes,
             commands::delete_node,
             commands::delete_nodes,
             commands::list_deleted_nodes,

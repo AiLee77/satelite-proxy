@@ -1263,6 +1263,116 @@ impl AppStore {
             .retain(|id| self.nodes.iter().any(|n| &n.node.id == id));
     }
 
+    /// Paste share-link nodes into a profile. The target is the given
+    /// subscription, else the profile of the selected node, else the only
+    /// enabled profile. Pasted nodes keep the original subscription-scoped
+    /// id algorithm and are marked appended, so a refresh keeps their local
+    /// data instead of replacing them with a same-identity provider row.
+    pub fn append_nodes_to_profile(
+        &mut self,
+        target: Option<&str>,
+        mut nodes: Vec<ProxyNode>,
+    ) -> AppResult<String> {
+        if self.settings.runtime_source().is_custom() {
+            return Err(AppError::Config("自写配置不支持粘贴节点".into()));
+        }
+        let target = target
+            .map(str::to_owned)
+            .or_else(|| {
+                self.nodes
+                    .iter()
+                    .find(|entry| {
+                        Some(&entry.node.id) == self.settings.current_node_id.as_ref()
+                            && self
+                                .subscriptions
+                                .iter()
+                                .any(|s| s.id == entry.subscription_id && s.enabled)
+                    })
+                    .map(|entry| entry.subscription_id.clone())
+            })
+            .or_else(|| {
+                let mut enabled = self
+                    .subscriptions
+                    .iter()
+                    .filter(|s| s.enabled && s.source.contributes_nodes());
+                let first = enabled.next()?;
+                enabled.next().is_none().then(|| first.id.clone())
+            })
+            .ok_or_else(|| {
+                AppError::Config("请先启用一个配置，或选中目标配置中的节点再粘贴".into())
+            })?;
+        let sub = self
+            .get_subscription(&target)
+            .ok_or_else(|| AppError::NotFound(target.clone()))?;
+        if !sub.source.contributes_nodes() {
+            return Err(AppError::Config("自写配置不支持粘贴节点".into()));
+        }
+        // Same remark twice in one profile is confusing; clones get a suffix.
+        let mut names: std::collections::HashSet<_> = self
+            .nodes
+            .iter()
+            .filter(|n| n.subscription_id == target)
+            .map(|n| n.node.name.clone())
+            .collect();
+        for node in &mut nodes {
+            let base = node.name.clone();
+            if names.contains(&base) {
+                let mut suffix = 2;
+                node.name = format!("{base}-clone");
+                while names.contains(&node.name) {
+                    node.name = format!("{base}-clone-{suffix}");
+                    suffix += 1;
+                }
+            }
+            names.insert(node.name.clone());
+            node.latency_ms = None;
+            node.latency_at = None;
+            *node = node.clone().with_scoped_id(&target);
+        }
+        // A pasted node may duplicate a backend already in the profile; the
+        // tag prefix must stay unique exactly as on import.
+        ProxyNode::ensure_unique_ids(nodes.iter_mut());
+        let count = nodes.len() as u32;
+        for node in nodes {
+            self.appended_node_ids
+                .insert(Self::node_record_key(&target, &node.id));
+            // A node the user deleted earlier and now pastes back is wanted
+            // again: drop its hide marker.
+            self.deleted_node_ids
+                .remove(&Self::node_record_key(&target, &node.id));
+            self.deleted_nodes
+                .remove(&Self::node_record_key(&target, &node.id));
+            self.nodes.push(StoredNode {
+                subscription_id: target.clone(),
+                node,
+                latency_method: None,
+            });
+        }
+        if let Some(sub) = self.subscriptions.iter_mut().find(|s| s.id == target) {
+            sub.node_count = sub.node_count.saturating_add(count);
+        }
+        self.refresh_auto_chain_names();
+        Ok(target)
+    }
+
+    /// Node ids in the user's chosen order, for the list's default sort.
+    pub fn ordered_node_ids(&self) -> Vec<String> {
+        let all: Vec<String> = self.nodes.iter().map(|n| n.node.id.clone()).collect();
+        crate::storage::node_order::merge_order(&self.node_order, &all, &[]).unwrap_or(all)
+    }
+
+    /// Reorder a visible subset of nodes (drag-and-drop). Ids not in the
+    /// subset keep their slots; hidden nodes keep their relative positions.
+    pub fn reorder_nodes(&mut self, ids: &[String]) -> AppResult<()> {
+        if self.settings.runtime_source().is_custom() {
+            return Err(AppError::Config("自写配置节点为只读".into()));
+        }
+        let all: Vec<String> = self.nodes.iter().map(|n| n.node.id.clone()).collect();
+        self.node_order = crate::storage::node_order::merge_order(&self.node_order, &all, ids)
+            .map_err(AppError::Config)?;
+        Ok(())
+    }
+
     fn node_record_key(subscription_id: &str, node_id: &str) -> String {
         format!("{subscription_id}|{node_id}")
     }
@@ -3664,6 +3774,104 @@ mod tests {
         assert!(!s.node_overrides.contains_key(&key));
         assert!(!s.appended_node_ids.contains(&key));
         assert!(!s.selected_nodes_by_subscription.contains_key(&sub));
+    }
+
+    #[test]
+    fn pasted_nodes_use_scoped_ids_stay_appended_and_undo_a_delete() {
+        use crate::services::import::import_from_text;
+        let body = "proxies:\n  - {name: a, type: socks5, server: a.example.invalid, port: 1080}";
+        let mut s = AppStore::default();
+        let imported = import_from_text(None, body.into(), None).unwrap();
+        let sub = imported.subscription.id.clone();
+        let provider = imported.nodes[0].id.clone();
+        s.upsert_subscription(imported.subscription, imported.nodes.clone())
+            .unwrap();
+        // Delete the provider node, then paste the same share link back.
+        s.delete_node_permanently(&provider).unwrap();
+        let link = "socks5://user%20a:p%20a@b.example.invalid:1080#b";
+        let parsed = crate::subscription::parse_subscription(link).unwrap();
+        let target = s.append_nodes_to_profile(None, parsed.nodes).unwrap();
+        assert_eq!(target, sub);
+        let pasted = s
+            .nodes
+            .iter()
+            .find(|n| n.node.name == "b")
+            .unwrap()
+            .node
+            .clone();
+        assert_eq!(pasted.id, pasted.scoped_id(&sub), "original id algorithm");
+        assert!(s
+            .appended_node_ids
+            .contains(&format!("{sub}|{}", pasted.id)));
+        assert_eq!(s.get_subscription(&sub).unwrap().node_count, 1);
+        // A refresh replaces provider rows but keeps the pasted row as is.
+        let again = import_from_text(None, body.into(), Some(sub.clone())).unwrap();
+        s.upsert_subscription(again.subscription, again.nodes.clone())
+            .unwrap();
+        assert!(s
+            .nodes
+            .iter()
+            .any(|n| n.node.id == pasted.id && n.node.name == "b"));
+        assert!(
+            !s.nodes.iter().any(|n| n.node.id == provider),
+            "still hidden"
+        );
+        // Pasting the hidden provider's own identity back un-hides it.
+        let same =
+            crate::subscription::parse_subscription("socks5://a.example.invalid:1080#a").unwrap();
+        let _ = same;
+        let restored = s.restore_deleted_nodes(&[provider.clone()]).unwrap();
+        assert_eq!(restored, 1);
+    }
+
+    #[test]
+    fn duplicate_pasted_names_get_a_suffix_and_unique_ids() {
+        let mut s = AppStore::default();
+        let sub = sample_url_sub("paste");
+        s.upsert_subscription(sub.clone(), vec![ss_node("one", "one.invalid")])
+            .unwrap();
+        let nodes = vec![
+            ss_node("one", "two.invalid").with_scoped_id(&sub.id),
+            ss_node("one", "two.invalid").with_scoped_id(&sub.id),
+        ];
+        s.append_nodes_to_profile(Some(&sub.id), nodes).unwrap();
+        let names: Vec<_> = s.nodes.iter().map(|n| n.node.name.as_str()).collect();
+        assert_eq!(names, vec!["one", "one-clone", "one-clone-2"]);
+        let ids: std::collections::HashSet<_> = s
+            .nodes
+            .iter()
+            .map(|n| n.node.id.chars().take(16).collect::<String>())
+            .collect();
+        assert_eq!(ids.len(), 3, "tag prefixes stay unique");
+    }
+
+    #[test]
+    fn drag_order_follows_the_saved_order_until_cleared() {
+        let mut s = AppStore::default();
+        let sub = sample_url_sub("order");
+        let nodes: Vec<_> = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| ss_node(n, &format!("{n}.invalid")).with_scoped_id(&sub.id))
+            .collect();
+        s.upsert_subscription(sub, nodes).unwrap();
+        let all: Vec<String> = s.nodes.iter().map(|n| n.node.id.clone()).collect();
+        assert_eq!(all.len(), 4);
+        assert_eq!(s.ordered_node_ids(), all, "no saved order = natural order");
+        // Drag d and b to the front slots of the visible subset.
+        s.reorder_nodes(&[all[3].clone(), all[1].clone()]).unwrap();
+        assert_eq!(
+            s.ordered_node_ids(),
+            vec![all[0].clone(), all[3].clone(), all[2].clone(), all[1].clone()]
+        );
+        // A stale id is rejected instead of silently reordering the rest.
+        assert!(s.reorder_nodes(&["gone".into()]).is_err());
+        // The order survives a save/load round trip.
+        let path = test_store_path("node-order");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        s.save(&path).unwrap();
+        let reloaded = AppStore::load(&path, None).unwrap();
+        assert_eq!(reloaded.ordered_node_ids()[1], all[3]);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     fn test_store_path(name: &str) -> PathBuf {

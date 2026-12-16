@@ -233,6 +233,17 @@ export function deleteNode(id: string) {
   return invoke<void>("delete_node", { id });
 }
 
+/** Paste share-link nodes into a profile (else the selected node's, else
+ * the only enabled profile). Rejects full config bodies. */
+export function appendClipboardNodes(content: string, subscriptionId?: string) {
+  return invoke<ImportResult>("append_clipboard_nodes", { content, subscriptionId });
+}
+
+/** Save the user's drag-and-drop order for the given node ids. */
+export function reorderNodes(ids: string[]) {
+  return invoke<void>("reorder_nodes", { ids });
+}
+
 /** Hide several nodes at once; the batch is validated before any change. */
 export function deleteNodes(ids: string[]) {
   return invoke<number>("delete_nodes", { ids });
