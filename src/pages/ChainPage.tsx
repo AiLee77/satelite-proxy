@@ -1866,7 +1866,7 @@ export function ChainPage() {
                         {issue ? t("chain.invalid") : c.enabled === false ? t("chain.off") : current === `chain:${c.id}` ? t("chain.inUse") : t("chain.on")}
                       </span>
                       <GlassButton className="chain-test" disabled={!!checking || c.enabled === false} title={t("chain.diag")} onClick={() => void act(c, "diag")}>{t("chain.test")}</GlassButton>
-                      <GlassButton variant="primary" disabled={!!checking || inUse} title={issue || t("chain.useHint")} onClick={() => void act(c, "use")}>{t(checking === c.id ? "chain.verifying" : "chain.use")}</GlassButton>
+                      <GlassButton variant="primary" disabled={!!checking || inUse} title={issue || t("chain.useHint")} onClick={() => void act(c, "use")}>{t(checking === c.id ? "chain.switching" : "chain.use")}</GlassButton>
                       <GlassButton className={c.enabled === false ? "" : "chain-stop"} disabled={!!checking} onClick={() => void act(c, "toggle")}>{t(c.enabled === false ? "chain.turnOn" : "chain.turnOff")}</GlassButton>
                       <RowMenu
                         id={`chain-${c.id}`}

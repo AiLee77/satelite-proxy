@@ -136,6 +136,10 @@ impl ClashApi {
         self.active.store(false, Ordering::Release);
     }
 
+    pub(crate) fn session_token(&self) -> std::sync::Weak<AtomicBool> {
+        Arc::downgrade(&self.active)
+    }
+
     pub fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
     }

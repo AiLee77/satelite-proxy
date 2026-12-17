@@ -109,6 +109,20 @@ function AppShell() {
   const { mode } = useUiMode();
   const { t } = useI18n();
   const [applyError, setApplyError] = useState<string | null>(null);
+  const [switched, setSwitched] = useState(false);
+  useEffect(() => {
+    let timer: number | undefined;
+    const subscription = listen<boolean>("chain-failover", ({ payload }) => {
+      window.clearTimeout(timer);
+      setSwitched(payload);
+      if (payload) timer = window.setTimeout(() => setSwitched(false), 4500);
+      else setApplyError(t("chain.exhausted"));
+    });
+    return () => {
+      window.clearTimeout(timer);
+      void subscription.then(dispose => dispose());
+    };
+  }, [t]);
 
   // Maximize magnification: zoom the whole UI when the OS window exceeds
   // the design size (see hooks/useViewportScale.ts).
@@ -161,6 +175,7 @@ function AppShell() {
   // Paint immediately from localStorage mode (Rust already sized window on recreate).
   return (
     <>
+      {switched && <div role="status" className="toast" style={{ animationDuration: "4.5s" }}>{t("chain.switched")}</div>}
       {applyError && (
         <ErrorModal
           message={applyError}

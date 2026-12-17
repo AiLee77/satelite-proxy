@@ -11,7 +11,7 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 pub(crate) mod health;
 pub(crate) use health::DialFailures;
@@ -218,7 +218,9 @@ pub struct Status {
     error: Option<String>,
 }
 #[derive(Default, Clone)]
-struct History {
+pub(crate) struct History {
+    verified: HashMap<String, (Instant, u32)>,
+    scope: Option<(std::sync::Weak<std::sync::atomic::AtomicBool>, String)>,
     tag: String,
     baseline: Option<u32>,
     slow: u8,
@@ -245,6 +247,10 @@ impl History {
         })
     }
     fn fail(&mut self, p: &Plan, c: &Candidate) {
+        self.verified.retain(|tag, _| {
+            p.find(tag)
+                .is_some_and(|other| !p.pools.iter().any(|(i, _, _)| other.ids[*i] == c.ids[*i]))
+        });
         for (i, _, minutes) in &p.pools {
             self.cool
                 .insert(c.ids[*i].clone(), epoch() + *minutes as u64 * 60);
@@ -270,6 +276,8 @@ pub(crate) struct Engine {
     history: HashMap<String, History>,
     active: String,
     busy: bool,
+    generation: u64,
+    verify: bool,
     pending: Option<String>,
     session: Option<ClashApi>,
 }
@@ -310,6 +318,9 @@ fn now(api: &ClashApi, p: &Plan) -> Result<String, String> {
 fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
     let state = app.state::<AppState>();
     let engine = app.state::<Shared>();
+    if state.is_core_transitioning() {
+        return Err("内核正在切换".into());
+    }
     engine.lock().unwrap().prune(&state);
     let Some(api) = state.try_clash_api_clone() else {
         if engine
@@ -348,7 +359,7 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
         )
     };
     let p = api.chain_plans.iter().find(|p| p.id == id).unwrap();
-    let (mut h, force, initial, urgent) = {
+    let (mut h, force, initial, urgent, verify, generation) = {
         let mut e = engine.lock().unwrap();
         if e.busy {
             return Err("正在选优".into());
@@ -356,9 +367,22 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
         let initial =
             e.active != id || !e.session.as_ref().is_some_and(|old| old.same_session(&api));
         let force = manual.is_some() || initial && e.pending.as_ref() == Some(&id);
+        if state.is_core_transitioning() || !valid(&state, &api, &id) {
+            return Err("链已切换".into());
+        }
+        let verify = e.verify && !initial;
         let mut h = e.history.get(&id).cloned().unwrap_or_default();
+        if !h
+            .scope
+            .as_ref()
+            .is_some_and(|(old, target)| old.ptr_eq(&api.session_token()) && target == &url)
+        {
+            h.verified.clear();
+            h.scope = Some((api.session_token(), url.clone()));
+        }
         let urgent = api.chain_failures.lock().unwrap().pending.remove(&id);
-        if !urgent
+        if !verify
+            && !urgent
             && !force
             && !initial
             && (!p.monitor || h.last.is_some_and(|at| at.elapsed() < PERIOD))
@@ -376,26 +400,50 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
         h.status.error = None;
         h.last = Some(Instant::now());
         e.history.insert(id.clone(), h.clone());
-        (h, force, initial, urgent)
+        e.verify = false;
+        (h, force, initial, urgent, verify, e.generation)
     };
-    let result = round(&state, &api, p, &url, &mut h, force, initial, urgent);
+    let old_tag = h.tag.clone();
+    let result = round(
+        &state, &api, p, &url, &mut h, force, initial, urgent, verify, &engine, generation,
+    );
     let mut e = engine.lock().unwrap();
     e.busy = false;
+    if generation != e.generation {
+        WAKE.notify_one();
+        return Err("链已切换".into());
+    }
+    if verify && result.is_err() && !matches!(&result, Err(err) if err == EXHAUSTED) {
+        e.verify = true;
+    }
     h.status.busy = false;
     if let Err(err) = &result {
         h.status.error = Some(err.clone());
     }
-    if matches!(result, Ok(true)) {
+    let restart = matches!(result, Ok(true));
+    if restart {
         e.pending = Some(id.clone());
-        drop(e);
-        crate::rule_apply::request_restart(app.clone(), vec![]);
-        e = engine.lock().unwrap();
+    }
+    if valid(&state, &api, &id) {
+        if matches!(&result, Err(err) if err == EXHAUSTED) {
+            let _ = app.emit("chain-failover", false);
+        } else if matches!(result, Ok(false))
+            && old_tag != h.tag
+            && h.status.reason == "failed"
+            && h.status.ms.is_some()
+        {
+            let _ = app.emit("chain-failover", true);
+        }
     }
     if result.is_err() && initial && h.status.members.is_empty() {
         e.active.clear();
     }
     e.history.insert(id, h);
     e.persist(&state);
+    drop(e);
+    if restart {
+        crate::rule_apply::request_restart(app.clone(), vec![]);
+    }
     result.map(|_| ())
 }
 
@@ -408,7 +456,11 @@ fn round(
     force: bool,
     initial: bool,
     urgent: bool,
+    verify: bool,
+    engine: &Shared,
+    generation: u64,
 ) -> Result<bool, String> {
+    let fresh_task = || engine.lock().unwrap().generation == generation && api.is_active();
     let tag = now(api, p)?;
     let current = p.find(&tag).unwrap();
     h.show(
@@ -422,17 +474,17 @@ fn round(
         .iter()
         .map(|(k, n)| (k.to_string(), *n))
         .collect();
-    if !force && !urgent && !p.monitor {
+    if !verify && !force && !urgent && !p.monitor {
         return Ok(false);
     }
     {
         let _guard = state.begin_core_transition().map_err(|e| e.to_string())?;
-        if !valid(state, api, &p.id) {
+        if !fresh_task() || !valid(state, api, &p.id) {
             return Err("链已切换".into());
         }
         ensure_main(api, &p.group, &tag)?;
     }
-    let missing = if urgent {
+    let missing = if urgent || verify {
         vec![]
     } else {
         let s = state.try_lock_store().ok_or("配置忙")?;
@@ -464,7 +516,9 @@ fn round(
         let changes = state.try_apply_latency_results(&results).ok_or("配置忙")?;
         crate::state::emit_node_latency_changes(&changes);
     }
-    let fresh = {
+    let fresh = if urgent || verify {
+        p.clone()
+    } else {
         let s = state.try_lock_store().ok_or("配置忙")?;
         let c = s.chains.iter().find(|c| c.id == p.id).ok_or("链已删除")?;
         plan(
@@ -486,13 +540,18 @@ fn round(
     if !valid(state, api, &p.id) {
         return Err("链已切换".into());
     }
+    if !fresh_task() {
+        return Err("链已切换".into());
+    }
     if !urgent && fresh.keys() != p.keys() {
         return Ok(true);
     }
-    let why = if urgent {
-        "monitor"
-    } else if force {
+    let why = if force {
         "manual"
+    } else if urgent {
+        "monitor"
+    } else if verify {
+        "use"
     } else if initial {
         "initial"
     } else {
@@ -502,11 +561,11 @@ fn round(
     let mut selected = tag.clone();
     loop {
         let (winner, reason) = choose(h, ranked, &tag, why, |c| {
-            if !valid(state, api, &p.id) || state.is_core_transitioning() {
+            if !fresh_task() || state.is_core_transitioning() {
                 return Err("链已切换".into());
             }
             let result = probe(api, &c.tag, url);
-            if !valid(state, api, &p.id) {
+            if !fresh_task() {
                 return Err("链已切换".into());
             }
             Ok(result)
@@ -521,7 +580,8 @@ fn round(
         };
         if candidate.tag != selected {
             let _guard = state.begin_core_transition().map_err(|e| e.to_string())?;
-            if !valid(state, api, &p.id)
+            if !fresh_task()
+                || !valid(state, api, &p.id)
                 || !state
                     .try_lock_runtime()
                     .and_then(|r| r.clash_api_clone())
@@ -532,12 +592,19 @@ fn round(
             }
             switch(api, p, &candidate.tag)?;
             selected.clone_from(&candidate.tag);
+            drop(_guard);
             if reason == "failed" {
-                let Some(verified) = probe(api, &candidate.tag, url) else {
+                let check = probe(api, &candidate.tag, url);
+                if !fresh_task() {
+                    return Err("链已切换".into());
+                }
+                let Some(verified) = check else {
                     h.fail(p, candidate);
                     h.show(p, candidate, None, reason);
                     continue;
                 };
+                h.verified
+                    .insert(candidate.tag.clone(), (Instant::now(), verified));
                 ms = verified;
             }
         }
@@ -550,13 +617,27 @@ fn choose<'a>(
     p: &'a Plan,
     tag: &str,
     mut why: &'static str,
-    mut probe: impl FnMut(&Candidate) -> Result<Option<u32>, String>,
+    probe: impl Fn(&Candidate) -> Result<Option<u32>, String> + Sync,
 ) -> Result<(Option<(&'a Candidate, u32)>, &'static str), String> {
     let mut best = None;
+    h.verified
+        .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(600));
+    if why == "manual" {
+        h.verified.clear();
+    }
     if matches!(why, "monitor" | "use") {
         let current = p.find(tag).ok_or("当前成员已失效")?;
         if !h.cooling(p, current) {
+            let cached = if why == "use" {
+                h.verified.get(tag).map(|v| v.1)
+            } else {
+                None
+            };
+            if let Some(ms) = cached {
+                return Ok((Some((current, ms)), why));
+            }
             if let Some(ms) = probe(current)? {
+                h.verified.insert(tag.into(), (Instant::now(), ms));
                 best = Some((current, ms));
                 if why == "use" || !h.degraded(ms) {
                     return Ok((best, why));
@@ -570,23 +651,57 @@ fn choose<'a>(
             why = "failed";
         }
     }
-    // A failed live path needs a verified replacement immediately.
-    for (rank, c) in p.candidates.iter().enumerate() {
-        if rank == LIMIT && best.is_some() {
+    // Join in rank order. Merge all failures before choosing, including shared pool members.
+    for batch in p.candidates.chunks(LIMIT) {
+        for wave in batch.chunks(5) {
+            let results = std::thread::scope(|scope| {
+                let jobs: Vec<_> = wave
+                    .iter()
+                    .filter(|c| !h.cooling(p, c) && !(why == "slow" && c.tag == tag))
+                    .map(|c| {
+                        let cached = h.verified.get(&c.tag).map(|v| v.1);
+                        let probe = &probe;
+                        (
+                            c,
+                            cached,
+                            cached.is_none().then(|| scope.spawn(move || probe(c))),
+                        )
+                    })
+                    .collect();
+                jobs.into_iter()
+                    .map(|(c, cached, job)| {
+                        let ms = match job {
+                            Some(job) => job.join().map_err(|_| "候选检测异常")??,
+                            None => cached,
+                        };
+                        Ok((c, ms, cached.is_none()))
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })?;
+            for &(c, ms, _) in &results {
+                if ms.is_none() {
+                    h.fail(p, c);
+                }
+            }
+            best = best.filter(|(c, _)| !h.cooling(p, c));
+            for (c, ms, measured) in results {
+                let Some(ms) = ms else { continue };
+                if h.cooling(p, c) {
+                    continue;
+                }
+                if measured {
+                    h.verified.insert(c.tag.clone(), (Instant::now(), ms));
+                }
+                if best.is_none_or(|(_, old)| why != "failed" && ms < old) {
+                    best = Some((c, ms));
+                }
+            }
+            if why == "failed" && best.is_some() {
+                break;
+            }
+        }
+        if best.is_some() {
             break;
-        }
-        if h.cooling(p, c) || (why == "slow" && c.tag == tag) {
-            continue;
-        }
-        if let Some(ms) = probe(c)? {
-            if why == "failed" {
-                return Ok((Some((c, ms)), why));
-            }
-            if best.is_none_or(|(_, old)| ms < old) {
-                best = Some((c, ms));
-            }
-        } else {
-            h.fail(p, c);
         }
     }
     Ok((best, why))
@@ -612,12 +727,58 @@ mod tests {
         }
     }
     #[test]
+    fn timing_mock() {
+        let mut p = mock();
+        p.candidates = (0..10)
+            .map(|i| Candidate {
+                ids: vec![i.to_string(), "exit".into()],
+                tag: i.to_string(),
+            })
+            .collect();
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let active = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        let calls = AtomicUsize::new(0);
+        let delay = |_: &Candidate| -> Result<Option<u32>, String> {
+            peak.fetch_max(active.fetch_add(1, SeqCst) + 1, SeqCst);
+            calls.fetch_add(1, SeqCst);
+            for _ in 0..2 {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            active.fetch_sub(1, SeqCst);
+            Ok(Some(40))
+        };
+        let mut h = History::default();
+        h.tag = "3".into();
+        for (mode, expected) in [("use", 1), ("use", 0), ("manual", 10)] {
+            let start = Instant::now();
+            let c = preferred(&h, &p, "0").unwrap();
+            assert_eq!(c.tag, "3");
+            let pick = start.elapsed();
+            let start = Instant::now();
+            let _ = choose(&mut h, &p, &c.tag, mode, delay).unwrap();
+            println!("{mode} pick {pick:?} verify {:?}", start.elapsed());
+            assert_eq!(calls.swap(0, SeqCst), expected);
+        }
+        assert_eq!(peak.into_inner(), 5);
+        h.verified.get_mut("3").unwrap().0 -= Duration::from_secs(601);
+        let (winner, reason) = choose(&mut h, &p, "3", "use", |c| {
+            assert_eq!(c.tag, "3");
+            Ok(None)
+        })
+        .unwrap();
+        assert_eq!(reason, "failed");
+        assert_eq!(winner.unwrap().0.tag, "0");
+        assert_eq!(preferred(&h, &p, "3").unwrap().tag, "0");
+    }
+
+    #[test]
     fn whole_chain_beats_first_rank_and_failure_cools() {
         let p = mock();
         let mut h = History::default();
-        let mut calls = vec![];
+        let calls = Mutex::new(vec![]);
         let (best, _) = choose(&mut h, &p, "path-a", "initial", |c| {
-            calls.push(c.tag.clone());
+            calls.lock().unwrap().push(c.tag.clone());
             Ok(match c.tag.as_str() {
                 "path-a" => Some(400),
                 "path-b" => Some(80),
@@ -625,6 +786,8 @@ mod tests {
             })
         })
         .unwrap();
+        let mut calls = calls.into_inner().unwrap();
+        calls.sort();
         assert_eq!(calls, ["path-a", "path-b", "path-c"]);
         assert_eq!(best.unwrap().0.tag, "path-b");
         let (next, reason) = choose(&mut h, &p, "path-b", "monitor", |c| {
@@ -701,6 +864,41 @@ mod tests {
     }
 
     #[test]
+    fn foreground_uses_only_local_selectors() {
+        use std::io::Write;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut api = ClashApi::new("127.0.0.1", server.local_addr().unwrap().port(), "mock");
+        api.chain_plans = std::sync::Arc::new(vec![mock()]);
+        let fake = std::thread::spawn(move || {
+            for (group, value) in [
+                ("proxy", "fixed"),
+                ("chain-h1", "path-a"),
+                ("proxy", "chain-h1"),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let request = read_mock_request(&socket);
+                assert!(request.starts_with(&format!("GET /proxies/{group} ")));
+                let body = serde_json::json!({"now":value}).to_string();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let engine = Shared::default();
+        let start = Instant::now();
+        assert!(select_local(&engine, &api, "fixed", "fixed")
+            .unwrap()
+            .is_none());
+        println!("fixed local {:?}", start.elapsed());
+        let start = Instant::now();
+        let h = select_local(&engine, &api, "mock", "chain-h1")
+            .unwrap()
+            .unwrap();
+        println!("automatic local {:?}", start.elapsed());
+        assert!(h.status.busy);
+        assert_eq!(h.tag, "path-a");
+        fake.join().unwrap();
+    }
+
+    #[test]
     fn active_selector_accepts_leaf_and_repairs_cached_node() {
         use std::io::Write;
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -730,19 +928,23 @@ mod tests {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let api = ClashApi::new("127.0.0.1", server.local_addr().unwrap().port(), "mock");
         let fake = std::thread::spawn(move || {
-            for (path, target, delay) in [
+            let mut expected = vec![
                 ("path-a", "primary.invalid", Some(10)),
                 ("path-a", "cp.cloudflare.com", None),
                 ("path-b", "primary.invalid", None),
                 ("path-c", "primary.invalid", Some(123)),
                 ("path-c", "cp.cloudflare.com", Some(9)),
-            ] {
+            ];
+            while !expected.is_empty() {
                 let (mut socket, _) = server.accept().unwrap();
                 let request = read_mock_request(&socket);
-                assert!(
-                    request.contains(path) && request.contains(target),
-                    "{request}"
-                );
+                let index = expected
+                    .iter()
+                    .position(|&(path, target, _)| {
+                        request.contains(path) && request.contains(target)
+                    })
+                    .expect("unexpected request");
+                let (_, _, delay) = expected.remove(index);
                 let status = if delay.is_some() {
                     "200 OK"
                 } else {
@@ -777,19 +979,15 @@ mod tests {
             })
             .collect();
         let mut h = History::default();
-        let mut calls = 0;
+        let calls = std::sync::atomic::AtomicUsize::new(0);
         let (winner, _) = choose(&mut h, &p, "1", "manual", |c| {
-            calls += 1;
+            calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok((c.tag == "20").then_some(77))
         })
         .unwrap();
         assert_eq!(winner.unwrap().0.tag, "20");
-        assert_eq!(calls, 20);
-        let (winner, _) = choose(&mut h, &p, "1", "use", |c| {
-            assert_eq!(c.tag, "20");
-            Ok(Some(90))
-        })
-        .unwrap();
+        assert_eq!(calls.into_inner(), 20);
+        let (winner, _) = choose(&mut h, &p, "1", "use", |_| panic!("cached replacement")).unwrap();
         assert_eq!(winner.unwrap().0.tag, "20");
         let mut healthy = History::default();
         choose(&mut healthy, &p, "1", "manual", |c| {

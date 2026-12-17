@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) const EXHAUSTED: &str = "整链双目标检测失败，候选已耗尽或冷却中，请更换节点或稍后重试";
-pub(super) static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+pub(crate) static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[derive(Default, Debug)]
 pub(crate) struct DialFailures {
@@ -104,71 +104,67 @@ pub(super) fn ensure_main(api: &ClashApi, group: &str, leaf: &str) -> Result<(),
     Ok(())
 }
 
-pub(crate) fn gate(
+pub(crate) fn activate(
     app: &AppHandle,
-    state: &AppState,
     api: &ClashApi,
     id: &str,
     group: &str,
-    url: &str,
-) -> Result<(), String> {
-    let url = if url.trim().is_empty() {
-        "https://www.gstatic.com/generate_204"
-    } else {
-        url.trim()
-    };
-    let Some(p) = api.chain_plans.iter().find(|p| p.id == id) else {
-        probe(api, group, url).ok_or("整链双目标检测失败，请检查跳点或更换节点")?;
-        return ensure_main(api, group, group);
-    };
+) -> Result<Option<History>, String> {
     let engine = app.state::<Shared>();
-    let mut h = {
-        let mut e = engine.lock().unwrap();
-        if e.busy {
-            return Err("正在选优，请稍后再使用此链".into());
-        }
-        e.busy = true;
-        e.history.get(id).cloned().unwrap_or_default()
+    select_local(&engine, api, id, group)
+}
+
+pub(super) fn select_local(
+    engine: &Shared,
+    api: &ClashApi,
+    id: &str,
+    group: &str,
+) -> Result<Option<History>, String> {
+    let Some(p) = api.chain_plans.iter().find(|p| p.id == id) else {
+        ensure_main(api, group, group)?;
+        return Ok(None);
     };
+    let mut h = engine
+        .lock()
+        .unwrap()
+        .history
+        .get(id)
+        .cloned()
+        .unwrap_or_default();
+    let current = now(api, p)?;
+    let chosen = preferred(&h, p, &current).ok_or(EXHAUSTED)?;
+    if chosen.tag != current {
+        switch(api, p, &chosen.tag)?;
+    }
+    ensure_main(api, group, &chosen.tag)?;
     h.status.chain_id = id.into();
     h.status.error = None;
-    let result = (|| {
-        let current = now(api, p)?;
-        let mut selected = current.clone();
-        loop {
-            let (winner, reason) =
-                choose(&mut h, p, &current, "use", |c| Ok(probe(api, &c.tag, url)))?;
-            let (c, mut ms) = winner.ok_or(EXHAUSTED)?;
-            if c.tag != selected {
-                switch(api, p, &c.tag)?;
-                selected.clone_from(&c.tag);
-                let Some(verified) = probe(api, &c.tag, url) else {
-                    h.fail(p, c);
-                    continue;
-                };
-                ms = verified;
-            }
-            ensure_main(api, group, &c.tag)?;
-            h.show(
-                p,
-                c,
-                Some(ms),
-                if reason == "use" { "initial" } else { reason },
-            );
-            return Ok::<_, String>(());
-        }
-    })();
+    h.status.busy = true;
+    h.show(p, chosen, None, "initial");
+    Ok(Some(h))
+}
+
+pub(super) fn preferred<'a>(h: &History, p: &'a Plan, current: &str) -> Option<&'a Candidate> {
+    p.find(&h.tag)
+        .into_iter()
+        .chain(p.find(current))
+        .chain(&p.candidates)
+        .find(|c| !h.cooling(p, c))
+}
+
+// Publish only after the selector and store have both committed.
+pub(crate) fn publish(app: &AppHandle, api: &ClashApi, id: &str, history: Option<History>) {
+    let engine = app.state::<Shared>();
     let mut e = engine.lock().unwrap();
-    e.busy = false;
-    if result.is_ok() {
+    e.generation += 1;
+    e.pending = None;
+    e.verify = history.is_some();
+    e.active.clear();
+    e.session = Some(api.clone());
+    if let Some(h) = history {
         e.active = id.into();
-        e.session = Some(api.clone());
-        h.last = Some(Instant::now());
+        e.history.insert(id.into(), h);
     }
-    h.status.excluded.insert("cooldown".into(), h.cool.len());
-    e.history.insert(id.into(), h);
-    e.persist(state);
-    result
 }
 
 pub(super) fn switch(api: &ClashApi, p: &Plan, tag: &str) -> Result<(), String> {

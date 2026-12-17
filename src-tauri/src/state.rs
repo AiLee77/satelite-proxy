@@ -920,7 +920,7 @@ impl AppState {
         let chain = next.chains.iter().find(|c| c.id == id).unwrap();
         let group = crate::config::chain_hop_outbound_tag(chain, chain.hops.len() - 1);
         let previous = self.lock_runtime().clash_api_clone().filter(|a| a.is_active())
-            .ok_or_else(|| AppError::Core("请先在首页启动 sing-box，再使用此链以验证整链连通性".into()))?;
+            .ok_or_else(|| AppError::Core("请先在首页启动 sing-box，再使用此链".into()))?;
         let rebuild = !was_enabled || was_kernel || mix || !names.is_empty() || !disabled.is_empty();
         let resources = self.resource_dir.as_deref();
         if rebuild { self.pre_authorize_setuid_if_needed(resources)?; }
@@ -930,15 +930,14 @@ impl AppState {
                     .map_or(tag, |p| p.group.clone())
             })
         };
-        // Probe against a staged runtime. Keep the saved selection and source snapshot
-        // untouched until the live selector and both targets have been verified.
+        // Confirm local selectors before committing. Remote verification runs after commit.
         let result = (|| -> AppResult<()> {
             let api = if rebuild {
                 let mut runtime = self.lock_runtime();
                 runtime.restart_core(&self.app_data_dir, resources, &mut next)?;
                 runtime.clash_api_clone().ok_or_else(|| AppError::Core("链路内核未就绪".into()))?
             } else { previous.clone() };
-            crate::chain_selection::health::gate(app, self, &api, id, &group, &next.settings.probe_url)
+            let activation = crate::chain_selection::health::activate(app, &api, id, &group)
                 .map_err(AppError::Core)?;
             let _persistence = self.lock_store_persistence();
             let mut store = self.lock_store();
@@ -948,7 +947,7 @@ impl AppState {
             commit.prepare_chain_sources(id)?;
             if commit.enabled_node_subscriptions() != next.enabled_node_subscriptions()
                 || serde_json::to_value((&commit.chains, &commit.pools)).ok() != serde_json::to_value((&next.chains, &next.pools)).ok() {
-                return Err(AppError::Config("验证期间链路配置已变化，请重试".into()));
+                return Err(AppError::Config("切换期间链路配置已变化，请重试".into()));
             }
             commit.settings.before_chain_node = next.settings.before_chain_node.clone();
             apply_selected_node(&mut commit.settings, format!("chain:{id}"), true);
@@ -956,6 +955,7 @@ impl AppState {
             *store = commit;
             drop(store);
             drop(_persistence);
+            crate::chain_selection::health::publish(app, &api, id, activation);
             if next.settings.close_connections_on_switch { let _ = api.close_all_connections(); }
             Ok(())
         })();
@@ -978,6 +978,8 @@ impl AppState {
         let status = self.lock_runtime().status(&self.lock_store());
         self.cache_status(&status);
         if status.system_proxy { self.record_proxy_ownership(status.mixed_port); }
+        drop(_guard);
+        crate::chain_selection::health::WAKE.notify_one();
         Ok((mix, names, disabled))
     }
 

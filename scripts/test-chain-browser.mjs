@@ -18,11 +18,14 @@ try {
     let status = null;
     window.calls = [];
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener(){}};
+    const callbacks = [];
     window.__TAURI_INTERNALS__ = {
-      metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}}, transformCallback:()=>1, unregisterCallback(){},
+      metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}}, transformCallback:fn=>callbacks.push(fn)-1, unregisterCallback(){},
       async invoke(cmd,args) {
         window.calls.push([cmd,args]);
+        if (cmd === 'plugin:event|listen' && args.event === 'chain-failover') window.failover = callbacks[args.handler];
         if (cmd === 'use_chain') {
+          await new Promise(resolve => {window.finishSwitch=resolve;});
           chain.enabled = true;
           settings.current_node_id = 'chain:c';
           status = {chain_id:'c',members:[['p','backup']],ms:157,reason:'failed',busy:false,excluded:{cooldown:1}};
@@ -48,7 +51,13 @@ try {
   const card = page.locator('.chain-card');
   const pool = page.locator('.chain-pool-row');
   await card.getByText('使用此链').click();
+  await card.getByText('切换中…').waitFor();
+  assert.ok(await card.getByRole('button',{name:'切换中…'}).isDisabled());
+  await page.evaluate(()=>window.finishSwitch());
   await card.getByText('使用中').waitFor();
+  await card.getByText('使用此链').waitFor();
+  await page.evaluate(()=>window.failover({payload:true}));
+  await page.getByText(/已自动切换到验证通过的成员/).waitFor();
   assert.match(await pool.innerText(), /backup.*157 ms/);
   assert.equal(await card.locator('.chain-card-name').innerText(),'Example chain');
   assert.equal(await card.locator('.chain-card-members').innerText(),'当前前置：backup');

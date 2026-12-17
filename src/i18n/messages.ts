@@ -1389,7 +1389,9 @@ const en = {
   "chain.refs": "Refs {n}",
   "chain.refWarning": "Deleting these nodes could invalidate {n} chains. Continue?",
   "chain.useFirst": "Click Use this chain first, then optimize once verification succeeds.",
-  "chain.verifying": "Checking chain…",
+  "chain.switching": "Switching…",
+  "chain.switched": "Chain check failed. Switched to a verified member.",
+  "chain.exhausted": "Chain check failed. No candidates are available. Select a different chain or node.",
   "chain.usedByChains": "Used by {n} chains",
   "chain.confirmDeleteChain": "Delete chain “{name}”? Rules routed through it fall back to PROXY.",
 } as const;
@@ -2728,7 +2730,9 @@ const zh: Record<MessageKey, string> = {
   "chain.refs": "引用{n}",
   "chain.refWarning": "删除将使 {n} 条代理链的节点引用失效，可能导致整链不可用。确认继续？",
   "chain.useFirst": "请先点击这条链的「使用此链」，通过检测后再重新选优。",
-  "chain.verifying": "整链检测中…",
+  "chain.switching": "切换中…",
+  "chain.switched": "整链验证失败，已自动切换到验证通过的成员",
+  "chain.exhausted": "整链验证失败，候选已耗尽或冷却中，请更换代理链或节点。",
   "chain.usedByChains": "被 {n} 条代理链引用",
   "chain.confirmDeleteChain": "删除代理链「{name}」？引用它的规则会回退到 PROXY。",
 };
