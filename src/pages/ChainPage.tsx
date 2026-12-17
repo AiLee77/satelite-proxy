@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ReactFlow,
   ReactFlowProvider,
@@ -26,6 +26,9 @@ import {
   useProxyChain,
   setChainEnabled,
   exportChainYaml,
+  checkExitIp,
+  measureChainLatency,
+  onChainFailover,
   getProxyStatus, onProxySnapshot,
   listSubscriptionNodes,
   diagnoseChain,
@@ -38,7 +41,7 @@ import {
   updatePool,
 } from "../api";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
-import type { ChainSelectionStatus, PoolSelection } from "../types";
+import type { ChainSelectionStatus, ChainStall, PoolSelection } from "../types";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
 import { ConfirmModal } from "../components/ConfirmModal";
@@ -46,7 +49,8 @@ import { SolidSelect } from "../components/SolidSelect";
 import { ErrorModal } from "../components/ErrorModal";
 import { ChainRefs, ChainRefBadge } from "../components/ChainRefBadge";
 import { useI18n } from "../i18n";
-import { chainSampleKeys, onChainSample, poolKeywordMatch, readChainSample } from "../chainLive";
+import { chainSampleKeys, onChainSample, poolKeywordMatch, readChainSample, rememberChainSample } from "../chainLive";
+import { latencyClass } from "../latencyTone";
 import type {
   ChainDiagnosis,
   ChainHop,
@@ -77,8 +81,30 @@ function hopLabel(
  *  when nothing was measured. */
 const stripProtocol = /\s*(?:[|·｜-]\s*|[\[(（])(?:anytls|vless|vmess|trojan|ss|shadowsocks|hysteria2?|hy2|tuic|socks5?|http|wireguard)[\])）]?\s*$/i;
 
-type ExitLine = { text: string; full: string };
+/** One line under a chain's name, as segments so each can be styled:
+ *  `main` (exit IP, or the exit hop's name until an IP was measured) ·
+ *  `region` (country code) · `msText` (whole-chain latency) · `state`
+ *  (small, faded: "当前出口" while in use, "上次实测" or "未测" otherwise,
+ *  or why the chain is stalled). `text` is the plain concatenation. */
+type ExitLine = {
+  main: string; mainIsIp: boolean; region: string | null;
+  ms: number | null; msText: string | null;
+  state: string | null; stalled: boolean; text: string; full: string;
+};
 type TFn = ReturnType<typeof useI18n>["t"];
+
+/** Why the chain in use has no usable candidate and when it retries, e.g.
+ *  "候选 3 条全部检测失败 · 约 12 分钟后重试". */
+function stallText(stall: ChainStall, t: TFn): string {
+  const minutes = stall.retry_at
+    ? Math.max(1, Math.ceil((stall.retry_at - Date.now() / 1000) / 60))
+    : null;
+  const retry = minutes == null ? t("chain.stallRetryUnknown") : t("chain.stallRetryIn", { m: minutes });
+  const cause = stall.cause === "failed"
+    ? t("chain.stallFailed", { n: stall.total })
+    : t("chain.stallCooling", { cooling: stall.cooling, total: stall.total });
+  return `${cause} · ${retry}`;
+}
 
 /** Grey line under every chain's name: the chain's final exit as the
  *  internet sees it — "IP · country code · whole-chain latency", e.g.
@@ -86,7 +112,8 @@ type TFn = ReturnType<typeof useI18n>["t"];
  *  chain not in use shows the last one, marked as such, or "未测". No IP
  *  (yet) falls back to the exit hop's name; the latency slot falls back to
  *  the engine's own reading. `session` is the running core's start time: a
- *  reading of an earlier core is never reused. */
+ *  reading of an earlier core is never reused. A stalled chain (no usable
+ *  candidate) says so and when it retries in place of the state word. */
 function chainExitLine(
   chain: ProxyChain,
   nodes: ProxyNode[],
@@ -107,21 +134,30 @@ function chainExitLine(
   const liveExit = lastHop.kind === "pool" ? live?.members.find(([pool]) => pool === lastHop.pool_id)?.[1] : undefined;
   const liveName = liveExit ? nodeById.get(liveExit)?.name.replace(stripProtocol, "") ?? "" : "";
   const exitName = liveName || hopName(lastHop);
-  const ip = last?.exit?.ip;
+  const ip = inUse ? last?.exit?.ip : last?.exit?.ip;
   const ms = last?.ms ?? live?.ms ?? null;
-  const latency = live?.busy || optimizing ? t("chain.optimizing") : ms == null ? "—" : `${ms} ms`;
-  const path = chain.hops.map(hopName).join(" → ");
-  let text: string;
-  if (inUse) {
-    text = ip
-      ? [ip, last?.exit?.countryCode || null, latency].filter(Boolean).join(" · ")
-      : ms == null && !live?.busy && !optimizing ? t("chain.untested") : [exitName, latency].join(" · ");
+  const measuring = Boolean(live?.busy) || optimizing;
+  const msText = measuring ? t("chain.optimizing") : ms == null ? null : `${ms} ms`;
+  const region = ip ? last?.exit?.countryCode || null : null;
+  const stall = inUse ? live?.stall ?? null : null;
+  let main = ip || exitName;
+  let state: string | null;
+  if (stall) {
+    state = stallText(stall, t);
+  } else if (inUse) {
+    state = !ip && ms == null && !measuring ? t("chain.untested") : t("chain.liveExit");
   } else {
-    text = last?.exit?.ip
-      ? [last.exit.ip, last.exit.countryCode || null, latency, t("chain.lastMeasured")].filter(Boolean).join(" · ")
-      : t("chain.untested");
+    state = last ? t("chain.lastMeasured") : t("chain.untested");
+    if (!last) main = "";
   }
-  return { text, full: ip ? `${text} · ${path}` : text };
+  const text = [main, region, msText, state].filter(Boolean).join(" · ");
+  const path = chain.hops.map(hopName).join(" → ");
+  return {
+    main, mainIsIp: Boolean(ip), region, ms, msText, state,
+    stalled: Boolean(stall),
+    text,
+    full: ip ? `${text} · ${path}` : text,
+  };
 }
 
 /** Whitespace-separated keyword list → trimmed non-empty tokens. */
@@ -1373,7 +1409,12 @@ function DiagCell({
  *  Clash delay API. The last hop's "chained" column IS the whole chain (the
  *  exit the internet sees). solo-ok + chained-failed localizes the break to
  *  the relay into that hop. */
-function ChainDiagModal({ chain, onClose }: { chain: ProxyChain; onClose: () => void }) {
+function ChainDiagModal({ chain, onClose, onMeasured }: {
+  chain: ProxyChain;
+  onClose: () => void;
+  /** The run's real exit and whole-chain latency also feed the chain card. */
+  onMeasured?: (chain: ProxyChain, diag: ChainDiagnosis) => void;
+}) {
   const { t } = useI18n();
   const [diag, setDiag] = useState<ChainDiagnosis | null>(null);
   // Manual-start flow: idle until the user clicks (a stale `true` here shows
@@ -1385,7 +1426,9 @@ function ChainDiagModal({ chain, onClose }: { chain: ProxyChain; onClose: () => 
     setBusy(true);
     setError(null);
     try {
-      setDiag(await diagnoseChain(chain.id));
+      const result = await diagnoseChain(chain.id);
+      setDiag(result);
+      onMeasured?.(chain, result);
     } catch (err) {
       setError(typeof err === "string" ? err : String(err));
     } finally {
@@ -1716,6 +1759,65 @@ export function ChainPage() {
    *  lifecycle pushes, no polling. */
   const [session, setSession] = useState<number | null>(null);
   useEffect(() => onProxySnapshot(s => setSession(s.core_started_at ?? null)), []);
+  /** Latest lists/samples for callbacks that outlive a render. */
+  const latest = useRef({ nodes, pools, selection, current, session });
+  latest.current = { nodes, pools, selection, current, session };
+  /** One exit measurement per chain, core session and page entry (and once
+   *  more after a failover): the same two calls the home page makes, fired
+   *  on entering the page — no polling. Only a reading taken while the
+   *  chain is still the selection is stored, and only when it has an IP
+   *  (a failed probe never erases an earlier valid reading). */
+  const measured = useRef(new Set<string>());
+  async function measureExit(chain: ProxyChain) {
+    const pick = `chain:${chain.id}`;
+    if (latest.current.current !== pick) return;
+    const key = `${chain.id}|${latest.current.session ?? ""}`;
+    if (measured.current.has(key)) return;
+    measured.current.add(key);
+    const [info, latency, status] = await Promise.all([
+      checkExitIp().catch(() => null),
+      measureChainLatency(chain.id).catch(() => null),
+      chainSelectionStatus().catch(() => null),
+    ]);
+    const after = await getProxyStatus().catch(() => null);
+    if (after?.current_node_id !== pick || !after.running) return;
+    if (!info?.viaProxy || !info.ip) return;
+    const { nodes: ns, pools: ps } = latest.current;
+    const members = status?.chain_id === chain.id ? status.members : [];
+    const { defKey, pathKey } = chainSampleKeys(chain, members, ns, ps);
+    rememberChainSample(chain.id, {
+      defKey, pathKey,
+      exit: { ip: info.ip, countryCode: info.countryCode },
+      ms: typeof latency === "number" ? latency : null,
+      session: after.core_started_at ?? null,
+    });
+  }
+  useEffect(() => {
+    const chain = chains.find(c => c.enabled !== false && `chain:${c.id}` === current);
+    if (chain) void measureExit(chain);
+  }, [current, chains, session]);
+  useEffect(() => onChainFailover(payload => {
+    if (!payload) return;
+    const chain = chains.find(c => c.enabled !== false && `chain:${c.id}` === current);
+    if (!chain) return;
+    measured.current.delete(`${chain.id}|${session ?? ""}`);
+    void measureExit(chain);
+  }), [chains, current, session]);
+  /** 「检测」measures the chain's real exit and whole-chain latency through
+   *  the diagnostics inbound — valid whether or not the chain is in use. */
+  function fillFromDiag(chain: ProxyChain, diag: ChainDiagnosis) {
+    const geo = diag.exit?.geo;
+    if (!geo?.ip) return;
+    const { nodes: ns, pools: ps, selection: live, session: core } = latest.current;
+    const members = live?.chain_id === chain.id ? live.members : [];
+    const { defKey, pathKey } = chainSampleKeys(chain, members, ns, ps);
+    rememberChainSample(chain.id, {
+      defKey, pathKey,
+      exit: { ip: geo.ip, countryCode: geo.countryCode },
+      ms: diag.hops[diag.hops.length - 1]?.chainedMs ?? null,
+      session: core,
+    });
+  }
 
   /** "第 1 跳前置" / "第 2 跳落地" for a pool while its chain is the live selection. */
   function poolRole(poolId: string): string | undefined {
@@ -1935,7 +2037,20 @@ export function ChainPage() {
                   <div className="chain-card-head">
                     <div className="chain-card-title">
                       <div className="chain-card-name" title={title}>{title}</div>
-                      {subtitle && <div className="chain-card-members" title={subtitle.full}><span className="chain-exit">{subtitle.text}</span></div>}
+                      {subtitle && (
+                        <div className={`chain-card-members${subtitle.stalled ? " stalled" : ""}`} title={subtitle.full}>
+                          <span className="chain-exit">
+                            {[
+                              subtitle.main && <span key="main" className={`chain-exit-main${subtitle.mainIsIp ? " mono" : ""}`}>{subtitle.main}</span>,
+                              subtitle.region && <span key="region" className="chain-exit-region">{subtitle.region}</span>,
+                              subtitle.msText && <span key="ms" className={`chain-exit-ms ${latencyClass(subtitle.ms)}`}>{subtitle.msText}</span>,
+                              subtitle.state && <span key="state" className="chain-exit-state">{subtitle.state}</span>,
+                            ].filter(Boolean).map((part, i) => (
+                              <Fragment key={i}>{i > 0 && <span className="chain-exit-sep">{" · "}</span>}{part}</Fragment>
+                            ))}
+                          </span>
+                        </div>
+                      )}
                     </div>
                     <span className="chain-card-badges">
                       <span className="chain-row-meta">
@@ -2045,7 +2160,7 @@ export function ChainPage() {
           }}
         />
       )}
-      {diagFor && <ChainDiagModal chain={diagFor} onClose={() => setDiagFor(null)} />}
+      {diagFor && <ChainDiagModal chain={diagFor} onClose={() => setDiagFor(null)} onMeasured={fillFromDiag} />}
       {exportId && <ConfirmModal title={t("chain.copyYaml")} message={t("chain.copyWarning")} confirmLabel={t("chain.copyYaml")} onClose={() => setExportId(null)} onConfirm={() => {
         setExportId(null);
         void exportChainYaml(exportId).then(text => navigator.clipboard.writeText(text)).catch(e => setError(String(e)));

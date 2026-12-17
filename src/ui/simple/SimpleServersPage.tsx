@@ -28,6 +28,7 @@ import { GlassButton } from "../../components/GlassButton";
 import { GlassSeg } from "../../components/GlassSeg";
 import { useImportIntent } from "../../ImportIntentContext";
 import { useI18n } from "../../i18n";
+import { latencyClass } from "../../latencyTone";
 import { nodeFeatureBadges } from "../../nodeTooltip";
 import { ErrorModal } from "../../components/ErrorModal";
 import { waitForCoreRestart } from "../../coreBusy";
@@ -50,13 +51,6 @@ function readSortMode(): SortMode {
   return "latency";
 }
 
-/** Latency colors: green <200 · yellow <300 · red ≥300 (same as Nodes / Connect). */
-function latencyClass(ms?: number | null) {
-  if (ms == null || ms < 0) return "lat-none";
-  if (ms < 200) return "lat-good";
-  if (ms < 300) return "lat-ok";
-  return "lat-slow";
-}
 
 function LatencyLabel({
   ms,

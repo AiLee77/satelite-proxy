@@ -9616,9 +9616,29 @@ li.virt-pad {
 .node-list-name + .chain-ref, .chain-pool-members .chain-ref { margin-left: .35rem; }
 .chain-pool-members .chain-candidate-item { display: flex; align-items: center; }
 .chain-card-title { min-width: 0; }
-.chain-card-members { display: flex; color: var(--muted); font-size: .75rem; margin-top: .18rem; white-space: nowrap; min-width: 0; overflow: hidden; }
-/* The exit line (IP · country code · latency) stays on one line, whole. */
-.chain-card-members .chain-exit { flex: none; }
+/* Exit line under the chain name, one row, never wrapping: the exit IP in
+   mono, bright and bold · the country code as a light translucent chip (the
+   pool-type pill's recipe) · the whole-chain latency in the node latency
+   colors · a small faded state word last. The row is pinned to one text
+   line (`height: 1.5em`): the chip and the bold IP never grow the card. */
+.chain-card-members { display: flex; align-items: center; color: var(--muted); font-size: .75rem; line-height: 1.5; height: 1.5em; margin-top: .18rem; white-space: nowrap; min-width: 0; overflow: hidden; }
+.chain-card-members .chain-exit { display: inline-flex; align-items: center; gap: .12rem; flex: none; min-width: 0; }
+.chain-card-members .chain-exit-main { color: var(--text); font-weight: 650; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chain-card-members .chain-exit-main.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: .01em; font-weight: 700; }
+.chain-card-members .chain-exit-sep { color: var(--muted); opacity: .7; }
+.chain-card-members .chain-exit-region {
+  flex: none;
+  font-size: .68rem;
+  line-height: 1.25;
+  padding: 0 .38rem;
+  border-radius: 999px;
+  color: color-mix(in srgb, var(--text) 72%, transparent);
+  background: color-mix(in srgb, var(--text) 9%, transparent);
+  border: 1px solid color-mix(in srgb, var(--text) 22%, transparent);
+}
+.chain-card-members .chain-exit-ms { flex: none; font-family: var(--mono); font-weight: 600; }
+.chain-card-members .chain-exit-state { flex: none; font-size: .68rem; color: var(--muted); opacity: .72; }
+.chain-card-members.stalled .chain-exit-state { color: var(--danger); opacity: .92; }
 .chain-pool-row-kw.pending { font-style: italic; opacity: .8; }
 .chain-card-badges .glass-btn:disabled { opacity: .34; }
 

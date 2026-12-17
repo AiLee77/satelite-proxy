@@ -1007,6 +1007,18 @@ export interface ChainSelectionStatus {
   busy: boolean;
   excluded: Record<string, number>;
   error?: string | null;
+  /** Why no candidate of the chain in use is usable right now (absent =
+   *  the chain is not stalled). */
+  stall?: ChainStall | null;
+}
+export interface ChainStall {
+  /** `failed`: the last probing round rejected every candidate; `cooling`:
+   *  they are waiting out a cooldown entered earlier. */
+  cause: "failed" | "cooling" | string;
+  cooling: number;
+  total: number;
+  /** Unix seconds when the first candidate becomes probeable again. */
+  retry_at?: number | null;
 }
 export interface NodePool {
   selection?: PoolSelection;

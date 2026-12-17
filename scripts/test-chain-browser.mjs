@@ -18,6 +18,9 @@ try {
     let status = null;
     window.calls = [];
     window.__setMembers = members => { status = {...status, members}; };
+    window.__stall = stall => { status = {...status, stall}; };
+    window.failover = e => ((window.handlers ??= {})['chain-failover'] ??=[]).forEach(f => f(e));
+    window.coreStatus = e => ((window.handlers ??= {})['core-status-changed'] ??=[]).forEach(f => f(e));
     window.__select = id => { settings.current_node_id = id; };
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener(){}};
     const callbacks = [];
@@ -25,8 +28,8 @@ try {
       metadata:{currentWindow:{label:'main'},currentWebview:{label:'main'}}, transformCallback:fn=>callbacks.push(fn)-1, unregisterCallback(){},
       async invoke(cmd,args) {
         window.calls.push([cmd,args]);
-        if (cmd === 'plugin:event|listen' && args.event === 'chain-failover') window.failover = callbacks[args.handler];
-        if (cmd === 'plugin:event|listen' && args.event === 'core-status-changed') window.coreStatus = callbacks[args.handler];
+        // Every listener of an event gets it (the app shell's and the page's).
+        if (cmd === 'plugin:event|listen') ((window.handlers ??= {})[args.event] ??= []).push(callbacks[args.handler]);
         if (cmd === 'use_chain') {
           await new Promise(resolve => {window.finishSwitch=resolve;});
           chain.enabled = true;
@@ -43,7 +46,7 @@ try {
           get_settings:settings, get_proxy_status:{...settings,running:true,core_type:'singbox',runtime_source:'generated',core_started_at:window.started ?? null,mixed_port:2080,api_port:19090,up_speed:0,down_speed:0,upload_total:0,download_total:0},
           list_chains:[chain],list_pools:[pool],list_chain_usage:{},node_chain_refs:{first:['c'],backup:['c'],exit:['c']},chain_selection_status:status,
           list_all_nodes:nodes,list_subscription_nodes:nodes,list_subscriptions:[{id:'s',name:'Example',enabled:true,source_kind:'url'}],
-          get_core_info:{},get_lan_ip:'127.0.0.1', check_exit_ip:{ip:'203.0.113.7',countryCode:'HK',viaProxy:true,source:'mock'}, check_ip_metadata:{ip:'203.0.113.7'}, measure_chain_latency:157, 'plugin:event|listen':1,'plugin:app|version':'1.0.48',
+          get_core_info:{},get_lan_ip:'127.0.0.1', check_exit_ip:window.__exitIp ?? null, check_ip_metadata:{ip:'203.0.113.7'}, measure_chain_latency:157, diagnose_chain:{hops:[{kind:'pool',label:'flow',stale:false,soloMs:40,chainedMs:null},{kind:'node',label:'exit',stale:false,soloMs:90,chainedMs:210}],exit:{geo:{ip:'198.51.100.9',countryCode:'US'}}}, 'plugin:event|listen':1,'plugin:app|version':'1.0.48',
         })[cmd] ?? null);
       },
     };
@@ -60,7 +63,7 @@ try {
   await card.getByText('使用中').waitFor();
   await card.getByText('使用此链').waitFor();
   await page.evaluate(()=>window.failover({payload:true}));
-  await page.getByText(/已自动切换到验证通过的成员/).waitFor();
+  await page.getByText(/已自动切换到验证通过的成员/).first().waitFor();
   // Pool row: hop role · member · whole-chain latency; no subscription name, reason/exclusions hover-only.
   const rowText = pool.locator('.chain-pool-row-kw');
   assert.equal((await rowText.innerText()).trim(), '第 1 跳前置 · backup · 157 ms');
@@ -69,28 +72,47 @@ try {
   assert.match(tip ?? '', /故障转移/);
   assert.match(tip ?? '', /已排除 cooldown 1/);
   assert.equal(await card.locator('.chain-card-name').innerText(),'Example chain');
-  // No exit IP measured yet (dashboard not visited): the exit node's name
-  // stands in — every chain shows the line, a fixed chain included.
-  assert.equal(await card.locator('.chain-card-members').textContent(),'exit · 157 ms');
-  const line = await card.locator('.chain-card-members').evaluate(el => {
-    const [exit] = el.querySelectorAll('span');
-    return { single: el.querySelectorAll('span').length === 1, exitWhole: exit.scrollWidth <= exit.clientWidth && getComputedStyle(exit).flexShrink === '0', inside: el.getBoundingClientRect().right <= 960 };
+  // The page measured the chain's exit on entry, but the probe returned no
+  // IP: the exit node's name stands in — every chain shows the line, a fixed
+  // chain included. Same layout in and out of use; only the last word differs.
+  const members = card.locator('.chain-card-members');
+  assert.equal(await members.textContent(),'exit · 157 ms · 当前出口');
+  const height0 = (await card.boundingBox()).height;
+  // A failover re-measures once (event-driven): the IP arrives without the home page.
+  await page.evaluate(() => { window.__exitIp = {ip:'203.0.113.7',countryCode:'HK',viaProxy:true,source:'mock'}; window.failover({payload:true}); });
+  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '203.0.113.7 · HK · 157 ms · 当前出口', null, {timeout: 8000});
+  const style = await members.evaluate(el => {
+    const css = (sel) => getComputedStyle(el.querySelector(sel));
+    const probe = document.createElement('span'); probe.className = 'lat-good'; document.body.append(probe);
+    const probeMono = document.createElement('span'); probeMono.className = 'mono'; document.body.append(probeMono);
+    const good = getComputedStyle(probe).color; const monoFamily = getComputedStyle(probeMono).fontFamily; probe.remove(); probeMono.remove();
+    const r = el.getBoundingClientRect();
+    return {
+      height: r.height, inside: r.right <= 960, oneLine: el.scrollWidth <= el.clientWidth && Math.round(r.height) <= 20,
+      // `--mono` resolves to the app font where no mono face is installed: compare with the app's own `.mono` rule.
+      ipMono: (css('.chain-exit-main').fontFamily === monoFamily && css('.chain-exit-main').fontVariantNumeric.includes('tabular-nums')), ipWeight: Number(css('.chain-exit-main').fontWeight),
+      ipBright: css('.chain-exit-main').color,
+      regionPill: css('.chain-exit-region').borderRadius === '999px' && css('.chain-exit-region').backgroundColor !== 'rgba(0, 0, 0, 0)' && parseFloat(css('.chain-exit-region').fontSize) < parseFloat(css('.chain-exit').fontSize),
+      msColor: css('.chain-exit-ms').color, good,
+      stateSmall: parseFloat(css('.chain-exit-state').fontSize) < parseFloat(css('.chain-exit').fontSize) && Number(css('.chain-exit-state').opacity) < 1,
+      muted: getComputedStyle(el).color,
+    };
   });
-  assert.ok(line.single && line.exitWhole && line.inside, JSON.stringify(line));
-  // Dashboard sample: "IP · country code · whole-chain latency".
-  await nav.filter({hasText:/^概览$/}).click();
-  await page.locator('.dashboard-page').first().waitFor();
-  await page.waitForFunction(() => window.calls.some(([c]) => c === 'measure_chain_latency'));
-  await page.waitForFunction(() => window.calls.some(([c]) => c === 'check_exit_ip'));
-  await nav.filter({hasText:/^代理链$/}).click();
-  await card.getByText('使用中').waitFor();
-  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent.includes('203.0.113.7'));
-  assert.equal(await card.locator('.chain-card-members').textContent(),'203.0.113.7 · HK · 157 ms');
+  assert.ok(style.inside && style.oneLine, JSON.stringify(style));
+  assert.ok(style.ipMono && style.ipWeight >= 600 && style.ipBright !== style.muted, JSON.stringify(style));
+  assert.ok(style.regionPill && style.msColor === style.good && style.stateSmall, JSON.stringify(style));
+  assert.equal((await card.boundingBox()).height, height0, 'the styled line keeps the card height');
   // A member change invalidates the sample: back to the exit node name, never a stale IP.
   await page.evaluate(() => { window.__setMembers?.([['p','other']]); });
-  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === 'exit · 157 ms', null, {timeout: 8000});
-  // Away from the chain (kernel stopped): the reading stays as "last measured".
-
+  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === 'exit · 157 ms · 当前出口', null, {timeout: 8000});
+  // The home page measures the new path; the card follows.
+  await nav.filter({hasText:/^概览$/}).click();
+  await page.locator('.dashboard-page').first().waitFor();
+  await page.waitForFunction(() => window.calls.filter(([c]) => c === 'check_exit_ip').length >= 3);
+  await page.waitForTimeout(400);
+  await nav.filter({hasText:/^代理链$/}).click();
+  await card.getByText('使用中').waitFor();
+  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '203.0.113.7 · HK · 157 ms · 当前出口', null, {timeout: 8000});
   const colors = await page.locator('.chain-pool-row .pill,.chain-active,.chain-card-badges .glass-btn').evaluateAll(els => els.map(el => {
     const css = getComputedStyle(el);
     return [css.backgroundColor, css.color, css.borderRadius, css.opacity];
@@ -113,15 +135,37 @@ try {
       desc.getBoundingClientRect().top >= name.getBoundingClientRect().bottom && row.scrollWidth <= row.clientWidth && row.getBoundingClientRect().right <= 960;
   }));
   console.log('PASS 960 long pool name, direct use, active optimize');
+  // Stalled (no usable candidate): the line keeps the measured exit and says
+  // why and when it retries, in place of the state word — no modal, same height.
+  await page.evaluate(() => window.__stall({cause:'failed',cooling:2,total:2,retry_at:Math.floor(Date.now()/1000) + 719}));
+  await page.waitForFunction(() => /候选 2 条全部检测失败 · 约 12 分钟后重试$/.test(document.querySelector('.chain-card-members')?.textContent ?? ''), null, {timeout: 8000});
+  assert.match(await members.textContent(), /^203\.0\.113\.7 · HK · 157 ms · /);
+  assert.equal((await card.boundingBox()).height, height0);
+  assert.ok(await page.evaluate(() => !document.querySelector('.modal-backdrop')), 'a stall never opens a modal');
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.chain-card-members .chain-exit-state')).color), await page.evaluate(() => { const p = document.createElement('span'); p.style.color = 'var(--danger)'; document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; }));
+  // The background report is a single toast, never a modal.
+  await page.evaluate(() => window.failover({payload:false}));
+  await page.getByText('整链检测未通过，候选已冷却；代理链页卡片显示原因和重试时间').waitFor();
+  assert.ok(await page.evaluate(() => !document.querySelector('.modal-backdrop')));
+  await page.evaluate(() => window.__stall(null));
+  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '203.0.113.7 · HK · 157 ms · 当前出口', null, {timeout: 8000});
+  // 「检测」: the diagnosis's real exit and whole-chain latency fill the line.
+  await card.locator('.chain-test').click();
+  await page.locator('.chain-diag-modal').getByRole('button',{name:'开始诊断'}).click();
+  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '198.51.100.9 · US · 210 ms · 当前出口', null, {timeout: 8000});
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.chain-card-members .chain-exit-ms')).color), await page.evaluate(() => { const p = document.createElement('span'); p.className = 'lat-ok'; document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; }), '210 ms takes the node latency "ok" color');
+  await page.locator('.chain-diag-modal .icon-btn').click();
   // Away from the chain: the same reading, marked as the last one.
   await page.evaluate(() => { window.__select('first'); window.coreStatus({event:'core-status-changed', payload:{running:true}}); });
   await card.getByText('已启用').waitFor();
-  assert.equal(await card.locator('.chain-card-members').textContent(), '203.0.113.7 · HK · 157 ms · 上次实测');
+  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '198.51.100.9 · US · 210 ms · 上次实测', null, {timeout: 8000});
+  assert.equal((await card.boundingBox()).height, height0);
   // Another core session: manual pools pick their member again on regeneration,
   // so a reading of the previous core is void.
   await page.evaluate(() => { window.started = 1; window.coreStatus({event:'core-status-changed', payload:{running:true}}); });
   await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '未测', null, {timeout: 8000});
-  console.log('PASS last-measured label / untested');
+  assert.equal((await card.boundingBox()).height, height0);
+  console.log('PASS exit line: entry/diag fill, styled segments, stall tail, last measured, untested');
   console.log('PASS reference and confirmation');
 } finally { await browser.close(); }
 

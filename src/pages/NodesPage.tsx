@@ -41,6 +41,7 @@ import { RestoreDeletedNodesModal } from "../components/RestoreDeletedNodesModal
 import { NodeDetailModal } from "../components/NodeDetailModal";
 import { ChainRefBadge } from "../components/ChainRefBadge";
 import { useI18n } from "../i18n";
+import { latencyClass } from "../latencyTone";
 import { nodeFeatureBadges, nodeTip } from "../nodeTooltip";
 import { chainVirtualNodes, isChainId } from "../chainNode";
 import { groupNodes, type GroupBy } from "../nodeGroups";
@@ -227,12 +228,6 @@ function LatencyDisplay({
   return <span className="lat lat-none">—</span>;
 }
 
-function latencyClass(ms?: number | null) {
-  if (ms == null || ms < 0) return "lat-none";
-  if (ms < 200) return "lat-good";
-  if (ms < 300) return "lat-ok";
-  return "lat-slow";
-}
 
 export function NodesPage() {
   const { t, locale } = useI18n();

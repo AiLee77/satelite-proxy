@@ -1,6 +1,7 @@
 use super::*;
 
-pub(super) const EXHAUSTED: &str = "整链双目标检测失败，候选已耗尽或冷却中，请更换节点或稍后重试";
+/// Second probe target every candidate must pass as well as the user's URL.
+pub(super) const SECOND_TARGET: &str = "https://cp.cloudflare.com/generate_204";
 pub(crate) static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 #[derive(Default, Debug)]
@@ -77,14 +78,58 @@ impl Engine {
     }
 }
 
-pub(super) fn probe(api: &ClashApi, tag: &str, url: &str) -> Option<u32> {
-    let ms = api.delay(tag, url, 6000).ok()?;
+/// Both targets must answer; the reported value is the first target's.
+/// `on_fail(stage, class)` hears why a candidate was rejected (`first` /
+/// `second` / `inactive`, and `timeout`, `http <status>` or `error`), so the
+/// round log can tell a slow first target from an unreachable second one.
+pub(super) fn probe_with(
+    api: &ClashApi,
+    tag: &str,
+    url: &str,
+    mut on_fail: impl FnMut(&'static str, &str),
+) -> Option<u32> {
     if !api.is_active() {
+        on_fail("inactive", "inactive");
         return None;
     }
-    api.delay(tag, "https://cp.cloudflare.com/generate_204", 6000)
-        .ok()?;
-    Some(ms)
+    let ms = match api.delay(tag, url, 6000) {
+        Ok(ms) => ms,
+        Err(error) => {
+            on_fail("first", &probe_error_class(&error));
+            return None;
+        }
+    };
+    if !api.is_active() {
+        on_fail("inactive", "inactive");
+        return None;
+    }
+    match api.delay(tag, SECOND_TARGET, 6000) {
+        Ok(_) => Some(ms),
+        Err(error) => {
+            on_fail("second", &probe_error_class(&error));
+            None
+        }
+    }
+}
+
+/// Coarse reason of a failed delay call — never the raw error text, which
+/// may carry node addresses.
+fn probe_error_class(error: &crate::error::AppError) -> String {
+    let text = error.to_string();
+    if text.contains("timeout") || text.contains("timed out") {
+        return "timeout".into();
+    }
+    // The API client's own wording (`delay status <code>`), wherever the
+    // error variant's prefix puts it; only the status number is kept.
+    for marker in ["delay status ", "clash_api select status ", "clash_api status "] {
+        if let Some((_, code)) = text.split_once(marker) {
+            let code: String = code.trim().chars().take_while(char::is_ascii_digit).collect();
+            if !code.is_empty() {
+                return format!("http {code}");
+            }
+        }
+    }
+    "error".into()
 }
 
 pub(super) fn ensure_main(api: &ClashApi, group: &str, leaf: &str) -> Result<(), String> {
@@ -132,7 +177,9 @@ pub(super) fn select_local(
         .cloned()
         .unwrap_or_default();
     let current = now(api, p)?;
-    let chosen = preferred(&h, p, &current).ok_or(EXHAUSTED)?;
+    let Some(chosen) = preferred(&h, p, &current) else {
+        return Err(stall_message(&h.stall(p, "cooling")));
+    };
     if chosen.tag != current {
         switch(api, p, &chosen.tag)?;
     }
@@ -178,6 +225,55 @@ pub(super) fn switch(api: &ClashApi, p: &Plan, tag: &str) -> Result<(), String> 
 #[cfg(test)]
 mod cooldown_tests {
     use super::*;
+
+    #[test]
+    fn probe_error_class_is_a_category_never_an_address() {
+        use crate::error::AppError;
+        assert_eq!(probe_error_class(&AppError::Core("timeout".into())), "timeout");
+        assert_eq!(
+            probe_error_class(&AppError::Core("delay status 503".into())),
+            "http 503"
+        );
+        let other = probe_error_class(&AppError::Core("dial tcp 192.0.2.1:443: refused".into()));
+        assert_eq!(other, "error");
+    }
+
+    #[test]
+    fn stall_distinguishes_fresh_failures_from_waiting_out_a_cooldown() {
+        let mut p = Plan {
+            id: "chain".into(),
+            group: "chain-h1".into(),
+            candidates: vec![],
+            pools: vec![(0, "p".into(), 30)],
+            monitor: true,
+            missing: vec![],
+            excluded: Default::default(),
+        };
+        for (i, member) in ["a", "b", "c"].iter().enumerate() {
+            p.candidates.push(Candidate {
+                ids: vec![member.to_string(), "exit".into()],
+                tag: format!("path-{i}"),
+            });
+        }
+        let mut h = History::default();
+        assert_eq!(h.stall(&p, "failed"), Stall { cause: "failed", cooling: 0, total: 3, retry_at: None });
+        for c in p.candidates.iter().take(2) {
+            h.fail(&p, c);
+        }
+        let stalled = h.stall(&p, "failed");
+        assert_eq!((stalled.cooling, stalled.total), (2, 3));
+        let retry = stalled.retry_at.expect("a cooling candidate has an end time");
+        assert!(retry > epoch() && retry <= epoch() + 30 * 60);
+        let fresh = stall_message(&stalled);
+        assert!(fresh.starts_with(STALL_PREFIX) && fresh.contains("3 条候选") && fresh.contains("分钟后自动重试"), "{fresh}");
+        let waiting = stall_message(&History::default().stall(&p, "cooling"));
+        assert!(waiting.starts_with("候选冷却中") && waiting.contains("稍后自动重试"), "{waiting}");
+        // Every candidate cooling: the soonest release among them.
+        for c in &p.candidates.clone() {
+            h.fail(&p, c);
+        }
+        assert_eq!(h.stall(&p, "cooling").cooling, 3);
+    }
 
     #[test]
     fn missing_corrupt_legacy_and_expired_records() {

@@ -207,9 +207,23 @@ pub fn plan(
     Some(p)
 }
 
+/// Why no candidate of the chain in use is currently usable: every
+/// candidate of the last probing round failed the two-target check
+/// (`failed`), or they are all waiting out a cooldown entered earlier
+/// (`cooling`). `retry_at` is when the first candidate becomes probeable
+/// again (unix seconds), if any is cooling.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct Stall {
+    pub cause: &'static str,
+    pub cooling: usize,
+    pub total: usize,
+    pub retry_at: Option<u64>,
+}
+
 #[derive(Default, Clone, serde::Serialize)]
 pub struct Status {
     chain_id: String,
+    stall: Option<Stall>,
     members: Vec<(String, String)>,
     ms: Option<u32>,
     reason: String,
@@ -229,6 +243,28 @@ pub(crate) struct History {
     status: Status,
 }
 impl History {
+    /// The chain's stall state, given what made candidates unusable.
+    pub(super) fn stall(&self, p: &Plan, cause: &'static str) -> Stall {
+        let until = |c: &Candidate| {
+            p.pools
+                .iter()
+                .filter_map(|(i, _, _)| self.cool.get(&c.ids[*i]))
+                .max()
+                .copied()
+        };
+        let cooling: Vec<_> = p.candidates.iter().filter(|c| self.cooling(p, c)).collect();
+        let retry_at = cooling.iter().filter_map(|c| until(c)).min();
+        Stall {
+            cause,
+            cooling: cooling.len(),
+            total: p.candidates.len(),
+            retry_at,
+        }
+    }
+    /// User-facing explanation of a stalled chain, for manual actions.
+    pub(super) fn stall_text(&self, p: &Plan, cause: &'static str) -> String {
+        stall_message(&self.stall(p, cause))
+    }
     fn degraded(&mut self, ms: u32) -> bool {
         let base = *self.baseline.get_or_insert(ms);
         if ms > base.saturating_mul(2) {
@@ -271,6 +307,63 @@ impl History {
         self.status.ms = ms;
     }
 }
+/// Why a chain in use has no usable candidate, in one sentence. `cause` is
+/// `failed` right after a round in which candidates were probed and none
+/// passed, `cooling` when they are merely waiting out an earlier cooldown.
+pub(super) fn stall_message(stall: &Stall) -> String {
+    let retry = stall.retry_at.map_or_else(
+        || "稍后自动重试".to_string(),
+        |at| {
+            let minutes = u64::div_ceil(at.saturating_sub(epoch()), 60).max(1);
+            format!("最早约 {minutes} 分钟后自动重试")
+        },
+    );
+    if stall.cause == "failed" {
+        format!(
+            "{STALL_PREFIX}：本轮 {} 条候选全部失败，已进入冷却，{retry}；可点「检测」逐跳定位，或改用其他链/节点",
+            stall.total
+        )
+    } else {
+        format!("候选冷却中（{}/{}），{retry}", stall.cooling, stall.total)
+    }
+}
+
+/// Every "candidates all failed" message starts with this; `run` tells stall
+/// results apart from other errors by it.
+const STALL_PREFIX: &str = "整链双目标检测未通过";
+
+/// What one probing round did, for the application log (`chain_selection`).
+#[derive(Default)]
+struct RoundTrace {
+    why: &'static str,
+    candidates: usize,
+    cooling: usize,
+    probed: usize,
+    passed: usize,
+    /// (candidate tag, stage, class) of every rejected probe.
+    rejected: Vec<(String, &'static str, String)>,
+}
+
+/// Hop names of a path ("a → b"), for the round log; node ids stand in for
+/// names the store cannot supply.
+fn path_names(state: &AppState, ids: &[String]) -> String {
+    let short = |id: &str| id[id.len().saturating_sub(4)..].to_string();
+    let Some(store) = state.try_lock_store() else {
+        return ids.iter().map(|id| short(id)).collect::<Vec<_>>().join(" → ");
+    };
+    ids.iter()
+        .map(|id| {
+            store
+                .nodes
+                .iter()
+                .find(|n| n.node.id == *id)
+                .map(|n| n.node.name.clone())
+                .unwrap_or_else(|| short(id))
+        })
+        .collect::<Vec<_>>()
+        .join(" → ")
+}
+
 #[derive(Default)]
 pub(crate) struct Engine {
     history: HashMap<String, History>,
@@ -404,8 +497,11 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
         (h, force, initial, urgent, verify, e.generation)
     };
     let old_tag = h.tag.clone();
+    let was_stalled = h.status.stall.is_some();
+    let trace = std::sync::Mutex::new(RoundTrace::default());
     let result = round(
         &state, &api, p, &url, &mut h, force, initial, urgent, verify, &engine, generation,
+        &trace,
     );
     let mut e = engine.lock().unwrap();
     e.busy = false;
@@ -413,20 +509,35 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
         WAKE.notify_one();
         return Err("链已切换".into());
     }
-    if verify && result.is_err() && !matches!(&result, Err(err) if err == EXHAUSTED) {
+    let stalled = matches!(&result, Err(err) if err.starts_with(STALL_PREFIX));
+    if verify && result.is_err() && !stalled {
         e.verify = true;
     }
     h.status.busy = false;
+    // Recomputed after every round from the cooldown table, so it clears by
+    // itself once the first cooldown expires or a candidate passes.
+    h.status.stall = stalled.then(|| {
+        let cause = if trace.lock().unwrap().rejected.is_empty() { "cooling" } else { "failed" };
+        h.stall(p, cause)
+    });
     if let Err(err) = &result {
         h.status.error = Some(err.clone());
     }
+    drop(e);
+    let trace = trace.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
+    log_round(&state, p, &h, &trace, &result, was_stalled);
+    let mut e = engine.lock().unwrap();
     let restart = matches!(result, Ok(true));
     if restart {
         e.pending = Some(id.clone());
     }
     if valid(&state, &api, &id) {
-        if matches!(&result, Err(err) if err == EXHAUSTED) {
-            let _ = app.emit("chain-failover", false);
+        if matches!(&result, Err(err) if err.starts_with(STALL_PREFIX)) {
+            // One notification per stall: entering the state is news, the
+            // rounds that merely confirm it are not.
+            if !was_stalled {
+                let _ = app.emit("chain-failover", false);
+            }
         } else if matches!(result, Ok(false))
             && old_tag != h.tag
             && h.status.reason == "failed"
@@ -447,6 +558,92 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
     result.map(|_| ())
 }
 
+/// One line per round that probed (idle rounds stay silent) with what an
+/// exhaustion report needs: how many candidates existed and how many were
+/// already cooling, which target rejected each candidate (`first`/`second`
+/// and `timeout` / `http <status>` / `error`), what was picked, and — on
+/// exhaustion — the hop(s) every rejected candidate shares (a failing shared
+/// exit cools a healthy relay pool too; then the exit is the part to blame).
+fn log_round(
+    state: &AppState,
+    p: &Plan,
+    h: &History,
+    trace: &RoundTrace,
+    result: &Result<bool, String>,
+    was_stalled: bool,
+) {
+    let outcome = match result {
+        Err(err) if err.starts_with(STALL_PREFIX) => "exhausted",
+        Err(_) => "error",
+        Ok(true) => "rebuild_requested",
+        Ok(false) if trace.probed == 0 => return,
+        Ok(_) => "kept_or_switched",
+    };
+    if outcome == "exhausted" && was_stalled && trace.probed == 0 {
+        return; // a round that only re-confirms an unchanged stall probes nothing
+    }
+    let short = |tag: &str| tag[tag.len().saturating_sub(6)..].to_string();
+    let mut line = format!(
+        "chain={} why={} candidates={} cooling={} probed={} passed={} outcome={} ms={} cooldowns={} retry_in_s={}",
+        &p.id[p.id.len().saturating_sub(8)..],
+        trace.why,
+        trace.candidates,
+        trace.cooling,
+        trace.probed,
+        trace.passed,
+        outcome,
+        h.status.ms.map_or("-".into(), |ms| ms.to_string()),
+        h.cool.len(),
+        h.status
+            .stall
+            .as_ref()
+            .and_then(|s| s.retry_at)
+            .map_or("-".into(), |at| at.saturating_sub(epoch()).to_string()),
+    );
+    if p.find(&h.tag).is_some() {
+        line.push_str(&format!(" current={}", short(&h.tag)));
+    }
+    if !trace.rejected.is_empty() {
+        let rejected: Vec<String> = trace
+            .rejected
+            .iter()
+            .filter_map(|(tag, stage, class)| {
+                Some(format!(
+                    "{}[{}]:{stage}/{class}",
+                    short(tag),
+                    path_names(state, &p.find(tag)?.ids)
+                ))
+            })
+            .collect();
+        line.push_str(&format!(" rejected=[{}]", rejected.join(", ")));
+        if outcome == "exhausted" {
+            // Hops shared by every rejected candidate: the part of the path
+            // that alone can explain all of them failing at once.
+            let failed: Vec<_> = trace.rejected.iter().filter_map(|(tag, _, _)| p.find(tag)).collect();
+            if let Some(first) = failed.first() {
+                let shared: Vec<String> = first
+                    .ids
+                    .iter()
+                    .filter(|id| failed.iter().all(|c| c.ids.contains(id)))
+                    .cloned()
+                    .collect();
+                if !shared.is_empty() {
+                    line.push_str(&format!(" shared_failed_hops=[{}]", path_names(state, &shared)));
+                }
+            }
+        }
+    }
+    if let Err(err) = result {
+        if !err.starts_with(STALL_PREFIX) {
+            line.push_str(&format!(" error={err}"));
+        }
+    }
+    crate::app_log::info("chain_selection", line);
+}
+
+// The round's inputs mirror the engine state one by one; grouping them
+// into a struct would only move the same fields elsewhere.
+#[allow(clippy::too_many_arguments)]
 fn round(
     state: &AppState,
     api: &ClashApi,
@@ -459,6 +656,7 @@ fn round(
     verify: bool,
     engine: &Shared,
     generation: u64,
+    trace: &std::sync::Mutex<RoundTrace>,
 ) -> Result<bool, String> {
     let fresh_task = || engine.lock().unwrap().generation == generation && api.is_active();
     let tag = now(api, p)?;
@@ -534,7 +732,28 @@ fn round(
         .iter()
         .map(|(k, n)| (k.to_string(), *n))
         .collect();
+    {
+        let mut t = trace.lock().unwrap();
+        t.candidates = fresh.candidates.len();
+        t.cooling = fresh.candidates.iter().filter(|c| h.cooling(&fresh, c)).count();
+    }
     if fresh.candidates.is_empty() {
+        // No path at all: say which filter removed the members.
+        let excluded: Vec<String> = fresh
+            .excluded
+            .iter()
+            .map(|(k, n)| format!("{k}:{n}"))
+            .collect();
+        crate::app_log::info(
+            "chain_selection",
+            format!(
+                "chain={} why={} candidates=0 outcome=no_candidates excluded=[{}] monitor={}",
+                &p.id[p.id.len().saturating_sub(8)..],
+                "pending",
+                excluded.join(", "),
+                fresh.monitor
+            ),
+        );
         return Err("没有合格的整链候选".into());
     }
     if !valid(state, api, &p.id) {
@@ -558,13 +777,23 @@ fn round(
         "monitor"
     };
     let ranked = if urgent { p } else { &fresh };
+    trace.lock().unwrap().why = why;
     let mut selected = tag.clone();
     loop {
         let (winner, reason) = choose(h, ranked, &tag, why, |c| {
             if !fresh_task() || state.is_core_transitioning() {
                 return Err("链已切换".into());
             }
-            let result = probe(api, &c.tag, url);
+            {
+                let mut t = trace.lock().unwrap();
+                t.probed += 1;
+            }
+            let result = probe_with(api, &c.tag, url, |stage, class| {
+                trace.lock().unwrap().rejected.push((c.tag.clone(), stage, class.to_string()));
+            });
+            if result.is_some() {
+                trace.lock().unwrap().passed += 1;
+            }
             if !fresh_task() {
                 return Err("链已切换".into());
             }
@@ -576,7 +805,8 @@ fn round(
         }
         let Some((candidate, mut ms)) = winner else {
             h.status.ms = None;
-            return Err(EXHAUSTED.into());
+            let cause = if trace.lock().unwrap().rejected.is_empty() { "cooling" } else { "failed" };
+            return Err(h.stall_text(ranked, cause));
         };
         if candidate.tag != selected {
             let _guard = state.begin_core_transition().map_err(|e| e.to_string())?;
@@ -594,7 +824,13 @@ fn round(
             selected.clone_from(&candidate.tag);
             drop(_guard);
             if reason == "failed" {
-                let check = probe(api, &candidate.tag, url);
+                trace.lock().unwrap().probed += 1;
+                let check = probe_with(api, &candidate.tag, url, |stage, class| {
+                    trace.lock().unwrap().rejected.push((candidate.tag.clone(), stage, class.to_string()));
+                });
+                if check.is_some() {
+                    trace.lock().unwrap().passed += 1;
+                }
                 if !fresh_task() {
                     return Err("链已切换".into());
                 }
@@ -957,7 +1193,7 @@ mod tests {
         let p = mock();
         let mut h = History::default();
         let (winner, why) = choose(&mut h, &p, "path-a", "use", |c| {
-            Ok(probe(&api, &c.tag, "https://primary.invalid/generate_204"))
+            Ok(probe_with(&api, &c.tag, "https://primary.invalid/generate_204", |_, _| {}))
         })
         .unwrap();
         assert_eq!(

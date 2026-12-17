@@ -43,6 +43,7 @@ import { IpDetailModal, QUALITY_KEYS, TYPE_KEYS } from "../components/IpDetailMo
 import { chainIdOf, isChainId } from "../chainNode";
 import { countryDisplayName } from "../regionName";
 import { chainSampleKeys, rememberChainSample } from "../chainLive";
+import { latencyClass } from "../latencyTone";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
 import { HeroVisual } from "../components/HeroVisual";
@@ -145,12 +146,6 @@ function fmtLatency(ms?: number | null) {
   return `${ms} ms`;
 }
 
-function latencyClass(ms?: number | null) {
-  if (ms == null || ms < 0) return "lat-none";
-  if (ms < 200) return "lat-good";
-  if (ms < 300) return "lat-ok";
-  return "lat-slow";
-}
 
 
 /** Uptime from core_started_at (unix secs) to now, as "HH:MM:SS". */

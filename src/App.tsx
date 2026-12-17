@@ -1,9 +1,9 @@
 import { lazy, Suspense, useEffect, useState } from "react";
+import { ErrorModal } from "./components/ErrorModal";
 import { listen } from "@tauri-apps/api/event";
 import { refreshProxyStatus } from "./api";
 import { TopNav } from "./components/TopNav";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { ErrorModal } from "./components/ErrorModal";
 import { beginCoreBusy } from "./coreBusy";
 import { CoreDownloadToast } from "./components/CoreDownloadToast";
 import { ImportIntentProvider, useImportIntent } from "./ImportIntentContext";
@@ -108,6 +108,10 @@ function ProShell() {
 function AppShell() {
   const { mode } = useUiMode();
   const { t } = useI18n();
+  // A stall (no usable candidate) is told once, as a toast — the chain card
+  // keeps the reason and retry time; a modal for it interrupted work without
+  // offering an action.
+  const [stalledToast, setStalledToast] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
   const [switched, setSwitched] = useState(false);
   useEffect(() => {
@@ -116,7 +120,10 @@ function AppShell() {
       window.clearTimeout(timer);
       setSwitched(payload);
       if (payload) timer = window.setTimeout(() => setSwitched(false), 4500);
-      else setApplyError(t("chain.exhausted"));
+      else {
+        setStalledToast(true);
+        timer = window.setTimeout(() => setStalledToast(false), 6000);
+      }
     });
     return () => {
       window.clearTimeout(timer);
@@ -176,6 +183,7 @@ function AppShell() {
   return (
     <>
       {switched && <div role="status" className="toast" style={{ animationDuration: "4.5s" }}>{t("chain.switched")}</div>}
+      {stalledToast && <div role="status" className="toast" style={{ animationDuration: "6s" }}>{t("chain.exhaustedToast")}</div>}
       {applyError && (
         <ErrorModal
           message={applyError}
