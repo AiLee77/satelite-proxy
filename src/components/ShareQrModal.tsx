@@ -26,6 +26,7 @@ export function ShareQrModal({ title, heading, loadText, unsupportedText, hint, 
   const { t } = useI18n();
   const [text, setText] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [tooLong, setTooLong] = useState(false);
   const [copied, setCopied] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -54,8 +55,8 @@ export function ShareQrModal({ title, heading, loadText, unsupportedText, hint, 
       canvasRef.current,
       text,
       { margin: 1, width: 220, errorCorrectionLevel: "M" },
-      () => {
-        if (!alive) return;
+      (err) => {
+        if (alive && err) setTooLong(true);
       },
     );
     return () => {
@@ -103,7 +104,7 @@ export function ShareQrModal({ title, heading, loadText, unsupportedText, hint, 
             <>
               <p className="confirm-text">{hint ?? t("nodes.shareHint")}</p>
               <div className="node-share-qr">
-                <canvas ref={canvasRef} width={220} height={220} />
+                {tooLong ? <p className="confirm-text">{t("config.qrTooLong")}</p> : <canvas ref={canvasRef} width={220} height={220} />}
               </div>
               <pre className="error-modal-text node-share-uri">{text}</pre>
             </>

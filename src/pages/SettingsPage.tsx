@@ -1161,7 +1161,8 @@ export function SettingsPage() {
         {!customRuntime && visibleTab === "rules" && <RulesPage embedded />}
 
         {visibleTab === "multiCore" && settings && (
-          <section className="settings-panel" aria-label="Core settings">
+          <section className="settings-panel core-preferences" aria-label="Core settings">
+            <div className="core-options">
             <div className="card sidecar-card">
               <div className="via-proxy-row">
                 <div>
@@ -1282,6 +1283,7 @@ export function SettingsPage() {
                 </div>
                 <div className="field-hint muted">{t("services.onDemand")}</div>
               </div>
+            </div>
             </div>
             <MihomoGroupsCard disabled={customRuntime} />
 

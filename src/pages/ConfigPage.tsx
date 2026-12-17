@@ -9,6 +9,8 @@ import {
   addSubscriptionUrl,
   getSettings,
   getSubscription,
+  listSubscriptionNodes,
+  getNodeShareUri,
   getSubscriptionCoreSupport,
   appendClipboardNodes,
   getSubscriptionRawConfig,
@@ -937,7 +939,7 @@ export function ConfigPage() {
                         {t("config.menuSupport")}
                       </button>
                     )}
-                    {item.source_kind === "url" && (
+                    {item.source_kind !== "custom" && (
                       <button
                         type="button"
                         role="menuitem"
@@ -1337,11 +1339,20 @@ export function ConfigPage() {
           heading={shareSub.name}
           loadText={async () => {
             // The list view masks URLs; the edit form carries the real one.
+            if (shareSub.source_kind !== "url") {
+              const nodes = await listSubscriptionNodes(shareSub.id);
+              if (!nodes.length) throw new Error("empty profile");
+              const links: string[] = [];
+              for (let i = 0; i < nodes.length; i += 16) {
+                links.push(...await Promise.all(nodes.slice(i, i + 16).map(n => getNodeShareUri(n.id))));
+              }
+              return links.join("\n");
+            }
             const url = (await getSubscription(shareSub.id)).url;
             if (!url) throw new Error("no url");
             return url;
           }}
-          hint={t("config.shareSubHint")}
+          hint={t(shareSub.source_kind === "url" ? "config.shareSubHint" : "nodes.shareHint")}
           unsupportedText={t("config.shareUnsupported")}
           onClose={() => setShareSub(null)}
         />

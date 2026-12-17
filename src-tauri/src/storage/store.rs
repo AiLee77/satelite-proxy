@@ -1404,15 +1404,26 @@ impl AppStore {
     /// refreshes until restored). Refuses nodes a chain hop or an explicit
     /// pool still points at, so deleting never silently breaks a chain.
     pub fn validate_node_deletion(&self, id: &str, timeout_only: bool) -> AppResult<()> {
+        self.validate_probe_deletion(id, timeout_only.then_some("timeout"))
+    }
+
+    pub fn validate_probe_deletion(&self, id: &str, reason: Option<&str>) -> AppResult<()> {
         let stored = self
             .nodes
             .iter()
             .find(|n| n.node.id == id)
             .ok_or_else(|| AppError::NotFound(id.to_string()))?;
-        if timeout_only && !(stored.node.latency_ms.is_none() && stored.node.latency_at.is_some()
-            && stored.latency_error.as_deref() == Some("timeout")
+        if reason.is_some() && !(stored.node.latency_ms.is_none() && stored.node.latency_at.is_some()
+            && stored.latency_error.as_deref() == reason
             && matches!(stored.latency_method.as_deref(), Some("tcp" | "clash_api" | "xray_http" | "singbox_http" | "mihomo_http"))) {
             return Err(AppError::Config("测速结果已变化，请刷新后再确认".into()));
+        }
+        if reason == Some("connection_failed") && (self.settings.current_node_id.as_deref() == Some(id)
+            || self.settings.before_chain_node.as_deref() == Some(id)
+            || self.rules.iter().any(|r| r.node_id.as_deref() == Some(id))
+            || self.rule_sets.iter().any(|s| s.node_id.as_deref() == Some(id)
+                || s.node_ids.iter().any(|n| n == id) || s.rules.iter().any(|r| r.node_id.as_deref() == Some(id)))) {
+            return Err(AppError::Config(format!("节点「{}」仍被选中或被规则引用", stored.node.name)));
         }
         let node = &stored.node;
         if self.chains.iter().any(|chain| {
@@ -2448,6 +2459,60 @@ impl AppStore {
         }
         self.chains[idx].enabled = enabled;
         Ok(())
+    }
+
+    /// Plan on a private copy so a missing hop never leaves Mix half enabled.
+    pub fn prepare_chain_sources(&mut self, id: &str) -> AppResult<Vec<String>> {
+        if self.settings.core_type != "singbox" || self.settings.runtime_source().is_custom() {
+            return Err(AppError::Config("代理链仅适用于 sing-box 生成配置".into()));
+        }
+        let chain = self.chains.iter().find(|c| c.id == id && c.enabled)
+            .ok_or_else(|| AppError::NotFound(id.into()))?;
+        let mut required = std::collections::HashSet::new();
+        let owner = |id: &str| self.nodes.iter().find(|n| n.node.id == id)
+            .map(|n| n.subscription_id.clone());
+        for hop in &chain.hops {
+            match hop {
+                ChainHop::Node { node_id } => {
+                    required.insert(owner(node_id).ok_or_else(|| AppError::NotFound(node_id.clone()))?);
+                }
+                ChainHop::Pool { pool_id } => {
+                    let pool = self.pools.iter().find(|p| p.id == *pool_id)
+                        .ok_or_else(|| AppError::NotFound(pool_id.clone()))?;
+                    match &pool.mode {
+                        PoolMode::Explicit { node_ids } => required.extend(node_ids.iter().filter_map(|n| owner(n))),
+                        PoolMode::Subscription { subscription_id } => { required.insert(subscription_id.clone()); }
+                        // Keyword pools follow active sources. Only fill an empty pool.
+                        PoolMode::Keyword { .. } => {}
+                    }
+                }
+            }
+        }
+        for hop in &chain.hops {
+            let ChainHop::Pool { pool_id } = hop else { continue };
+            let Some(PoolMode::Keyword { include, exclude }) = self.pools.iter().find(|p| p.id == *pool_id).map(|p| &p.mode) else { continue };
+            let mut matching = self.nodes.iter().filter(|n| crate::domain::name_matches_keywords(&n.node.name, include, exclude));
+            if !matching.clone().any(|n| required.contains(&n.subscription_id) || self.subscriptions.iter().any(|s| s.enabled && s.id == n.subscription_id)) {
+                if let Some(n) = matching.next() { required.insert(n.subscription_id.clone()); }
+            }
+        }
+        let mut subscriptions = self.subscriptions.clone();
+        let mut names = Vec::new();
+        for sub in &mut subscriptions {
+            if !sub.enabled && sub.source.contributes_nodes() && required.contains(&sub.id) {
+                sub.enabled = true;
+                names.push(sub.name.clone());
+            }
+        }
+        let original = std::mem::replace(&mut self.subscriptions, subscriptions);
+        if !crate::config::chain_resolves(chain, &self.pools, &self.enabled_nodes(), &self.enabled_node_subscriptions()) {
+            self.subscriptions = original;
+            return Err(AppError::Config("节点或节点池失效，请先编辑代理链".into()));
+        }
+        if self.subscriptions.iter().filter(|s| s.enabled && s.source.contributes_nodes()).count() > 1 {
+            self.settings.mix_mode = true;
+        }
+        Ok(names)
     }
 
     pub fn chain_in_use(&self, id: &str) -> bool {
@@ -6171,6 +6236,59 @@ mod tests {
         assert!(s.nodes[0].latency_error.is_none());
         assert!(s.validate_node_deletion("n", true).is_err());
         assert!(!s.record_latency("n", None, 12, "clash_api", Some("timeout")));
+    }
+
+    #[test]
+    fn chain_sources_are_atomic_and_keep_active_subscriptions() {
+        let mut s = AppStore::default();
+        for (id, active) in [("a", true), ("b", false), ("c", false)] {
+            let mut sub = sample_url_sub(id);
+            sub.id = id.into();
+            sub.enabled = active;
+            s.subscriptions.push(sub);
+            let mut n = mk_stored_node(id, id);
+            n.subscription_id = id.into();
+            s.nodes.push(n);
+        }
+        let chain = s.create_chain("test", vec![ChainHop::Node { node_id: "a".into() }, ChainHop::Node { node_id: "b".into() }]).unwrap();
+        s.nodes[0].node.id = "missing".into();
+        assert!(s.prepare_chain_sources(&chain.id).is_err());
+        assert!(!s.settings.mix_mode && !s.subscriptions[1].enabled);
+        s.nodes[0].node.id = "a".into();
+        assert_eq!(s.prepare_chain_sources(&chain.id).unwrap().len(), 1);
+        assert!(s.settings.mix_mode && s.subscriptions[0].enabled && s.subscriptions[1].enabled);
+        assert!(!s.subscriptions[2].enabled);
+        assert!(s.prepare_chain_sources(&chain.id).unwrap().is_empty());
+        for mode in [
+            PoolMode::Subscription { subscription_id: "b".into() },
+            PoolMode::Explicit { node_ids: vec!["b".into()] },
+            PoolMode::Keyword { include: vec!["b".into()], exclude: vec![] },
+        ] {
+            s.subscriptions[1].enabled = false;
+            s.settings.mix_mode = false;
+            let pool = crate::domain::NodePool::new("pool", mode);
+            s.chains[0].hops[1] = ChainHop::Pool { pool_id: pool.id.clone() };
+            s.pools = vec![pool];
+            assert_eq!(s.prepare_chain_sources(&chain.id).unwrap().len(), 1);
+            assert!(s.settings.mix_mode && s.subscriptions[1].enabled && !s.subscriptions[2].enabled);
+        }
+    }
+
+    #[test]
+    fn failure_batch_requires_explicit_current_evidence() {
+        let mut s = AppStore::default();
+        s.nodes.push(mk_stored_node("n", "Demo"));
+        let check = |s: &AppStore| s.validate_probe_deletion("n", Some("connection_failed"));
+        assert!(check(&s).is_err());
+        for (i, reason) in ["unsupported", "tls", "config", "timeout", "failed", "connection_failed"].iter().enumerate() {
+            s.record_latency("n", None, i as i64 + 1, "tcp", Some(reason));
+            assert_eq!(check(&s).is_ok(), *reason == "connection_failed");
+        }
+        s.settings.current_node_id = Some("n".into());
+        assert!(check(&s).is_err());
+        s.settings.current_node_id = None;
+        s.record_latency("n", Some(3), 9, "tcp", None);
+        assert!(check(&s).is_err());
     }
 
     #[test]

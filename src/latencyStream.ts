@@ -2,8 +2,8 @@ import type { LatencyResult, ProxyNode } from "./types";
 
 const realMethods = new Set(["clash_api", "xray_http", "singbox_http", "mihomo_http"]);
 
-export function explicitTimeout(n: ProxyNode) {
-  return n.latency_at != null && n.latency_ms == null && n.latency_error === "timeout" &&
+export function explicitProbeFailure(n: ProxyNode, reason: "timeout" | "connection_failed") {
+  return n.latency_at != null && n.latency_ms == null && n.latency_error === reason &&
     (n.latency_method === "tcp" || realMethods.has(n.latency_method ?? ""));
 }
 

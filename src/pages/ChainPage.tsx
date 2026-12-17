@@ -23,7 +23,7 @@ import {
   createPool,
   deleteChain,
   deletePool,
-  setCurrentNode,
+  useProxyChain,
   setChainEnabled,
   exportChainYaml,
   getSettings,
@@ -801,7 +801,16 @@ function ChainFlowEditor({
   const [candidateKind, setCandidateKind] = useState<"node" | "pool">("node");
   // Quick filter over the sidebar candidates — substring match on the name,
   // same convention as the pool editor's node picker.
+  const [expandedPool, setExpandedPool] = useState<string | null>(null);
   const [candidateQuery, setCandidateQuery] = useState("");
+  function members({ mode }: NodePool) {
+    if (mode.mode === "subscription") return nodes.filter(n => n.subscription_id === mode.subscription_id);
+    if (mode.mode === "explicit") {
+      const ids = new Set(mode.node_ids);
+      return nodes.filter(n => ids.has(n.id));
+    }
+    return nodes.filter(n => poolKeywordMatch(n.name, mode.include, mode.exclude));
+  }
   const candidateNodes = useMemo(() => {
     const q = candidateQuery.trim().toLowerCase();
     if (!q) return nodes;
@@ -1151,8 +1160,14 @@ function ChainFlowEditor({
                     </div>
                   ))
                 : candidatePools.map((p) => (
+                  <div key={p.id}>
+                    <div className="chain-pool-choice">
+                    <button type="button" className="icon-btn" aria-expanded={expandedPool === p.id}
+                      aria-label={t("chain.members", { name: p.name })}
+                      onClick={() => setExpandedPool(expandedPool === p.id ? null : p.id)}>
+                      {expandedPool === p.id ? "▾" : "▸"}
+                    </button>
                     <div
-                      key={p.id}
                       onPointerDown={(e) =>
                         onCandidatePointerDown(e, { kind: "pool", pool_id: p.id }, p.name)
                       }
@@ -1164,6 +1179,17 @@ function ChainFlowEditor({
                       </span>
                       {p.name}
                     </div>
+                    </div>
+                    {expandedPool === p.id && <div className="chain-pool-members">
+                      {members(p).map(n => (
+                        <div key={n.id} className="chain-candidate-item"
+                          title={`${n.name} · ${n.subscription_name ?? ""}`}
+                          onPointerDown={e => onCandidatePointerDown(e, { kind: "node", node_id: n.id }, n.name)}>
+                          {n.name}{n.subscription_name && ` · ${n.subscription_name}`}
+                        </div>
+                      ))}
+                    </div>}
+                  </div>
                   ))}
               {candidateKind === "node" && nodes.length === 0 && (
                 <p className="muted" style={{ fontSize: 12 }}>
@@ -1597,11 +1623,25 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
     return counts;
   }, [chains]);
 
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(""), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
   async function act(c: ProxyChain, action: "toggle" | "copy" | "use" | "diag") {
+    setNotice("");
     setError(null);
     try {
       if (action === "toggle") await setChainEnabled(c.id, c.enabled === false);
-      else if (action === "copy") {
+      else if (action === "use") {
+        const [mix, names] = await useProxyChain(c.id);
+        await reload();
+        setNotice([t("chain.selected", { name: c.name }), mix && t("chain.autoMix"),
+          names.length && t("chain.autoSources", { names: names.join(", ") })].filter(Boolean).join(" · "));
+        return;
+      } else if (action === "copy") {
         let index = 2;
         while (chains.some(other => other.name === `${c.name.slice(0, 56)} (${index})`)) index++;
         await createChain(`${c.name.slice(0, 56)} (${index})`, c.hops, true);
@@ -1614,9 +1654,7 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
             : mode?.mode === "explicit" && mode.node_ids.every(inactive);
         });
         if (missing) throw new Error(t("chain.needsMix"));
-        if (action === "diag") { setDiagFor(c); return; }
-        await setCurrentNode(`chain:${c.id}`);
-        setCurrent(`chain:${c.id}`);
+        setDiagFor(c);
         return;
       }
       await reload();
@@ -1679,6 +1717,7 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
         </header>
       )}
 
+      {notice && <div className="banner ok" role="status">{notice}</div>}
       <section className="chain-section">
         <div className="chain-section-head">
           <h2>{t("chain.poolsHeading")}</h2>
@@ -1737,17 +1776,15 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
                       <span className="chain-card-usage" title={usageNames.join(" · ")}>
                         {c.enabled === false ? t("chain.off") : current === `chain:${c.id}` ? t("chain.inUse") : t("chain.on")}
                       </span>
+                      <GlassButton disabled={c.enabled === false} title={t("chain.diag")} onClick={() => void act(c, "diag")}>{t("chain.test")}</GlassButton>
+                      <GlassButton disabled={c.enabled === false || current === `chain:${c.id}`} title={t("chain.useHint")} onClick={() => void act(c, "use")}>{t("chain.use")}</GlassButton>
+                      <GlassButton onClick={() => void act(c, "toggle")}>{t(c.enabled === false ? "chain.turnOn" : "chain.turnOff")}</GlassButton>
                       <RowMenu
                         id={`chain-${c.id}`}
                         openId={menuId}
                         setOpenId={setMenuId}
                         flipUp={i >= Math.ceil(chains.length / 2)}
                         items={[
-                          ...(c.enabled === false ? [] : [
-                            { key: "diag", label: t("chain.diag"), onClick: () => void act(c, "diag") },
-                            { key: "use", label: t("chain.use"), onClick: () => void act(c, "use") },
-                          ]),
-                          { key: "toggle", label: t(c.enabled === false ? "chain.turnOn" : "chain.turnOff"), onClick: () => void act(c, "toggle") },
                           { key: "copy", label: t("chain.clone"), onClick: () => void act(c, "copy") },
                           { key: "text", label: t("chain.copyText"), onClick: () => void navigator.clipboard.writeText(c.hops.map(h => hopLabel(h, nodeById, poolById).text).join(" → ")).catch(e => setError(String(e))) },
                           { key: "yaml", label: t("chain.copyYaml"), onClick: () => setExportId(c.id) },

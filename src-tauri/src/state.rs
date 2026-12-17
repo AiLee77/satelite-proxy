@@ -903,6 +903,32 @@ impl AppState {
             .map(|n| n.name.clone())
     }
 
+    pub fn use_chain(&self, id: &str) -> AppResult<(bool, Vec<String>, bool)> {
+        let running = self.is_core_running();
+        let guard = self.begin_core_transition()?;
+        let selection = format!("chain:{id}");
+        let (mix, names) = {
+            let _persistence = self.lock_store_persistence();
+            let mut store = self.lock_store();
+            let mut next = store.clone();
+            let names = next.prepare_chain_sources(id)?;
+            let mix = !store.settings.mix_mode && next.settings.mix_mode;
+            if mix || !names.is_empty() {
+                if let Some(old) = store.settings.current_node_id.as_ref().filter(|n| !n.starts_with("chain:")) {
+                    next.settings.before_chain_node = Some(old.clone());
+                }
+                apply_selected_node(&mut next.settings, selection, true);
+                next.save(&self.store_path)?;
+                *store = next;
+                return Ok((mix, names, running));
+            }
+            (mix, names)
+        };
+        drop(guard);
+        let (_, restart, _) = self.select_current_node_serialized(&selection, true, true)?;
+        Ok((mix, names, restart))
+    }
+
     pub fn toggle_chain(&self, id: &str, enabled: bool) -> AppResult<()> {
         let _guard = self.begin_core_transition()?;
         self.with_store_mut(|store| store.set_chain_enabled(id, enabled))

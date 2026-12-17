@@ -553,8 +553,7 @@ async fn probe_tcp(
             let remaining = deadline.saturating_duration_since(Instant::now());
             match timeout(remaining, TcpStream::connect(addr.as_str())).await {
                 Ok(Ok(stream)) => Ok(stream),
-                Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => Err("timeout".into()),
-                Ok(Err(e)) => Err(e.to_string()),
+                Ok(Err(e)) => Err(tcp_probe_error(e)),
                 Err(_) => Err("timeout".into()),
             }
         }
@@ -572,7 +571,7 @@ async fn probe_tcp(
             }
         }
         Err(mut error) => {
-            if let Some(note) = lookup_note {
+            if let Some(note) = lookup_note.filter(|_| error != "connection_failed") {
                 error = format!("{error} ({note})");
             }
             LatencyResult {
@@ -584,6 +583,17 @@ async fn probe_tcp(
                 method: "tcp".into(),
             }
         }
+    }
+}
+
+// Only classify direct node handshakes. A local proxy or API failure
+// cannot establish that the remote node refused the connection.
+fn tcp_probe_error(e: std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        TimedOut => "timeout".into(),
+        ConnectionRefused | ConnectionReset | ConnectionAborted => "connection_failed".into(),
+        _ => e.to_string(),
     }
 }
 
@@ -605,8 +615,7 @@ async fn connect_each(
         let attempt = TcpStream::connect(SocketAddr::new(*address, port));
         match timeout(share, attempt).await {
             Ok(Ok(stream)) => return Ok(stream),
-            Ok(Err(e)) if e.kind() == std::io::ErrorKind::TimedOut => last = "timeout".into(),
-            Ok(Err(e)) => last = e.to_string(),
+            Ok(Err(e)) => last = tcp_probe_error(e),
             Err(_) => last = "timeout".into(),
         }
     }
@@ -639,6 +648,17 @@ mod tests {
     fn unique_key(label: &str) -> String {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         format!("test|{label}|{}", NEXT.fetch_add(1, Ordering::Relaxed))
+    }
+
+    #[test]
+    fn only_definite_tcp_failures_are_deletion_candidates() {
+        use std::io::ErrorKind::*;
+        for kind in [ConnectionRefused, ConnectionReset, ConnectionAborted] {
+            assert_eq!(tcp_probe_error(kind.into()), "connection_failed");
+        }
+        for kind in [TimedOut, InvalidInput, PermissionDenied, NotFound, Other] {
+            assert_ne!(tcp_probe_error(kind.into()), "connection_failed");
+        }
     }
 
     fn node(protocol: crate::domain::Protocol) -> ProxyNode {

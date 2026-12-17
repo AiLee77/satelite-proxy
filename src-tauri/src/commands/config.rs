@@ -790,7 +790,14 @@ pub fn delete_nodes(
     state: State<'_, AppState>,
     ids: Vec<String>,
     timeout_only: Option<bool>,
+    failure_only: Option<bool>,
 ) -> Result<usize, String> {
+    let reason = match (timeout_only.unwrap_or(false), failure_only.unwrap_or(false)) {
+        (true, true) => return Err("删除条件冲突".into()),
+        (true, false) => Some("timeout"),
+        (false, true) => Some("connection_failed"),
+        _ => None,
+    };
     let ids: std::collections::BTreeSet<String> =
         ids.into_iter().filter(|id| !id.trim().is_empty()).collect();
     if ids.is_empty() {
@@ -799,7 +806,7 @@ pub fn delete_nodes(
     let (deleted, enabled, no_enabled_nodes) = state
         .with_store_mut(|store| {
             for id in &ids {
-                store.validate_node_deletion(id, timeout_only.unwrap_or(false))?;
+                store.validate_probe_deletion(id, reason)?;
             }
             let enabled = store.enabled_nodes().iter().any(|n| ids.contains(&n.id));
             let mut deleted = 0;

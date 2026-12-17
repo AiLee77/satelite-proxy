@@ -1769,6 +1769,22 @@ button {
   padding-top: 0.7rem;
 }
 
+.core-options {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: .55rem;
+}
+.core-preferences .sidecar-card { max-width: none; padding: .7rem .9rem; gap: .4rem; }
+.core-preferences .via-proxy-row { margin-top: 0; padding-top: 0; border-top: 0; }
+.core-preferences .sidecar-body { padding-top: .4rem; gap: .35rem; }
+.core-options .multicore-grid { grid-template-columns: 1fr; row-gap: .3rem; }
+.core-options .multicore-row { flex-wrap: wrap; }
+.core-options .sys-proxy-desc, .core-preferences .field-hint { font-size: .73rem; }
+.core-options > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+.core-preferences .core-groups { display: block; }
+.core-groups summary { cursor: pointer; }
+.core-groups[open] summary, .core-groups .via-proxy-row { margin-bottom: .55rem; }
+
 .sidecar-warn {
   color: var(--warning);
 }
@@ -2118,13 +2134,30 @@ button {
   gap: 0.5rem;
 }
 
-.nodes-view-segs .nodes-timeout-action {
+.nodes-view-segs .nodes-delete-actions {
+  display: flex;
+  gap: .4rem;
+  width: max-content;
   position: absolute;
   right: calc(100% + .5rem);
   top: 50%;
   transform: translateY(-50%);
   white-space: nowrap;
   color: var(--danger);
+}
+
+.nodes-delete-actions .glass-btn {
+  color: var(--danger);
+  padding-inline: .55rem;
+}
+.nodes-delete-actions:has(> :nth-child(2)) .glass-btn { font-size: .75rem; padding-inline: .4rem; }
+
+.sub-menu-pop.node-context-menu {
+  position: fixed;
+  right: auto;
+  z-index: 1000;
+  max-height: calc(100vh - 8px);
+  overflow-y: auto;
 }
 
 .instrument.exit-summary .instrument-value,
@@ -9765,6 +9798,13 @@ li.virt-pad {
 .chain-card {
   padding: 0.6rem 0.85rem 0.5rem;
 }
+
+.chain-card-badges .glass-btn { padding: .28rem .6rem; font-size: .78rem; }
+.chain-card-badges .chain-card-usage { font-size: .72rem; white-space: nowrap; }
+.chain-pool-choice { display: flex; align-items: center; }
+.chain-pool-choice .chain-candidate-item { flex: 1; min-width: 0; }
+.chain-pool-members { padding-left: 1.25rem; }
+.chain-pool-members:empty::before { content: "—"; color: var(--muted); }
 
 .chain-card-head {
   display: flex;

@@ -25,6 +25,7 @@ import {
   appendClipboardNodes,
   deleteNode,
   deleteNodes,
+  getNodeShareUri,
   listDeletedNodes,
   setNodeCoreOverride,
   reorderNodes,
@@ -33,6 +34,7 @@ import { GlassButton } from "../components/GlassButton";
 import { GlassSwitch } from "../components/GlassSwitch";
 import { ErrorModal } from "../components/ErrorModal";
 import { EditNodeModal } from "../components/EditNodeModal";
+import { createPortal } from "react-dom";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { NodeShareModal } from "../components/NodeShareModal";
 import { RestoreDeletedNodesModal } from "../components/RestoreDeletedNodesModal";
@@ -47,7 +49,7 @@ import { useRulesetDragSort } from "../hooks/useRulesetDragSort";
 import { useVirtualRange } from "../hooks/useVirtualRange";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { filterCustomNodes, applyCustomLatency, sortNodes, type CustomLatencyMap } from "../customNodes";
-import { applyProbe, createLatencyResultBuffer, explicitTimeout } from "../latencyStream";
+import { applyProbe, createLatencyResultBuffer, explicitProbeFailure } from "../latencyStream";
 import type { AutoSelectMode, ProxyChain, ProxyNode, SortMode, ViewMode } from "../types";
 
 const VIRTUALIZE_AFTER = 200;
@@ -254,7 +256,17 @@ export function NodesPage() {
     () => localStorage.getItem("nodes.favoritesOnly") === "1",
   );
   // Node card ⋮ action menu: id of the node whose menu is open, or null.
+  const [contextPoint, setContextPoint] = useState({ x: 0, y: 0 });
   const [menuId, setMenuId] = useState<string | null>(null);
+  const contextNode = viewMode === "list" && menuId ? nodes.find(n => n.id === menuId) : null;
+  useLayoutEffect(() => {
+    if (!contextNode) return;
+    const menu = document.querySelector<HTMLElement>(".node-context-menu");
+    if (!menu) return;
+    const rect = menu.getBoundingClientRect();
+    menu.style.left = `${Math.max(4, Math.min(contextPoint.x, window.innerWidth - rect.width - 4))}px`;
+    menu.style.top = `${Math.max(4, Math.min(contextPoint.y, window.innerHeight - rect.height - 4))}px`;
+  }, [contextNode, contextPoint]);
   // Node-detail modal: the full node object (list payloads already carry
   // protocol parameters — see ListedNode's serde-flattened ProxyNode).
   const [detailNode, setDetailNode] = useState<ProxyNode | null>(null);
@@ -484,18 +496,20 @@ export function NodesPage() {
   // Toolbar ⋮ menu; batch-delete confirmation target (timed-out nodes, or
   // the nodes matching the current search — both permanent, same as ⋮ 删除).
   const [toolMenu, setToolMenu] = useState(false);
-  const [batchTarget, setBatchTarget] = useState<{ ids: string[]; kind: "timeout" | "search" } | null>(
+  const [batchTarget, setBatchTarget] = useState<{ ids: string[]; kind: "timeout" | "failure" | "search" } | null>(
     null,
   );
   // Timed-out = tested (latency_at set) with no value and not unsupported;
   // "searched" needs a query so the item never wipes every node by accident.
+  const failedIds = useMemo(() => nodes.filter(n => !isChainId(n.id) &&
+    explicitProbeFailure(n, "connection_failed")).map(n => n.id), [nodes]);
   const timedOutIds = useMemo(
     () =>
       nodes
         .filter(
           (n) =>
             !isChainId(n.id) &&
-            explicitTimeout(n),
+            explicitProbeFailure(n, "timeout"),
         )
         .map((n) => n.id),
     [nodes],
@@ -1166,9 +1180,9 @@ export function NodesPage() {
 
   /** Batch delete (toolbar ⋮): one call, the backend validates the whole
    *  list before changing anything. */
-  async function onDeleteBatch(ids: string[], timeoutOnly: boolean) {
+  async function onDeleteBatch(ids: string[], kind: "timeout" | "failure" | "search") {
     try {
-      const n = await deleteNodes(ids, timeoutOnly);
+      const n = await deleteNodes(ids, kind === "timeout", kind === "failure");
       await reload();
       setNotice(t("nodes.deleteBatchDone", { n }));
       window.setTimeout(() => setNotice(null), 2500);
@@ -1181,7 +1195,7 @@ export function NodesPage() {
    *  Favoriting has its own heart icon next to the menu trigger, so it's
    *  not duplicated here. Same visual pattern as the subscription card's
    *  action menu (.sub-menu / .sub-menu-pop in App.css). */
-  function renderNodeMenu(n: ProxyNode) {
+  function renderNodeMenu(n: ProxyNode, context = false) {
     const busy = testingIds.has(n.id);
     const open = menuId === n.id;
     return (
@@ -1191,7 +1205,7 @@ export function NodesPage() {
         onClick={(e) => e.stopPropagation()}
         onKeyDown={(e) => e.stopPropagation()}
       >
-        <button
+        {!context && <button
           type="button"
           className="sub-menu-trigger"
           aria-label={t("common.actions")}
@@ -1200,9 +1214,9 @@ export function NodesPage() {
           onClick={() => setMenuId((id) => (id === n.id ? null : n.id))}
         >
           ⋮
-        </button>
+        </button>}
         {open && (
-          <div className="sub-menu-pop" role="menu">
+          <div className={`sub-menu-pop${context ? " node-context-menu" : ""}`} role="menu">
             <button
               type="button"
               role="menuitem"
@@ -1227,7 +1241,7 @@ export function NodesPage() {
                 {t("nodes.ctxEdit")}
               </button>
             )}
-            {!customRuntime && (
+            {!customRuntime && !context && (
               <>
                 {/* The heading carries the hint: a disabled item gets no
                     hover events, so its own tooltip would never show. */}
@@ -1276,8 +1290,16 @@ export function NodesPage() {
                 setShareNode(n);
               }}
             >
-              {t("nodes.ctxShare")}
+              {t(context ? "nodes.ctxQr" : "nodes.ctxShare")}
             </button>
+            {context && <button type="button" role="menuitem" className="sub-menu-item" onClick={async () => {
+              setMenuId(null);
+              try {
+                await navigator.clipboard.writeText(await getNodeShareUri(n.id));
+                setNotice(t("common.copied"));
+                window.setTimeout(() => setNotice(null), 2000);
+              } catch (e) { setError(String(e)); }
+            }}>{t("nodes.ctxCopy")}</button>}
             {!customRuntime && (
               <button
                 type="button"
@@ -1465,6 +1487,11 @@ export function NodesPage() {
                     style={{
                       gridTemplateColumns: NODE_LIST_COLS,
                       cursor: customRuntime ? "default" : "pointer",
+                    }}
+                    onContextMenu={customRuntime || isChainId(n.id) ? undefined : e => {
+                      e.preventDefault();
+                      setContextPoint({ x: e.clientX, y: e.clientY });
+                      setMenuId(n.id);
                     }}
                     data-ruleset-id={dragSortable && !isChainId(n.id) ? n.id : undefined}
                     {...(() => {
@@ -1715,10 +1742,15 @@ export function NodesPage() {
 
           {/* Grouping + view segs glue together on one wrapped row. */}
           <div className="nodes-view-segs">
-            {!customRuntime && !testing && testingIds.size === 0 && timedOutIds.length > 0 && (
-              <GlassButton className="nodes-timeout-action" onClick={() => setBatchTarget({ ids: timedOutIds, kind: "timeout" })}>
-                {t("nodes.deleteTimedOut", { n: timedOutIds.length })}
-              </GlassButton>
+            {!customRuntime && !testing && testingIds.size === 0 && (timedOutIds.length > 0 || failedIds.length > 0) && (
+              <div className="nodes-delete-actions">
+                {timedOutIds.length > 0 && <GlassButton className="nodes-timeout-action" onClick={() => setBatchTarget({ ids: timedOutIds, kind: "timeout" })}>
+                  {t("nodes.deleteTimedOut", { n: timedOutIds.length })}
+                </GlassButton>}
+                {failedIds.length > 0 && <GlassButton className="nodes-failure-action" onClick={() => setBatchTarget({ ids: failedIds, kind: "failure" })}>
+                  {t("nodes.deleteFailures", { n: failedIds.length })}
+                </GlassButton>}
+              </div>
             )}
             <GlassSwitch
               checked={showFavoritesOnly}
@@ -1843,6 +1875,7 @@ export function NodesPage() {
         <ErrorModal message={error} onClose={() => setError(null)} />
       )}
 
+      {contextNode && createPortal(renderNodeMenu(contextNode, true), document.body)}
       {notice && (
         <div className="banner ok" role="status">
           {notice}
@@ -1987,7 +2020,9 @@ export function NodesPage() {
         <ConfirmModal
           title={t("nodes.deleteBatchTitle")}
           message={
-            batchTarget.kind === "timeout"
+            batchTarget.kind === "failure"
+              ? t("nodes.deleteFailuresConfirm", { n: batchTarget.ids.length })
+              : batchTarget.kind === "timeout"
               ? t("nodes.deleteTimedOutConfirm", { n: batchTarget.ids.length })
               : t("nodes.deleteSearchedConfirm", { n: batchTarget.ids.length, q: query.trim() })
           }
@@ -1997,7 +2032,7 @@ export function NodesPage() {
           onConfirm={() => {
             const ids = batchTarget.ids;
             setBatchTarget(null);
-            void onDeleteBatch(ids, batchTarget.kind === "timeout");
+            void onDeleteBatch(ids, batchTarget.kind);
           }}
         />
       )}

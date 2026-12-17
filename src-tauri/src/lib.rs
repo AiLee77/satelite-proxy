@@ -543,6 +543,7 @@ pub fn run() {
             commands::update_pool,
             commands::delete_pool,
             commands::list_chains,
+            commands::use_chain,
             commands::set_chain_enabled,
             commands::export_chain_mihomo_yaml,
             commands::list_chain_usage,

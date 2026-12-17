@@ -80,10 +80,14 @@ export function MihomoGroupsCard({ disabled }: { disabled?: boolean }) {
   }
 
   return (
-    <div className="card sidecar-card">
+    <details className="card sidecar-card core-groups">
+      <summary className="sys-proxy-title">
+        {t("mihomoGroups.title")} · {t(enabled ? "chain.on" : "chain.off")} · {t("mihomoGroups.summary", { n: view?.groups.length ?? 0 })}
+        {dirty && " *"}
+        {(error || view?.error) && " ⚠"}
+      </summary>
       <div className="via-proxy-row">
         <div>
-          <div className="sys-proxy-title">{t("mihomoGroups.title")}</div>
           <div className="sys-proxy-desc">{t("mihomoGroups.desc")}</div>
         </div>
         <GlassSwitchControl
@@ -151,6 +155,6 @@ export function MihomoGroupsCard({ disabled }: { disabled?: boolean }) {
         )}
         <div className="field-hint muted">{t("mihomoGroups.hint")}</div>
       </div>
-    </div>
+    </details>
   );
 }

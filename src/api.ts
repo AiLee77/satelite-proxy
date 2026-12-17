@@ -263,8 +263,8 @@ export function reorderNodes(ids: string[]) {
 }
 
 /** Hide several nodes at once; the batch is validated before any change. */
-export function deleteNodes(ids: string[], timeoutOnly = false) {
-  return invoke<number>("delete_nodes", { ids, timeoutOnly });
+export function deleteNodes(ids: string[], timeoutOnly = false, failureOnly = false) {
+  return invoke<number>("delete_nodes", { ids, timeoutOnly, failureOnly });
 }
 
 /** Nodes hidden by deleteNode, optionally limited to one subscription. */
@@ -552,6 +552,10 @@ export function updateSettings(payload: SettingsUpdatePayload) {
 /** Rotate the clash_api secret (user-triggered). Restarts a running core. */
 export function regenerateApiSecret() {
   return keepSettings(invoke<AppSettings>("regenerate_api_secret"));
+}
+
+export function useProxyChain(id: string) {
+  return invoke<[boolean, string[]]>("use_chain", { id });
 }
 
 export function setCurrentNode(nodeId: string) {

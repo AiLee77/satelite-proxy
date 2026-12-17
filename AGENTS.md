@@ -2,6 +2,8 @@
 
 ## v1.0.48 返修补充（下文同名旧说明以此为准）
 
+第三轮试用（§5.1、§5.2、§5.6、§5.8、§6.2、§6.3、§7）：`ChainPage` 卡片的检测、使用、启停为直接按钮，池候选可展开添加固定节点。`lib.rs` 注册 `commands/chain.rs::use_chain`（`src/api.ts::useProxyChain`），返回本次是否开启 Mix 和启用的订阅名。`state.rs::use_chain` 在副本上经 `AppStore::prepare_chain_sources` 校验，保留已启用来源，固定跳、指定池及订阅池补齐来源，关键词池为空才补匹配来源。来源变更时保存后按需排队重启，未变沿用原热切。节点列表右键菜单复用网格操作。`services/latency.rs` 仅直拨握手明确拒绝、重置或中止记 `connection_failed`，`delete_nodes(failure_only)` 重查整批结果与引用。`ConfigPage` 本地配置用逐行分享链接复用 `ShareQrModal`。内核设置 `.core-preferences` 双列布局，`MihomoGroupsCard` 默认折叠。
+
 - §1、§8 离线确认弹窗检查用 `node scripts/test-confirm-action.mjs`。`src/confirmAction.ts` 的调用方须等待结果，调用失败按取消处理。32 项核对结果与平台验证范围见 `docs/fork-delta-audit.md`。
 - §3、§5.2、§5.6、§7 测速写入走 `storage/store.rs::record_latency`。`StoredNode`、`ListedNode` 可选 `latency_error` 与 `src/latencyStream.ts` 同步。只有已测、无数值、已知方法且原因为 `timeout` 才参与超时批量删除。`delete_nodes` 在 `timeout_only` 时重新校验整批。真实测速优先于 Ping。Xray 生成配置的手动测速经 `services/xray_latency.rs` 临时进程，非 live 测试不启动真实内核。
 - §5.3、§5.4、§5.8、§6.2、§6.3 `ProxyChain.enabled` 缺省 true。`commands/chain.rs` 注册的 `set_chain_enabled` 和 `export_chain_mihomo_yaml` 由 `src/api.ts` 封装。停用当前链通过 `settings.before_chain_node` 优先恢复原普通节点，无候选则拒绝。停用链不生成、不列为虚拟节点。`ChainPage` 在订阅选择和链编辑时读取所有普通来源，指定节点及关键词预览仍用活动列表。整选订阅是动态池，勾选部分节点保存固定成员。仅固定节点链支持 YAML 导出。
