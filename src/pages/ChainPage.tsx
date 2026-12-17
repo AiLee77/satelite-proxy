@@ -1569,7 +1569,7 @@ function ChainEditorModal({
   );
 }
 
-export function ChainPage({ embedded = false }: { embedded?: boolean }) {
+export function ChainPage() {
   const { t } = useI18n();
   const [pools, setPools] = useState<NodePool[]>([]);
   const [chains, setChains] = useState<ProxyChain[]>([]);
@@ -1636,10 +1636,11 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
     try {
       if (action === "toggle") await setChainEnabled(c.id, c.enabled === false);
       else if (action === "use") {
-        const [mix, names] = await useProxyChain(c.id);
+        const [mix, names, disabled = []] = await useProxyChain(c.id);
         await reload();
         setNotice([t("chain.selected", { name: c.name }), mix && t("chain.autoMix"),
-          names.length && t("chain.autoSources", { names: names.join(", ") })].filter(Boolean).join(" · "));
+          names.length && t("chain.autoSources", { names: names.join(", ") }),
+          disabled.length && t("chain.disabledSources", { names: disabled.join(", ") })].filter(Boolean).join(" · "));
         return;
       } else if (action === "copy") {
         let index = 2;
@@ -1707,15 +1708,13 @@ export function ChainPage({ embedded = false }: { embedded?: boolean }) {
   }
 
   return (
-    <div className={embedded ? "settings-embed chain-embed" : "page chain-page"}>
-      {!embedded && (
+    <div className="page chain-page">
         <header className="page-header">
           <div>
             <h1>{t("chain.title")}</h1>
             <p className="page-desc">{t("chain.desc")}</p>
           </div>
         </header>
-      )}
 
       {notice && <div className="banner ok" role="status">{notice}</div>}
       <section className="chain-section">

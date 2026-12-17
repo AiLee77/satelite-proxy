@@ -30,6 +30,7 @@ impl TrafficBytes {
     }
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClassifiedTotals {
     pub proxy: TrafficBytes,
@@ -130,6 +131,7 @@ impl TrafficAccounting {
 
     /// Exact per-outbound counters (generated Xray config). All unknown tags
     /// remain separate; companion cores are not added a second time.
+    #[cfg(test)]
     pub fn apply_outbound(
         &mut self,
         totals: &TrafficTotals,

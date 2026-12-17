@@ -2,6 +2,8 @@
 
 ## v1.0.48 返修补充（下文同名旧说明以此为准）
 
+第四轮（§5.1、§5.2、§5.6、§5.8、§6.2、§6.3、§7）。`AppStore.before_chain_sources` 是可缺省的原 Mix 与启用订阅 ID 快照，首次改变来源时保存，切链不覆盖。`prepare_chain_sources` 仅保留跳点来源，`use_chain` 返回 Mix 开启标志、开启和关闭的订阅名。停用、退出链和失效回落经 `restore_chain_sources`，优先选恢复范围内的指定普通节点，其次 `before_chain_node`。`measure_chain_latency`（`commands/chain.rs`、`lib.rs`、`api.ts::measureChainLatency`）仅对当前链末跳出站按诊断方式测一次，首页两处共用，不加轮询。首页只读活动内核版本。失败删除以 `latencyStream.ts::failureKind` 和 `storage/store.rs::validate_probe_deletion` 为准，含已测无值且原因不明的结果，排除超时、不支持、配置与 TLS 错误，后端仍复查整批引用。前端深链仅通过 `ImportIntentContext` 监听 Rust 插件事件。
+
 第三轮试用（§5.1、§5.2、§5.6、§5.8、§6.2、§6.3、§7）：`ChainPage` 卡片的检测、使用、启停为直接按钮，池候选可展开添加固定节点。`lib.rs` 注册 `commands/chain.rs::use_chain`（`src/api.ts::useProxyChain`），返回本次是否开启 Mix 和启用的订阅名。`state.rs::use_chain` 在副本上经 `AppStore::prepare_chain_sources` 校验，保留已启用来源，固定跳、指定池及订阅池补齐来源，关键词池为空才补匹配来源。来源变更时保存后按需排队重启，未变沿用原热切。节点列表右键菜单复用网格操作。`services/latency.rs` 仅直拨握手明确拒绝、重置或中止记 `connection_failed`，`delete_nodes(failure_only)` 重查整批结果与引用。`ConfigPage` 本地配置用逐行分享链接复用 `ShareQrModal`。内核设置 `.core-preferences` 双列布局，`MihomoGroupsCard` 默认折叠。
 
 - §1、§8 离线确认弹窗检查用 `node scripts/test-confirm-action.mjs`。`src/confirmAction.ts` 的调用方须等待结果，调用失败按取消处理。32 项核对结果与平台验证范围见 `docs/fork-delta-audit.md`。

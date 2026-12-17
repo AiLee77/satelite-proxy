@@ -41,7 +41,19 @@ pub async fn measure(
         }
         Ok(_) => {}
         Err(error) if error.is_timeout() => return Err("timeout".into()),
-        Err(error) => return Err(format!("probe failed: {error}")),
+        Err(error) => {
+            // reqwest's Display often hides the certificate error behind
+            // "error sending request". Keep only the category, never URLs.
+            let mut cause = std::error::Error::source(&error);
+            while let Some(e) = cause {
+                let message = e.to_string().to_lowercase();
+                if ["certificate", "tls", "ssl", "x509"].iter().any(|s| message.contains(s)) {
+                    return Err("tls".into());
+                }
+                cause = e.source();
+            }
+            return Err(if error.is_builder() { "config" } else { "probe failed" }.into());
+        }
     }
     let second = Instant::now();
     // One budget for both requests: the warm one gets what is left of it.

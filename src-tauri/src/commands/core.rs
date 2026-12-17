@@ -343,6 +343,9 @@ pub async fn set_core_type(
                 // with the restart below). Protocol pins are kept, so
                 // switching back only needs the switch re-flipped.
                 store.settings.enforce_multi_core_scope();
+                if store.has_chain_sources() && parsed != crate::core::CoreKind::SingBox {
+                    store.restore_chain_sources(None);
+                }
                 Ok(store.settings.clone())
             })
             .map_err(|e| e.to_string())?;

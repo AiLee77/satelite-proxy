@@ -24,6 +24,7 @@ import {
   startProxy,
   smartSwitchNow,
   stopProxy,
+  measureChainLatency,
   testNodesLatency,
   updateSettings,
 } from "../api";
@@ -266,6 +267,8 @@ export function DashboardPage({
   const smartGenRef = useRef(0);
   const [modeBusy, setModeBusy] = useState(false);
   const [latencyProbing, setLatencyProbing] = useState(false);
+  const [chainDelay, setChainDelay] = useState<{ id: string; ms: number | null } | null>(null);
+  const delayVersion = useRef(0);
   /** Exit-IP half of the network-probe card. A monotonically increasing
    *  version stamps each probe so a slow stale answer can never overwrite
    *  a newer one (races auto + click triggers). */
@@ -335,9 +338,10 @@ function coreDisplayName(kind: string | null | undefined): string {
       const detailP = Promise.all([
         listSubscriptions(),
         listAllNodes(),
-        getCoreInfo("singbox").catch(() => null),
-        getCoreInfo("xray").catch(() => null),
-        getCoreInfo("mihomo").catch(() => null),
+        statusP.then(([settings, status]) => {
+          const kind = status?.core_type ?? settings.core_type;
+          return getCoreInfo(kind === "xray" || kind === "mihomo" ? kind : "singbox").catch(() => null);
+        }),
         getLanIp().catch(() => null),
       ]);
 
@@ -353,8 +357,7 @@ function coreDisplayName(kind: string | null | undefined): string {
       pushSpark(status);
       setStatusReady(true);
 
-      const [subList, nodeList, coreSingbox, coreXray, coreMihomo, lan] =
-        await detailP;
+      const [subList, nodeList, core, lan] = await detailP;
       setSubs(subList);
       setLanIp(lan ?? null);
       setNodes(nodeList);
@@ -367,20 +370,9 @@ function coreDisplayName(kind: string | null | undefined): string {
             ? chains.find((c) => c.id === chainIdOf(settings.current_node_id as string)) ?? null
             : null,
         );
-      const cur =
-        nodeList.find((n) => n.id === settings.current_node_id) ??
-        nodeList[0] ??
-        null;
+      const cur = isChainId(settings.current_node_id) ? null :
+        nodeList.find((n) => n.id === settings.current_node_id) ?? nodeList[0] ?? null;
       setCurrentNode(cur);
-      // Version card shows the ACTIVE core's name + version (core_type reports
-      // the actually running kind; while stopped it falls back to the setting).
-      const activeKind = status?.core_type ?? settings.core_type ?? "singbox";
-      const core =
-        activeKind === "xray"
-          ? coreXray
-          : activeKind === "mihomo"
-            ? coreMihomo
-            : coreSingbox;
       if (core?.installed) {
         const ver = (core.version ?? "ok").replace(/^v/, "");
         setCoreVersion(`${core.name} ${ver}`.trim());
@@ -475,21 +467,22 @@ function coreDisplayName(kind: string | null | undefined): string {
         if (
           !busy &&
           !customRuntime &&
-          nid !== currentNodeId &&
-          nid !== currentNode?.id
+          nid !== currentNodeId
         ) {
           setCurrentNodeId(nid);
           // A chain pick names no node: follow the chain instead.
+          setCurrentChain(null);
           if (isChainId(nid)) {
+            setCurrentNode(null);
             const wanted = chainIdOf(nid);
-            listChains()
-              .then((cs) => setCurrentChain(cs.find((c) => c.id === wanted) ?? null))
-              .catch(() => undefined);
+            listChains().then(cs => {
+              if (peekProxyStatus()?.current_node_id === nid) setCurrentChain(cs.find(c => c.id === wanted) ?? null);
+            }).catch(() => undefined);
           } else {
-            setCurrentChain(null);
+            const node = nodes.find(n => n.id === nid);
+            if (node) setCurrentNode(node);
+            else if (nid) void reload();
           }
-          const node = nodes.find((n) => n.id === nid);
-          if (node) setCurrentNode(node);
         }
       })
       .catch(() => undefined);
@@ -511,7 +504,10 @@ function coreDisplayName(kind: string | null | undefined): string {
       setLookupFailed(false);
       setExitIpProbing(false);
     }
-    if (proxy?.running) void onProbeLatency();
+    ++delayVersion.current;
+    setChainDelay(null);
+    setLatencyProbing(false);
+    if (proxy?.running) void onProbeLatency(true);
   }, [autoProbeKey, statusReady]);
 
   // Live latency for the current node: every accepted probe write (manual
@@ -811,8 +807,23 @@ function coreDisplayName(kind: string | null | undefined): string {
     setResult(null);
   }
 
-  async function onProbeLatency() {
-    if (!currentNode || latencyProbing || currentChain) return;
+  async function onProbeLatency(edge = false) {
+    if (!edge && latencyProbing) return;
+    const version = ++delayVersion.current;
+    if (currentNodeId && isChainId(currentNodeId)) {
+      if (!proxy?.running) return;
+      setLatencyProbing(true);
+      try {
+        const ms = await measureChainLatency(chainIdOf(currentNodeId));
+        if (delayVersion.current === version) setChainDelay({ id: currentNodeId, ms });
+      } catch {
+        if (delayVersion.current === version) setChainDelay({ id: currentNodeId, ms: null });
+      } finally {
+        if (delayVersion.current === version) setLatencyProbing(false);
+      }
+      return;
+    }
+    if (!currentNode || (currentNodeId && currentNode.id !== currentNodeId)) return;
     setLatencyProbing(true);
     setError(null);
     try {
@@ -820,13 +831,13 @@ function coreDisplayName(kind: string | null | undefined): string {
       const r = batch.results.find((r) => r.id === currentNode.id);
       if (r) {
         setCurrentNode((n) =>
-          n ? { ...n, latency_ms: r.latency_ms ?? null } : n,
+          n?.id === r.id ? { ...n, latency_ms: r.latency_ms ?? null } : n,
         );
       }
     } catch (e) {
-      setError(typeof e === "string" ? e : String(e));
+      if (delayVersion.current === version) setError(typeof e === "string" ? e : String(e));
     } finally {
-      setLatencyProbing(false);
+      if (delayVersion.current === version) setLatencyProbing(false);
     }
   }
 
@@ -943,12 +954,16 @@ function coreDisplayName(kind: string | null | undefined): string {
           ? t("dashboard.errorTitle")
           : t("dashboard.disconnected");
 
+  const chainSelected = isChainId(currentNodeId) && !customRuntime;
+  const chainResult = chainDelay?.id === currentNodeId ? chainDelay : null;
+  const chainLatencyText = !running ? "—" : latencyProbing || !chainResult
+    ? t("nodes.testingAria") : chainResult.ms == null ? t("nodes.probeFailed") : fmtLatency(chainResult.ms);
   const heroSub = !detailsReady && running
     ? null
     : customRuntime
       ? t("config.customReadonly")
-      : running && currentChain
-        ? t("dashboard.chainSub")
+      : running && chainSelected
+        ? `${t("dashboard.chainSub")} · ${chainLatencyText}`
         : running
           ? [currentNode?.protocol?.toUpperCase(), fmtLatency(currentNode?.latency_ms)]
               .filter(Boolean)
@@ -1115,7 +1130,7 @@ function coreDisplayName(kind: string | null | undefined): string {
           ? "warn"
           : "ok";
 
-  const currentLatency = currentNode?.latency_ms;
+  const currentLatency = chainSelected ? chainResult?.ms : currentNode?.latency_ms;
   /** Core failure while stopped — surfaced as a modal unless dismissed. */
   const coreErrorText = proxy?.error && !running ? proxy.error : null;
 
@@ -1727,7 +1742,7 @@ function coreDisplayName(kind: string | null | undefined): string {
           <div
             className={`instrument-value readout mono ${latencyClass(currentLatency)}`}
           >
-            {latencyProbing ? (
+            {chainSelected ? chainLatencyText : latencyProbing ? (
               <span className="lat-spinner" aria-label={t("dashboard.probeNetworkRunning")} />
             ) : (
               fmtLatency(currentLatency)

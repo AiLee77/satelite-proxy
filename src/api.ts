@@ -554,8 +554,12 @@ export function regenerateApiSecret() {
   return keepSettings(invoke<AppSettings>("regenerate_api_secret"));
 }
 
+export function measureChainLatency(chainId: string) {
+  return invoke<number>("measure_chain_latency", { chainId });
+}
+
 export function useProxyChain(id: string) {
-  return invoke<[boolean, string[]]>("use_chain", { id });
+  return invoke<[boolean, string[], string[]]>("use_chain", { id });
 }
 
 export function setCurrentNode(nodeId: string) {

@@ -58,7 +58,6 @@ type SettingsTab =
   | "app"
   | "ports"
   | "rules"
-  | "chain"
   | "multiCore"
   | "dns"
   | "hosts"
@@ -66,7 +65,6 @@ type SettingsTab =
 
 const CUSTOM_BLOCKED_TABS = new Set([
   "rules",
-  "chain",
   "multiCore",
   "dns",
   "hosts",
@@ -1120,7 +1118,6 @@ export function SettingsPage() {
           customRuntime
             ? {
                 rules: t("config.customDisabled"),
-                chain: t("config.customDisabled"),
                 multiCore: t("config.customDisabled"),
                 dns: t("config.customDisabled"),
                 hosts: t("config.customDisabled"),
@@ -1132,7 +1129,6 @@ export function SettingsPage() {
 
       {error &&
         visibleTab !== "rules" &&
-        visibleTab !== "chain" &&
         visibleTab !== "multiCore" &&
         visibleTab !== "dns" &&
         visibleTab !== "hosts" && (
@@ -1149,7 +1145,6 @@ export function SettingsPage() {
               : ""
         }${
           visibleTab === "rules" ||
-          visibleTab === "chain" ||
           visibleTab === "multiCore" ||
           visibleTab === "dns"
             ? " settings-scroll-embed"

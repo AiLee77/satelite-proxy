@@ -49,7 +49,7 @@ import { useRulesetDragSort } from "../hooks/useRulesetDragSort";
 import { useVirtualRange } from "../hooks/useVirtualRange";
 import { useVisibleInterval } from "../hooks/useVisibleInterval";
 import { filterCustomNodes, applyCustomLatency, sortNodes, type CustomLatencyMap } from "../customNodes";
-import { applyProbe, createLatencyResultBuffer, explicitProbeFailure } from "../latencyStream";
+import { applyProbe, createLatencyResultBuffer, explicitTimeout, failureKind } from "../latencyStream";
 import type { AutoSelectMode, ProxyChain, ProxyNode, SortMode, ViewMode } from "../types";
 
 const VIRTUALIZE_AFTER = 200;
@@ -496,20 +496,29 @@ export function NodesPage() {
   // Toolbar ⋮ menu; batch-delete confirmation target (timed-out nodes, or
   // the nodes matching the current search — both permanent, same as ⋮ 删除).
   const [toolMenu, setToolMenu] = useState(false);
-  const [batchTarget, setBatchTarget] = useState<{ ids: string[]; kind: "timeout" | "failure" | "search" } | null>(
+  const [batchTarget, setBatchTarget] = useState<{ ids: string[]; kind: "timeout" | "failure" | "search"; unknown?: number } | null>(
     null,
   );
-  // Timed-out = tested (latency_at set) with no value and not unsupported;
+  // Failed and timed-out probes are separate bulk actions.
   // "searched" needs a query so the item never wipes every node by accident.
-  const failedIds = useMemo(() => nodes.filter(n => !isChainId(n.id) &&
-    explicitProbeFailure(n, "connection_failed")).map(n => n.id), [nodes]);
+  const { failedIds, unknownCount } = useMemo(() => {
+    const failedIds: string[] = [];
+    let unknownCount = 0;
+    for (const node of nodes) {
+      if (isChainId(node.id) || (!node.latency_method && unsupportedIds.has(node.id))) continue;
+      const kind = failureKind(node);
+      if (kind) failedIds.push(node.id);
+      if (kind === "unknown") unknownCount++;
+    }
+    return { failedIds, unknownCount };
+  }, [nodes, unsupportedIds]);
   const timedOutIds = useMemo(
     () =>
       nodes
         .filter(
           (n) =>
             !isChainId(n.id) &&
-            explicitProbeFailure(n, "timeout"),
+            explicitTimeout(n),
         )
         .map((n) => n.id),
     [nodes],
@@ -846,8 +855,9 @@ export function NodesPage() {
     setError(null);
     try {
       const leavingKernel = autoSelect === "kernel";
-      await setCurrentNode(id);
-      setCurrentId(id);
+      const selected = await setCurrentNode(id);
+      setCurrentId(selected?.current_node_id ?? id);
+      if (isChainId(id) || isChainId(currentId)) await reload();
       setAutoSelect("off");
       // Running: Clash API hot-switch — UI selection is enough feedback.
       // Stopped: write active.json so next start uses the new node.
@@ -1747,7 +1757,7 @@ export function NodesPage() {
                 {timedOutIds.length > 0 && <GlassButton className="nodes-timeout-action" onClick={() => setBatchTarget({ ids: timedOutIds, kind: "timeout" })}>
                   {t("nodes.deleteTimedOut", { n: timedOutIds.length })}
                 </GlassButton>}
-                {failedIds.length > 0 && <GlassButton className="nodes-failure-action" onClick={() => setBatchTarget({ ids: failedIds, kind: "failure" })}>
+                {failedIds.length > 0 && <GlassButton className="nodes-failure-action" onClick={() => setBatchTarget({ ids: failedIds, kind: "failure", unknown: unknownCount })}>
                   {t("nodes.deleteFailures", { n: failedIds.length })}
                 </GlassButton>}
               </div>
@@ -2021,7 +2031,7 @@ export function NodesPage() {
           title={t("nodes.deleteBatchTitle")}
           message={
             batchTarget.kind === "failure"
-              ? t("nodes.deleteFailuresConfirm", { n: batchTarget.ids.length })
+              ? t("nodes.deleteFailuresConfirm", { n: batchTarget.ids.length, unknown: batchTarget.unknown ?? 0 })
               : batchTarget.kind === "timeout"
               ? t("nodes.deleteTimedOutConfirm", { n: batchTarget.ids.length })
               : t("nodes.deleteSearchedConfirm", { n: batchTarget.ids.length, q: query.trim() })

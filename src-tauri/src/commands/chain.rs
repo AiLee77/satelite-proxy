@@ -89,10 +89,10 @@ pub fn export_chain_mihomo_yaml(state: State<'_, AppState>, id: String) -> Resul
 }
 
 #[tauri::command(async)]
-pub fn use_chain(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(bool, Vec<String>), String> {
-    let (mix, names, restart) = state.use_chain(&id).map_err(|e| e.to_string())?;
+pub fn use_chain(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(bool, Vec<String>, Vec<String>), String> {
+    let (mix, names, disabled, restart) = state.use_chain(&id).map_err(|e| e.to_string())?;
     if restart { apply_running(&app); }
-    Ok((mix, names))
+    Ok((mix, names, disabled))
 }
 
 #[tauri::command(async)]
@@ -146,6 +146,19 @@ pub fn delete_chain(app: AppHandle, state: State<'_, AppState>, id: String) -> R
         .map_err(|e| e.to_string())?;
     apply_running(&app);
     Ok(())
+}
+
+/// Dashboard only needs the final prefix, without solo probes or exit lookups.
+#[tauri::command(async)]
+pub fn measure_chain_latency(state: State<'_, AppState>, chain_id: String) -> Result<u32, String> {
+    let (tag, url) = state.with_store(|store| {
+        let chain = store.chains.iter().find(|c| c.id == chain_id && c.enabled && c.hops.len() >= 2)
+            .filter(|_| store.chain_in_use(&chain_id))
+            .ok_or_else(|| crate::error::AppError::Config("当前代理链已切换或停用".into()))?;
+        Ok((crate::config::chain_hop_outbound_tag(chain, chain.hops.len() - 1), store.settings.probe_url.clone()))
+    }).map_err(|e| e.to_string())?;
+    let api = state.lock_runtime().clash_api_clone().ok_or_else(|| "内核尚未就绪，请稍后重试".to_string())?;
+    api.delay(&tag, &url, 6000).map_err(|e| e.to_string())
 }
 
 /// Probe every hop of one chain through the live Clash delay API — solo

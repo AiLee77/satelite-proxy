@@ -2499,6 +2499,7 @@ fn template_groups(store: &AppStore) -> Option<Vec<crate::config::mihomo_groups:
     }
 }
 
+#[cfg(test)]
 pub(crate) fn build_options(store: &AppStore, api_secret: String) -> BuildOptions {
     build_options_on_ports(store, api_secret, None)
 }

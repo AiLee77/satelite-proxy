@@ -166,7 +166,12 @@ fn probe_one(
             Err(ureq::Error::Transport(e)) if std::error::Error::source(&e)
                 .and_then(|source| source.downcast_ref::<std::io::Error>())
                 .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut) => Err("timeout".into()),
-            Err(ureq::Error::Transport(_)) => Err("connection".into()),
+            Err(ureq::Error::Transport(e)) => {
+                let message = e.to_string().to_lowercase();
+                if ["tls", "ssl", "certificate", "x509"].iter().any(|s| message.contains(s)) {
+                    Err("tls".into())
+                } else { Err("connection".into()) }
+            }
             _ => Err("http".into()),
         }
     };

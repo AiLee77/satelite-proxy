@@ -499,6 +499,11 @@ pub async fn set_current_node(app: AppHandle, node_id: String) -> Result<AppSett
         let state = worker_app
             .try_state::<AppState>()
             .ok_or_else(|| "app state unavailable".to_string())?;
+        if let Some(id) = node_id.strip_prefix(crate::config::CHAIN_SELECTION_PREFIX) {
+            let (_, _, _, restart) = state.use_chain(id).map_err(|e| e.to_string())?;
+            if restart { crate::rule_apply::request_restart(worker_app.clone(), Vec::new()); }
+            return state.with_store(|s| Ok(s.settings.clone())).map_err(|e| e.to_string());
+        }
         let (settings, restart_needed, _) = state
             .select_current_node_serialized(&node_id, true, true)
             .map_err(|e| e.to_string())?;

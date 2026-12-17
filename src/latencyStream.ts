@@ -2,9 +2,21 @@ import type { LatencyResult, ProxyNode } from "./types";
 
 const realMethods = new Set(["clash_api", "xray_http", "singbox_http", "mihomo_http"]);
 
-export function explicitProbeFailure(n: ProxyNode, reason: "timeout" | "connection_failed") {
-  return n.latency_at != null && n.latency_ms == null && n.latency_error === reason &&
+export function explicitTimeout(n: ProxyNode) {
+  return n.latency_at != null && n.latency_ms == null && n.latency_error === "timeout" &&
     (n.latency_method === "tcp" || realMethods.has(n.latency_method ?? ""));
+}
+
+// Match storage/store.rs::excluded_probe_error, including legacy records
+// whose only failure evidence is a completed test without a latency value.
+const excluded = ["unsupported", "not supported", "not support", "不支持", "不受 xray 支持", "config", "配置", "tls", "ssl", "certificate", "cert_", "x509", "证书", "invalid url", "invalid input", "invalid port", "invalid address", "测速网址", "测速进程", "测速入口", "测速端口", "本机测速", "core not running", "probe client:", "probe proxy:", "lane refused", "join error:", "join:", "missing probe result"];
+
+export function failureKind(n: ProxyNode) {
+  if (n.latency_at == null || n.latency_ms != null) return null;
+  if (n.latency_method && n.latency_method !== "tcp" && !realMethods.has(n.latency_method)) return null;
+  const error = (n.latency_error ?? "").trim().toLowerCase();
+  if (error === "timeout" || excluded.some(s => error.includes(s))) return null;
+  return ["connection_failed", "connection", "http"].includes(error) ? "known" : "unknown";
 }
 
 export function applyProbe(n: ProxyNode, r: LatencyResult): ProxyNode {

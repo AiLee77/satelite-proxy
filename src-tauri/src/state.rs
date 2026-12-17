@@ -903,30 +903,30 @@ impl AppState {
             .map(|n| n.name.clone())
     }
 
-    pub fn use_chain(&self, id: &str) -> AppResult<(bool, Vec<String>, bool)> {
+    pub fn use_chain(&self, id: &str) -> AppResult<(bool, Vec<String>, Vec<String>, bool)> {
         let running = self.is_core_running();
         let guard = self.begin_core_transition()?;
         let selection = format!("chain:{id}");
-        let (mix, names) = {
+        let (mix, names, disabled) = {
             let _persistence = self.lock_store_persistence();
             let mut store = self.lock_store();
             let mut next = store.clone();
-            let names = next.prepare_chain_sources(id)?;
+            let (names, disabled) = next.prepare_chain_sources(id)?;
             let mix = !store.settings.mix_mode && next.settings.mix_mode;
-            if mix || !names.is_empty() {
+            if mix || !names.is_empty() || !disabled.is_empty() {
                 if let Some(old) = store.settings.current_node_id.as_ref().filter(|n| !n.starts_with("chain:")) {
                     next.settings.before_chain_node = Some(old.clone());
                 }
                 apply_selected_node(&mut next.settings, selection, true);
                 next.save(&self.store_path)?;
                 *store = next;
-                return Ok((mix, names, running));
+                return Ok((mix, names, disabled, running));
             }
-            (mix, names)
+            (mix, names, disabled)
         };
         drop(guard);
         let (_, restart, _) = self.select_current_node_serialized(&selection, true, true)?;
-        Ok((mix, names, restart))
+        Ok((mix, names, disabled, restart))
     }
 
     pub fn toggle_chain(&self, id: &str, enabled: bool) -> AppResult<()> {
@@ -1520,6 +1520,24 @@ impl AppState {
             );
             kind
         };
+        if manual && !node_id.starts_with(crate::config::CHAIN_SELECTION_PREFIX)
+            && self.with_store(|s| Ok(s.has_chain_sources()))? {
+            // The running selector still contains the chain-only profiles.
+            // Commit the restored selection before rebuilding that selector.
+            let _persistence = self.lock_store_persistence();
+            let mut store = self.lock_store();
+            if store.settings.runtime_source().is_custom() || store.find_node(node_id).is_none() {
+                return Err(crate::error::AppError::Config("该节点已失效，请刷新节点列表".into()));
+            }
+            let mut next = store.clone();
+            next.restore_chain_sources(Some(node_id));
+            let pick = next.settings.current_node_id.clone().ok_or_else(||
+                crate::error::AppError::Config("原订阅没有可恢复的普通节点，请检查订阅".into()))?;
+            apply_selected_node(&mut next.settings, pick, true);
+            next.save(&self.store_path)?;
+            *store = next;
+            return Ok((store.settings.clone(), core_running, false));
+        }
         let (tag, should_close, kernel_auto) = self.with_store(|store| {
             if store.settings.runtime_source().is_custom() {
                 return Err(crate::error::AppError::Core(

@@ -219,8 +219,9 @@ export function SimpleServersPage() {
     setError(null);
     try {
       const leavingKernel = autoSelect === "kernel";
-      await setCurrentNode(id);
-      setCurrentId(id);
+      const selected = await setCurrentNode(id);
+      setCurrentId(selected.current_node_id ?? id);
+      if (currentId?.startsWith("chain:")) await reload(false);
       setAutoSelect("off");
       if (leavingKernel) {
         // urltest → selector rebuild: when running, hold the busy state until
