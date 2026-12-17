@@ -7,5 +7,5 @@ export function ChainRefBadge({ count, nodeId }: { count?: number; nodeId?: stri
   const { t } = useI18n();
   const refs = useContext(ChainRefs);
   const n = count ?? (nodeId && refs[nodeId]?.length);
-  return n ? <span className="pill chain-ref" title={t("chain.usedByChains", { n })}>{t("chain.refs", { n })}</span> : null;
+  return n ? <span className="chain-ref chain-row-meta chain-card-usage" title={t("chain.usedByChains", { n })}>{t("chain.refs", { n })}</span> : null;
 }

@@ -647,10 +647,6 @@ export function previewSingboxConfig() {
   return invoke<GenerateConfigResult>("preview_singbox_config");
 }
 
-export function getActiveConfigPath() {
-  return invoke<string | null>("get_active_config_path");
-}
-
 /** Local only — no network. Use for first paint. `kind` defaults to singbox. */
 export function getCoreInfo(kind?: CoreKind | null) {
   return invoke<CoreInfo>("get_core_info", { kind: kind ?? null });
@@ -709,16 +705,6 @@ export function downloadCore(kind?: CoreKind | null, tag?: string | null) {
  *  Restarts a running core of that kind. */
 export function resetCoreToBundled(kind?: CoreKind | null) {
   return invoke<void>("reset_core_to_bundled", { kind: kind ?? null });
-}
-
-export function fetchCoreLatest(kind?: CoreKind | null) {
-  return invoke<{
-    version: string;
-    asset_name: string;
-    download_url: string;
-    size: number;
-    platform: string;
-  }>("fetch_core_latest", { kind: kind ?? null });
 }
 
 /** Switch the active core (singbox | xray | mihomo). Restarts a running core. */
@@ -821,17 +807,6 @@ export function restartProxy() {
   return keepProxy(trackCoreBusy(invoke<ProxyStatus>("restart_proxy"), 700));
 }
 
-export function setSystemProxy(enabled: boolean) {
-  return keepProxy(invoke<ProxyStatus>("set_system_proxy", { enabled }));
-}
-
-/** Toggle TUN; restarts core when running so config applies. */
-export function setTunEnabled(enabled: boolean) {
-  return keepProxy(
-    trackCoreBusy(invoke<ProxyStatus>("set_tun_enabled", { enabled })),
-  );
-}
-
 /** Traffic capture mode: off | system | tun (mutually exclusive). */
 export function setCaptureMode(mode: "off" | "system" | "tun") {
   return keepProxy(
@@ -854,11 +829,6 @@ export function updateDnsSettings(settings: DnsSettings, apply = true) {
   return invoke<DnsSettings>("update_dns_settings", { settings, apply });
 }
 
-/** Reset DNS servers or rules to factory defaults (`"servers"` | `"rules"`). */
-export function resetDnsDefaults(section: "servers" | "rules", apply = true) {
-  return invoke<DnsSettings>("reset_dns_defaults", { section, apply });
-}
-
 /**
  * DNS-path diagnosis through the running core: live `/dns/query` resolution
  * (sing-box/mihomo) plus a local replay of the generated config's decision
@@ -879,10 +849,6 @@ export function listRuleSets() {
 
 export function getRuleSet(id: string) {
   return invoke<RuleSet>("get_rule_set", { id });
-}
-
-export function setActiveRuleSet(id: string) {
-  return invoke<void>("set_active_rule_set", { id });
 }
 
 export function setRuleSetEnabled(id: string, enabled: boolean) {
@@ -1000,10 +966,6 @@ export function resetRuleSet(id: string) {
 /** Reset the three bundled remote rule sets (geosite-cn / geoip-cn / geolocation-!cn). */
 export function resetBuiltinRuleSet() {
   return invoke<RuleSet>("reset_builtin_rule_set");
-}
-
-export function listRules(setId?: string | null) {
-  return invoke<Rule[]>("list_rules", { setId: setId ?? null });
 }
 
 export function saveRule(input: {
@@ -1146,10 +1108,6 @@ export function checkIpMetadata(ip: string) {
 /** Close every active connection through the core (sing-box / mihomo). */
 export function closeAllConnections() {
   return invoke<void>("close_all_connections");
-}
-
-export function listConnections() {
-  return invoke<ConnectionView[]>("list_connections");
 }
 
 export function listConnectionChanges(

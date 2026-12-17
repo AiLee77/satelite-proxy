@@ -178,3 +178,35 @@ pub(super) fn switch(api: &ClashApi, p: &Plan, tag: &str) -> Result<(), String> 
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod cooldown_tests {
+    use super::*;
+
+    #[test]
+    fn missing_corrupt_legacy_and_expired_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "satelite-cooldowns-{}-{}",
+            std::process::id(),
+            epoch()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let state = AppState::load(dir.clone(), None).unwrap();
+        let path = state.store_path.with_file_name("chain-cooldowns.json");
+        assert!(Engine::load(&state).history.is_empty());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for invalid in ["{", r#"{"node":123}"#, "[]"] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(Engine::load(&state).history.is_empty());
+        }
+        let until = epoch() + 3600;
+        let data = serde_json::json!({"chain":{"expired":1,"valid":until}});
+        std::fs::write(&path, data.to_string()).unwrap();
+        let loaded = Engine::load(&state);
+        assert_eq!(loaded.history["chain"].cool.len(), 1);
+        let saved: Cooldowns = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["chain"], HashMap::from([("valid".into(), until)]));
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

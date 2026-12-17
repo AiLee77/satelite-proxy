@@ -671,9 +671,38 @@ mod tests {
             .0
             .is_none());
     }
+    fn read_mock_request(socket: &std::net::TcpStream) -> String {
+        use std::io::{BufRead, BufReader, Read};
+        socket
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut request = String::new();
+        reader.read_line(&mut request).unwrap();
+        let mut len = 0;
+        for header in reader.by_ref().lines() {
+            let header = header.unwrap();
+            if header.is_empty() {
+                break;
+            }
+            if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                len = value.trim().parse::<usize>().unwrap();
+            }
+        }
+        let mut body = vec![0; len];
+        reader.read_exact(&mut body).unwrap();
+        if request.starts_with("PUT ") {
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body).unwrap()["name"],
+                "chain-h1"
+            );
+        }
+        request
+    }
+
     #[test]
     fn active_selector_accepts_leaf_and_repairs_cached_node() {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::Write;
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let api = ClashApi::new("127.0.0.1", server.local_addr().unwrap().port(), "mock");
         let fake = std::thread::spawn(move || {
@@ -684,9 +713,7 @@ mod tests {
                 ("GET", "chain-h1"),
             ] {
                 let (mut socket, _) = server.accept().unwrap();
-                let mut request = String::new();
-                let mut reader = BufReader::new(&socket);
-                reader.read_line(&mut request).unwrap();
+                let request = read_mock_request(&socket);
                 assert!(request.starts_with(&format!("{verb} /proxies/proxy ")));
                 let body = serde_json::json!({"now":value}).to_string();
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
@@ -699,7 +726,7 @@ mod tests {
 
     #[test]
     fn use_checks_both_targets_and_falls_through() {
-        use std::io::{BufRead, BufReader, Write};
+        use std::io::Write;
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let api = ClashApi::new("127.0.0.1", server.local_addr().unwrap().port(), "mock");
         let fake = std::thread::spawn(move || {
@@ -711,8 +738,7 @@ mod tests {
                 ("path-c", "cp.cloudflare.com", Some(9)),
             ] {
                 let (mut socket, _) = server.accept().unwrap();
-                let mut request = String::new();
-                BufReader::new(&socket).read_line(&mut request).unwrap();
+                let request = read_mock_request(&socket);
                 assert!(
                     request.contains(path) && request.contains(target),
                     "{request}"

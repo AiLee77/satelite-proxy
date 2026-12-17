@@ -2,6 +2,8 @@
 
 ## v1.0.48 返修补充（下文同名旧说明以此为准）
 
+- §1、§8 Windows 浏览器回归由 `D:\Playwright-Portable\run-ui-tests.ps1` 按清单运行十项，`scripts/ui-smoke/session.mjs` 在当前应用注入模拟桥。链专项单独运行 `scripts/run-chain-mock.ps1`，冷却文件测试在 `chain_selection/health.rs::cooldown_tests`。范围和警告见 `docs/v1048-audit.md`、`docs/v1048-clippy.txt`。
+
 - §1、§3、§5.1–5.8、§6.2–6.3、§8 整链把关由 `chain_selection/health.rs` 负责。`state.rs::use_chain` 对停用链在副本上启用，运行中的 sing-box 生成配置通过原地址和 Cloudflare 双目标后提交，失败恢复原选择。会话主组接受链 selector 或其当前候选，偏离时重新选中并确认。`runtime.rs` 从现有 TCP 连接关闭记录推断连续失败，三次唤醒检测。冷却截止时间保存于 `data/chain-cooldowns.json`。`commands/config.rs::node_chain_refs` 经 `lib.rs` 与 `src/api.ts` 提供按链去重的固定跳和池成员引用，`ChainRefBadge.tsx` 共用，单删与批删复核 `confirmedChains`。本机 `powershell -ExecutionPolicy Bypass -File scripts/run-chain-mock.ps1` 在内存中替换 `D:\Playwright-Portable\run-ui-tests.ps1` 的脚本清单与就绪页，执行 `scripts/test-chain-browser.mjs` 和回环假 API 测试，不启动客户端或内核。
 
 - §3、§5、§6 节点池整链选优由 `src-tauri/src/chain_selection.rs` 负责。`NodePool.selection` 缺省手动，成员来源仍由 `PoolMode` 决定。`config_pools` 在副本上标记排除项，`config/builder.rs` 预生成最多二十条独立候选路径，首批十条全部失败或冷却后再测后十条，末跳挂到链专属 selector，`ClashApi.chain_plans` 随运行会话保存映射。`lib.rs` 注册 `chain_selection_status`、`optimize_chain` 并启动后台任务。`src/api.ts` 与 `ChainPage` 接入池设置、状态与 ⋮ 重新选优。仅当前生成配置的 sing-box 链参加，默认每五分钟检测，连续两次超过基线两倍再比较，成员冷却默认三十分钟，落地自动切换需显式允许。初筛集合变化才请求重建，正常选优走 selector PUT。离线测试 `chain_selection::tests`、`automatic_subscription_candidates_are_independent_complete_chains`。

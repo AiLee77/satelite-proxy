@@ -934,34 +934,6 @@ button {
   box-shadow: 0 0 0 2px var(--primary-muted);
 }
 
-.stats-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 1px;
-  margin-bottom: 0.75rem;
-  background: var(--border);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  overflow: hidden;
-}
-
-.stats-grid.dense {
-  grid-template-columns: repeat(4, 1fr);
-}
-
-@media (max-width: 900px) {
-  .stats-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-}
-
-.stat {
-  padding: 0.7rem 0.85rem;
-  background: var(--surface);
-  border-radius: 0;
-  border: none;
-}
-
 .stat-label {
   font-size: 0.62rem;
   color: var(--muted);
@@ -969,44 +941,6 @@ button {
   font-family: var(--mono);
   text-transform: uppercase;
   letter-spacing: 1.4px;
-}
-
-.stat-value {
-  font-size: 1.1rem;
-  font-weight: 500;
-  font-family: var(--mono);
-  font-variant-numeric: tabular-nums;
-  line-height: 1.25;
-  color: var(--text);
-}
-
-.stat-value.small {
-  font-size: 0.85rem;
-  font-weight: 500;
-  line-height: 1.35;
-}
-
-.stat-sub {
-  margin-top: 0.2rem;
-  font-size: 0.7rem;
-  color: var(--muted);
-  font-family: var(--mono);
-}
-
-.path-card {
-  padding: 1rem;
-  margin-bottom: 0.75rem;
-}
-
-.path-card-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-}
-
-.path-card-top .stat-label {
-  margin: 0;
 }
 
 /* Config preview: a large, near-fullscreen dialog (copy + find-and-jump live
@@ -1123,17 +1057,6 @@ button {
 [data-theme="day"] .traffic-page .card {
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-}
-
-.settings-tabs {
-  margin-bottom: 0.85rem;
-  width: fit-content;
-  max-width: 100%;
-  flex-wrap: wrap;
-}
-
-.settings-tabs .seg {
-  min-width: 4.5rem;
 }
 
 .settings-embed {
@@ -1468,16 +1391,6 @@ button {
 
 /* Tray picker stacks: label on top, full-width icon strip below — ten
    styles fit one line this way and the label never gets squeezed. */
-.settings-tray-icon-row {
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 0.45rem;
-}
-
-.settings-tray-icon-row .tray-icon-picks {
-  justify-content: flex-start;
-}
-
 .settings-app-title {
   font-size: 0.88rem;
   font-weight: 600;
@@ -6020,10 +5933,6 @@ tr.dns-diag-tr:hover {
   .dash-rail-block {
     flex: 1 1 200px;
   }
-  .dash-inline-switch {
-    flex: 0 1 auto;
-    min-width: 9rem;
-  }
 }
 
 @media (max-width: 720px) {
@@ -6090,15 +5999,11 @@ tr.dns-diag-tr:hover {
   display: flex;
 }
 
-/* Settings section tabs stretch full width (was .settings-tabs). */
+/* Settings section tabs stretch full width. */
 .page > .glass-seg {
   display: flex;
   width: 100%;
   margin-bottom: 1rem;
-}
-
-.dash-inline-switch {
-  justify-content: space-between;
 }
 
 .dash-inline-label {
@@ -6130,24 +6035,6 @@ tr.dns-diag-tr:hover {
   height: 11px;
   border-width: 1.5px;
   flex-shrink: 0;
-}
-
-.dash-inline-seg {
-  flex: 1;
-  min-width: 0;
-  display: grid !important;
-  grid-template-columns: 1fr 1fr 1fr;
-  grid-auto-flow: unset;
-  width: 100%;
-}
-
-.dash-inline-seg .seg {
-  width: 100%;
-  min-width: 0;
-  padding: 0.3rem 0.35rem !important;
-  font-size: 0.68rem !important;
-  text-align: center;
-  justify-content: center;
 }
 
 .dash-more {
@@ -9710,25 +9597,26 @@ li.virt-pad {
   text-overflow: ellipsis;
 }
 
-.chain-pool-row .pill { flex: none; }
-.pill.chain-ref, .chain-card-badges .pill.chain-ref {
-  display: inline-flex;
-  align-items: center;
+.chain-pool-row .pill { --chip: var(--primary); }
+.chain-card-badges .chain-active { --chip: var(--success); }
+.chain-card-badges .glass-btn.chain-test { --chip: #909aa8; }
+.chain-card-badges .glass-btn.chain-stop { --chip: #ee626b; }
+.chain-card-badges .glass-btn.primary { --chip: var(--accent-blue); }
+.chain-pool-row .pill,
+.chain-card-badges .pill.chain-active,
+.chain-page .chain-card .chain-card-badges .glass-btn:is(.chain-test, .chain-stop, .primary) {
   flex: none;
   border-radius: 999px;
-  padding: .12rem .42rem;
-  background: #06231b;
-  color: #2fd67f;
-  border: 1px solid #17523b;
-  font-size: .7rem;
-  line-height: 1.2;
-  white-space: nowrap;
+  color: var(--chip);
+  background: color-mix(in srgb, var(--chip) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--chip) 40%, transparent);
+  box-shadow: none;
 }
+.chain-ref { flex: none; }
 .node-list-name + .chain-ref, .chain-pool-members .chain-ref { margin-left: .35rem; }
 .chain-pool-members .chain-candidate-item { display: flex; align-items: center; }
-.chain-card-badges .glass-btn.chain-test { background: #80889024; color: var(--text); border-color: #949ba54d; }
-.chain-card-badges .glass-btn.chain-stop { background: #321419; color: #ff777e; border-color: #a33a45; }
-.chain-card-badges .glass-btn.primary { background: var(--accent-blue); color: var(--on-primary); border-color: var(--accent-blue); }
+.chain-card-title { min-width: 0; }
+.chain-card-members { color: var(--muted); font-size: .75rem; margin-top: .18rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .chain-card-badges .glass-btn:disabled { opacity: .34; }
 
 /* Shared inline metadata run for pool rows and chain card head badges. */
@@ -9959,10 +9847,6 @@ li.virt-pad {
   color: var(--accent-purple);
 }
 
-.chain-card-usage.none {
-  opacity: 0.75;
-}
-
 /* Chain diagnostics: per-hop probe table. The last row (whole chain) gets a
    subtle accent emphasis — it is the exit the internet sees. */
 .chain-diag-modal {
@@ -10142,10 +10026,6 @@ li.virt-pad {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
-}
-
-.chain-diag-exit-via {
-  color: var(--accent-purple);
 }
 
 .chain-diag-exit-ip {

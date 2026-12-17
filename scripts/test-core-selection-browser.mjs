@@ -1,0 +1,20 @@
+import assert from 'node:assert/strict';
+import { check } from './ui-smoke/session.mjs';
+await check(async (page,nav,call)=>{
+  await nav('设置');
+  await page.getByText('内核设置',{exact:true}).click();
+  await page.locator('.core-preferences .multicore-row').filter({hasText:/vless/i}).first().waitFor();
+  await nav('节点');
+  const row=page.locator('[data-node-id="b"]');
+  await page.getByText('网格',{exact:true}).click();
+  await row.locator('.sub-menu-trigger').click();
+  const choices=page.getByRole('menuitemradio');
+  assert.equal(await choices.count(),4);
+  await choices.filter({hasText:'Xray'}).click();
+  assert.deepEqual(await call('set_node_core_override'),{id:'b',core:'xray'});
+  await row.locator('.sidecar-tag').waitFor();
+  await row.locator('.sub-menu-trigger').click();
+  await choices.filter({hasText:'跟随设置'}).click();
+  await page.waitForFunction(()=>calls.filter(([cmd])=>cmd==='set_node_core_override').length===2);
+  assert.equal(await page.evaluate(()=>calls.some(([cmd])=>cmd==='set_core_type')),false);
+});

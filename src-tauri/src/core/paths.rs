@@ -502,9 +502,14 @@ mod tests {
         );
     }
 
+    // Both tests use the same process-wide SingBox install lock. Reset uses
+    // try_lock by design and must not race fixture staging in another test.
+    static FIXTURE_INSTALL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[cfg(target_os = "windows")]
     fn staging_places_libcronet_next_to_sing_box() {
+        let _fixture = FIXTURE_INSTALL.lock().unwrap();
         // naive outbounds load Cronet from the executable directory at
         // runtime; without the DLL the core FATALs on startup for any
         // config with a naive node. Bundled staging must deliver it into
@@ -557,6 +562,7 @@ mod tests {
 
     #[test]
     fn reset_removes_downloaded_core_and_version_file() {
+        let _fixture = FIXTURE_INSTALL.lock().unwrap();
         let root = std::env::temp_dir().join(format!(
             "satelite-core-reset-{}-{}",
             std::process::id(),

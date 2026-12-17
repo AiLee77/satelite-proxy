@@ -1,0 +1,139 @@
+cargo clippy --release --offline --all-targets --message-format=short
+
+Library (80)
+src\window_ctrl.rs:23:1: warning: empty line after doc comment
+src\commands\config.rs:95:1: warning: this function has too many arguments (39/7)
+src\commands\config.rs:267:17: warning: this `if` statement can be collapsed
+src\commands\config.rs:285:17: warning: this `if` statement can be collapsed
+src\commands\config.rs:317:17: warning: this `if` statement can be collapsed
+src\commands\config.rs:604:5: warning: doc list item without indentation
+src\commands\config.rs:671:30: warning: redundant closure: help: replace the closure with the tuple variant itself: `AppError::Config`
+src\commands\qr.rs:163:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\commands\qr.rs:185:29: warning: using `chunks_exact_mut` with a constant chunk size: help: consider using `as_chunks_mut` instead: `as_chunks_mut::<4>().0`
+src\commands\rules.rs:86:13: warning: unnecessary closure used to substitute value for `Option::None`
+src\commands\rules.rs:542:35: warning: using `clone` on type `RuleTarget` which implements the `Copy` trait: help: try removing the `clone` call: `fallback`
+src\commands\rules.rs:587:1: warning: this function has too many arguments (10/7)
+src\commands\rules.rs:672:1: warning: this function has too many arguments (12/7)
+src\commands\rules.rs:967:23: warning: unnecessary closure used to substitute value for `Option::None`
+src\commands\rules.rs:1357:24: warning: unnecessary closure used to substitute value for `Option::None`
+src\commands\subscription.rs:180:1: warning: this function has too many arguments (8/7)
+src\commands\subscription.rs:306:1: warning: this function has too many arguments (14/7)
+src\commands\subscription.rs:729:13: warning: unnecessary closure used to substitute value for `Option::None`
+src\config\builder.rs:100:9: warning: doc list item without indentation
+src\config\builder.rs:2344:17: warning: this OR pattern can be rewritten using a range: help: try: `1..=5`
+src\config\custom.rs:115:5: warning: field assignment outside of initializer for an instance created with Default::default()
+src\config\dns_files.rs:41:5: warning: calls to `push` immediately after creation: help: consider using the `vec![]` macro: `let mut lines = vec![..];`
+src\core\elevate.rs:22:6: warning: name `BOOL` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Bool`
+src\core\elevate.rs:23:6: warning: name `DWORD` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Dword`
+src\core\elevate.rs:24:6: warning: name `HANDLE` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Handle`
+src\core\elevate.rs:25:6: warning: name `HWND` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Hwnd`
+src\core\elevate.rs:26:6: warning: name `HINSTANCE` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Hinstance`
+src\core\elevate.rs:27:6: warning: name `LPCWSTR` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Lpcwstr`
+src\core\elevate.rs:37:8: warning: name `SHELLEXECUTEINFOW` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Shellexecuteinfow`
+src\core\elevate.rs:56:6: warning: name `ULONG` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Ulong`
+src\core\job.rs:33:6: warning: name `BOOL` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Bool`
+src\core\job.rs:34:6: warning: name `HANDLE` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Handle`
+src\core\job.rs:35:6: warning: name `LPVOID` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Lpvoid`
+src\core\job.rs:36:6: warning: name `DWORD` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Dword`
+src\core\manager.rs:369:5: warning: this function has too many arguments (11/7)
+src\core\system_proxy.rs:95:33: warning: manually reimplementing `div_ceil`: help: consider using `.div_ceil()`: `(size as usize).div_ceil(2)`
+src\domain\dns.rs:65:1: warning: this `impl` can be derived
+src\domain\dns.rs:165:1: warning: this `impl` can be derived
+src\domain\dns.rs:385:20: warning: this method chain can be written more clearly with `if .. else ..`
+src\proxy\windows.rs:21:6: warning: name `BOOL` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Bool`
+src\proxy\windows.rs:22:6: warning: name `DWORD` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Dword`
+src\proxy\windows.rs:23:6: warning: name `LONG` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Long`
+src\proxy\windows.rs:24:6: warning: name `HKEY` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Hkey`
+src\proxy\windows.rs:25:6: warning: name `PHKEY` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Phkey`
+src\proxy\windows.rs:26:6: warning: name `LPCWSTR` contains a capitalized acronym: help: consider making the acronym lowercase, except the initial letter: `Lpcwstr`
+src\runtime.rs:1181:20: warning: manual implementation of `.is_multiple_of()`: help: replace with: `ticks.is_multiple_of(5)`
+src\runtime.rs:2028:9: warning: this `if` statement can be collapsed
+src\runtime.rs:2126:9: warning: this `if` statement can be collapsed
+src\runtime.rs:2197:9: warning: this `if` statement can be collapsed
+src\runtime.rs:2492:9: warning: this expression creates a reference which is immediately dereferenced by the compiler
+src\runtime.rs:2779:5: warning: doc list item without indentation
+src\runtime.rs:2780:5: warning: doc list item without indentation
+src\runtime.rs:2781:5: warning: doc list item without indentation
+src\runtime.rs:2782:5: warning: doc list item without indentation
+src\services\dns_diag.rs:836:5: warning: doc list item without indentation
+src\services\import.rs:604:5: warning: this `if` guard returns a bool literal and is followed by another: help: you can reduce it to: `is_pure_info_label(name)`
+src\services\import.rs:715:27: warning: manual `!RangeInclusive::contains` implementation: help: use: `!(1..=31).contains(&d)`
+src\services\import.rs:715:8: warning: manual `!RangeInclusive::contains` implementation: help: use: `!(1..=12).contains(&m)`
+src\services\import.rs:1385:63: warning: needlessly taken reference of left operand
+src\services\ip_metadata.rs:373:5: warning: this `if` statement can be collapsed
+src\chain_selection.rs:402:1: warning: this function has too many arguments (8/7)
+src\chain_selection.rs:554:6: warning: very complex type used. Consider factoring parts into `type` definitions
+src\srs.rs:243:14: warning: using `chunks_exact` with a constant chunk size: help: consider using `as_chunks` instead: `as_chunks::<2>().0.iter()`
+src\srs.rs:257:14: warning: using `chunks_exact` with a constant chunk size: help: consider using `as_chunks` instead: `as_chunks::<8>().0.iter()`
+src\state.rs:1109:14: warning: usage of `bool::then` in `filter_map`
+src\state.rs:1911:9: warning: this `if` statement can be collapsed
+src\storage\store.rs:694:31: warning: using `clone` on type `RuleTarget` which implements the `Copy` trait: help: try removing the `clone` call: `target`
+src\storage\store.rs:1279:9: warning: this if-then-else expression assigns a bool literal: help: you can reduce it to: `sub.enabled = !any_enabled;`
+src\storage\store.rs:1552:30: warning: you seem to want to iterate on a map's values
+src\storage\store.rs:1916:10: warning: very complex type used. Consider factoring parts into `type` definitions
+src\subscription\manual.rs:280:13: warning: unneeded `return` statement
+src\subscription\singbox.rs:157:1: warning: large size difference between variants: the entire enum is at least 680 bytes
+src\subscription\uri.rs:78:6: warning: very complex type used. Consider factoring parts into `type` definitions
+src\subscription\uri.rs:464:10: warning: called `map(..).flatten()` on `Option`
+src\subscription\yaml_util.rs:123:28: warning: this `match` expression can be replaced with `?`
+src\subscription\mod.rs:167:21: warning: this `match` expression can be replaced with `?`
+src\tray.rs:187:9: warning: unneeded `return` statement
+src\uwp_loopback.rs:225:18: warning: using `Result.or_else(|x| Err(y))`, which is more succinctly expressed as `map_err(|x| y)`
+src\window_ctrl.rs:210:23: warning: very complex type used. Consider factoring parts into `type` definitions
+src\window_icon.rs:81:24: warning: using `chunks_exact` with a constant chunk size: help: consider using `as_chunks` instead: `as_chunks::<4>().0`
+
+Additional test diagnostics (54)
+src\config\builder.rs:4336:17: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(set)`
+src\config\builder.rs:5507:46: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&pool)`
+src\config\builder.rs:5534:53: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&pool)`
+src\config\builder.rs:5788:61: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&chain)`
+src\config\builder.rs:5840:61: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&chain)`
+src\config\builder.rs:5878:61: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&chain)`
+src\config\builder.rs:5996:35: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&chain)`
+src\config\builder.rs:5996:53: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&pool)`
+src\config\builder.rs:6049:35: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&chain)`
+src\config\builder.rs:6049:53: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&pool)`
+src\config\builder.rs:6122:53: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&chain)`
+src\config\builder.rs:6196:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\config\builder.rs:6194:38: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&node)`
+src\config\builder.rs:6201:73: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&node)`
+src\config\builder.rs:6205:34: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&node)`
+src\config\dns_build.rs:472:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\config\dns_build.rs:486:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\config\dns_build.rs:511:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\config\dns_build.rs:516:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\config\dns_build.rs:524:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\config\mihomo.rs:2289:41: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&node)`
+src\config\mihomo.rs:2417:51: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&node)`
+src\config\mihomo.rs:2445:44: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&node)`
+src\config\mihomo.rs:2962:41: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&node)`
+src\config\mihomo.rs:3070:9: warning: redundant redefinition of a binding `opts`
+src\config\write.rs:212:1: warning: items after a test module
+src\config\xray.rs:2156:9: warning: redundant redefinition of a binding `opts`
+src\conn_journal.rs:277:9: warning: this assertion has a constant value
+src\core\update_tests.rs:178:17: warning: this can be `std::io::Error::other(_)`
+src\core\manager.rs:1411:47: warning: using `chunks_exact` with a constant chunk size: help: consider using `as_chunks` instead: `as_chunks::<2>().0.iter()`
+src\core\manager.rs:1577:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\core\manager.rs:1586:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\core\manager.rs:1594:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\core\ports.rs:663:35: warning: found call to `str::trim` before `str::split_whitespace`: help: remove `trim()`
+src\core\ports.rs:666:36: warning: found call to `str::trim` before `str::split_whitespace`: help: remove `trim()`
+src\domain\dns.rs:595:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\domain\dns.rs:620:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\domain\dns.rs:634:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\domain\dns.rs:710:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\runtime.rs:3200:60: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&trojan)`
+src\runtime.rs:3344:70: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&ovpn)`
+src\runtime.rs:3355:66: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&ovpn)`
+src\services\ip_metadata.rs:612:10: warning: manual implementation of a no-op waker
+src\storage\store.rs:3510:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\storage\store.rs:3538:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\storage\store.rs:3977:51: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&a)`
+src\storage\store.rs:4091:48: warning: unnecessary use of `clone` to create a slice from a reference: help: try: `std::slice::from_ref(&provider)`
+src\storage\store.rs:4778:50: warning: using `clone` on type `RuleTarget` which implements the `Copy` trait: help: try removing the `clone` call: `remote.target`
+src\storage\store.rs:4875:46: warning: using `clone` on type `RuleTarget` which implements the `Copy` trait: help: try removing the `clone` call: `remote.target`
+src\storage\store.rs:4950:22: warning: unnecessary use of `get("node-b").is_none()`
+src\storage\store.rs:5064:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\storage\store.rs:5906:13: warning: you seem to be trying to use `match` for destructuring a single pattern. Consider using `if let`
+src\storage\store.rs:6886:9: warning: field assignment outside of initializer for an instance created with Default::default()
+src\domain\node.rs:899:25: warning: useless use of `vec!`

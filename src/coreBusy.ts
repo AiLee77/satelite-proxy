@@ -58,10 +58,6 @@ export function trackCoreBusy<T>(
   return p.finally(() => end());
 }
 
-export function isCoreBusy(): boolean {
-  return depth > 0;
-}
-
 export function subscribeCoreBusy(
   listener: (busy: boolean) => void,
 ): () => void {

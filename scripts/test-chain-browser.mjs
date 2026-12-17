@@ -11,7 +11,7 @@ try {
   page.on('pageerror', e => console.error(e));
   await page.route('**/*', r => new URL(r.request().url()).origin === 'http://127.0.0.1:1440' ? r.continue() : r.abort());
   await page.addInitScript(() => {
-    const nodes = ['first','backup','exit'].map(id => ({id, name:id, subscription_id:'s', subscription_name:'Example', server:'edge.node', protocol:'vless', port:443, tls:{enabled:false}, transport:{type:'tcp'}}));
+    const nodes = ['first','backup','exit'].map(id => ({id, name:id === 'backup' ? 'backup | AnyTLS' : id, subscription_id:'s', subscription_name:'Example', server:'edge.node', protocol:'vless', port:443, tls:{enabled:false}, transport:{type:'tcp'}}));
     const settings = {ui_mode:'pro',locale:'zh',core_type:'singbox',theme:'day',extra_inbounds:[],hero_style:'classic',current_node_id:'first'};
     const chain = {id:'c',name:'Example chain',enabled:false,hops:[{kind:'pool',pool_id:'p'},{kind:'node',node_id:'exit'}]};
     const pool = {id:'p',name:'flow-' + 'very-long-name-'.repeat(10),selection:{automatic:true,monitor:true},mode:{mode:'subscription',subscription_id:'s'}};
@@ -50,6 +50,17 @@ try {
   await card.getByText('使用此链').click();
   await card.getByText('使用中').waitFor();
   assert.match(await pool.innerText(), /backup.*157 ms/);
+  assert.equal(await card.locator('.chain-card-name').innerText(),'Example chain');
+  assert.equal(await card.locator('.chain-card-members').innerText(),'当前前置：backup');
+  const colors = await page.locator('.chain-pool-row .pill,.chain-active,.chain-card-badges .glass-btn').evaluateAll(els => els.map(el => {
+    const css = getComputedStyle(el);
+    return [css.backgroundColor, css.color, css.borderRadius, css.opacity];
+  }));
+  assert.equal(colors.length,5);
+  assert.equal(new Set(colors.slice(1).map(c=>c[1])).size,4);
+  assert.ok(colors.every(([bg]) => /0\.15\)/.test(bg)),JSON.stringify(colors));
+  assert.equal(colors[0][2],'999px');
+  assert.ok(await pool.locator('.chain-ref').evaluate(el => getComputedStyle(el).backgroundColor === 'rgba(0, 0, 0, 0)' && getComputedStyle(el).borderWidth === '0px'));
   await card.locator('.rule-menu-trigger').click();
   await card.getByText('重新选优').click();
   await pool.getByText(/87 ms/).waitFor();

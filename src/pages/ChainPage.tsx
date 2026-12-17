@@ -1838,7 +1838,14 @@ export function ChainPage() {
               const usageNames = chainUsage[c.id] ?? [];
               const issues = c.hops.map(hopIssue);
               const issue = issues.find(Boolean);
-              const detail = live?.chain_id === c.id ? summary() : undefined;
+              const title = c.name_manual === false ? c.hops.map(h => hopLabel(h, nodeById, poolById).text).join(" → ") : c.name;
+              const members = live?.chain_id === c.id ? live.members.flatMap(([pool, id]) => {
+                const node = nodeById.get(id);
+                if (!node) return [];
+                const name = node.name.replace(/\s*(?:[|·｜-]\s*|[\[(（])(?:anytls|vless|vmess|trojan|ss|shadowsocks|hysteria2?|hy2|tuic|socks5?|http|wireguard)[\])）]?\s*$/i, "");
+                const last = c.hops[c.hops.length - 1];
+                return [t(last.kind === "pool" && last.pool_id === pool ? "chain.currentExit" : "chain.currentRelay", { name })];
+              }).join(" · ") : "";
               const inUse = !issue && c.enabled !== false && current === `chain:${c.id}`;
               const canOptimize = c.enabled !== false && c.hops.some((h, index) => {
                 const policy = h.kind === "pool" && poolById.get(h.pool_id)?.selection;
@@ -1847,14 +1854,15 @@ export function ChainPage() {
               return (
                 <div key={c.id} className="card chain-card">
                   <div className="chain-card-head">
-                    <span className="chain-card-name" title={detail ? `${c.name} · ${detail}` : c.name}>
-                      {c.name}{detail && ` · ${detail}`}
-                    </span>
+                    <div className="chain-card-title">
+                      <div className="chain-card-name" title={title}>{title}</div>
+                      {members && <div className="chain-card-members" title={members}>{members}</div>}
+                    </div>
                     <span className="chain-card-badges">
                       <span className="chain-row-meta">
                         {t("chain.hopsCount", { n: c.hops.length })}
                       </span>
-                      <span className={`chain-card-usage${inUse ? " pill chain-ref" : ""}`} title={issue || usageNames.join(" · ")} style={issue ? { color: "var(--danger)" } : undefined}>
+                      <span className={`chain-card-usage${inUse ? " pill chain-active" : ""}`} title={issue || usageNames.join(" · ")} style={issue ? { color: "var(--danger)" } : undefined}>
                         {issue ? t("chain.invalid") : c.enabled === false ? t("chain.off") : current === `chain:${c.id}` ? t("chain.inUse") : t("chain.on")}
                       </span>
                       <GlassButton className="chain-test" disabled={!!checking || c.enabled === false} title={t("chain.diag")} onClick={() => void act(c, "diag")}>{t("chain.test")}</GlassButton>
