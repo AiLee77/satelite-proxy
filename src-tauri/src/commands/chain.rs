@@ -109,9 +109,7 @@ pub fn export_chain_mihomo_yaml(state: State<'_, AppState>, id: String) -> Resul
 
 #[tauri::command(async)]
 pub fn use_chain(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(bool, Vec<String>, Vec<String>), String> {
-    let (mix, names, disabled, restart) = state.use_chain(&id).map_err(|e| e.to_string())?;
-    if restart { apply_running(&app); }
-    Ok((mix, names, disabled))
+    state.use_chain(&app, &id).map_err(|e| e.to_string())
 }
 
 #[tauri::command(async)]

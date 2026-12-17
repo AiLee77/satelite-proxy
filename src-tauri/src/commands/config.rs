@@ -500,8 +500,7 @@ pub async fn set_current_node(app: AppHandle, node_id: String) -> Result<AppSett
             .try_state::<AppState>()
             .ok_or_else(|| "app state unavailable".to_string())?;
         if let Some(id) = node_id.strip_prefix(crate::config::CHAIN_SELECTION_PREFIX) {
-            let (_, _, _, restart) = state.use_chain(id).map_err(|e| e.to_string())?;
-            if restart { crate::rule_apply::request_restart(worker_app.clone(), Vec::new()); }
+            state.use_chain(&worker_app, id).map_err(|e| e.to_string())?;
             return state.with_store(|s| Ok(s.settings.clone())).map_err(|e| e.to_string());
         }
         let (settings, restart_needed, _) = state
@@ -557,14 +556,20 @@ pub fn reorder_nodes(state: State<'_, AppState>, ids: Vec<String>) -> Result<(),
         .map_err(|e| e.to_string())
 }
 
-/// Hide a subscription node for good (it is skipped on later refreshes
-/// until restored). Refuses nodes a chain hop or an explicit pool uses.
+/// Deduplicated chain IDs used for badges and deletion confirmation.
 #[tauri::command(async)]
-pub fn delete_node(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub fn node_chain_refs(state: State<'_, AppState>) -> Result<std::collections::BTreeMap<String, std::collections::BTreeSet<String>>, String> {
+    state.with_store(|s| Ok(s.node_chain_refs())).map_err(|e| e.to_string())
+}
+
+#[tauri::command(async)]
+pub fn delete_node(app: AppHandle, state: State<'_, AppState>, id: String, confirmed_chains: Option<Vec<String>>) -> Result<(), String> {
     let (name, enabled, no_enabled_nodes) = state
         .with_store_mut(|store| {
             let enabled = store.enabled_nodes().iter().any(|n| n.id == id);
-            let node = store.delete_node_permanently(&id)?;
+            store.confirm_chain_deletion(&[id.clone()].into(), confirmed_chains.as_deref().unwrap_or_default())?;
+            let node = if confirmed_chains.is_some() { store.delete_confirmed_node(&id)? }
+                else { store.delete_node_permanently(&id)? };
             Ok((node.name, enabled, store.enabled_nodes().is_empty()))
         })
         .map_err(|e| e.to_string())?;
@@ -796,6 +801,7 @@ pub fn delete_nodes(
     ids: Vec<String>,
     timeout_only: Option<bool>,
     failure_only: Option<bool>,
+    confirmed_chains: Option<Vec<String>>,
 ) -> Result<usize, String> {
     let reason = match (timeout_only.unwrap_or(false), failure_only.unwrap_or(false)) {
         (true, true) => return Err("删除条件冲突".into()),
@@ -810,13 +816,15 @@ pub fn delete_nodes(
     }
     let (deleted, enabled, no_enabled_nodes) = state
         .with_store_mut(|store| {
+            store.confirm_chain_deletion(&ids, confirmed_chains.as_deref().unwrap_or_default())?;
             for id in &ids {
-                store.validate_probe_deletion(id, reason)?;
+                if confirmed_chains.is_some() { store.validate_probe_result(id, reason)?; }
+                else { store.validate_probe_deletion(id, reason)?; }
             }
             let enabled = store.enabled_nodes().iter().any(|n| ids.contains(&n.id));
             let mut deleted = 0;
             for id in &ids {
-                store.delete_node_permanently(id)?;
+                store.delete_confirmed_node(id)?;
                 deleted += 1;
             }
             Ok((deleted, enabled, store.enabled_nodes().is_empty()))

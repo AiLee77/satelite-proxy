@@ -86,6 +86,7 @@ pub struct ClashApi {
     /// i.e. a custom profile: the caller falls back to plain API calls.
     pub unified: Option<UnifiedDelay>,
     pub(crate) chain_plans: Arc<Vec<crate::chain_selection::Plan>>,
+    pub(crate) chain_failures: Arc<std::sync::Mutex<crate::chain_selection::DialFailures>>,
     active: Arc<AtomicBool>,
 }
 
@@ -120,6 +121,7 @@ impl ClashApi {
             secret: secret.to_string(),
             unified: None,
             chain_plans: Arc::default(),
+            chain_failures: Arc::default(),
             active: Arc::new(AtomicBool::new(true)),
         }
     }

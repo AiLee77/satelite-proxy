@@ -848,6 +848,16 @@ impl Runtime {
                         rec.history_seq = self.journal_seq;
                         rec.closed = true;
                         rec.closed_at = Some(now_ms);
+                        if let Some(api) = &self.api {
+                            if rec.network.eq_ignore_ascii_case("tcp") && !rec.conn_type.contains("diag-in") && !rec.rule.contains("diag-in") {
+                                if let Some(plan) = api.chain_plans.iter().find(|p| {
+                                    rec.node == p.group || rec.node.starts_with(&p.group) || rec.chains.iter().any(|tag| tag.starts_with(&p.group))
+                                }) {
+                                    let failed = rec.download == 0 && request_looks_failed(now_ms - rec.first_seen, rec.upload, rec.download);
+                                    api.chain_failures.lock().unwrap().record(&plan.id, failed);
+                                }
+                            }
+                        }
                         rec.last_seen = now_ms;
                     }
                 }

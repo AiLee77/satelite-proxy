@@ -5477,7 +5477,7 @@ mod tests {
         assert_eq!(selector["type"], "selector");
         assert_eq!(obs.iter().find(|o|o["tag"]=="proxy").unwrap()["default"],group);
         let paths = selector["outbounds"].as_array().unwrap();
-        assert_eq!(paths.len(),10);
+        assert_eq!(paths.len(),14);
         for (i,tag) in paths.iter().enumerate() {
             let exit = obs.iter().find(|o|o["tag"]==*tag).unwrap();
             let entry = obs.iter().find(|o|o["tag"]==exit["detour"]).unwrap();

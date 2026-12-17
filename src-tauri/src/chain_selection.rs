@@ -13,6 +13,9 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State};
 
+pub(crate) mod health;
+pub(crate) use health::DialFailures;
+use health::*;
 const LIMIT: usize = 10;
 const PERIOD: Duration = Duration::from_secs(300);
 #[derive(Clone, Debug)]
@@ -197,7 +200,7 @@ pub fn plan(
             ids,
             tag: format!("{}-opt-{}", p.group, &hash[..16]),
         });
-        if p.candidates.len() == LIMIT {
+        if p.candidates.len() == LIMIT * 2 {
             break;
         }
     }
@@ -219,7 +222,7 @@ struct History {
     tag: String,
     baseline: Option<u32>,
     slow: u8,
-    cool: HashMap<String, Instant>,
+    cool: HashMap<String, u64>,
     last: Option<Instant>,
     status: Status,
 }
@@ -238,15 +241,13 @@ impl History {
         p.pools.iter().any(|(i, _, _)| {
             self.cool
                 .get(&c.ids[*i])
-                .is_some_and(|until| *until > Instant::now())
+                .is_some_and(|until| *until > epoch())
         })
     }
     fn fail(&mut self, p: &Plan, c: &Candidate) {
         for (i, _, minutes) in &p.pools {
-            self.cool.insert(
-                c.ids[*i].clone(),
-                Instant::now() + Duration::from_secs(*minutes as u64 * 60),
-            );
+            self.cool
+                .insert(c.ids[*i].clone(), epoch() + *minutes as u64 * 60);
         }
     }
     fn show(&mut self, p: &Plan, c: &Candidate, ms: Option<u32>, why: &str) {
@@ -285,10 +286,13 @@ pub async fn optimize_chain(app: AppHandle, id: String) -> Result<(), String> {
         .map_err(|e| e.to_string())?
 }
 pub fn spawn(app: AppHandle) {
-    app.manage(Shared::default());
+    app.manage(Mutex::new(Engine::load(&app.state::<AppState>())));
     tauri::async_runtime::spawn(async move {
         loop {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(5)) => (),
+                _ = WAKE.notified() => (),
+            }
             let handle = app.clone();
             let _ = tauri::async_runtime::spawn_blocking(move || run(&handle, None)).await;
         }
@@ -306,6 +310,7 @@ fn now(api: &ClashApi, p: &Plan) -> Result<String, String> {
 fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
     let state = app.state::<AppState>();
     let engine = app.state::<Shared>();
+    engine.lock().unwrap().prune(&state);
     let Some(api) = state.try_clash_api_clone() else {
         if engine
             .lock()
@@ -316,7 +321,7 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
         {
             engine.lock().unwrap().active.clear();
         }
-        return Err("请先启动代理链".into());
+        return Err("请先在首页启动 sing-box，待内核就绪后再重新选优".into());
     };
     let (id, url) = {
         let store = state.try_lock_store().ok_or("配置忙，请稍后重试")?;
@@ -326,12 +331,12 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
             .as_deref()
             .and_then(|s| s.strip_prefix("chain:"))
             .unwrap_or_default();
-        if !store.chain_in_use(id)
-            || manual.is_some_and(|m| m != id)
-            || !api.chain_plans.iter().any(|p| p.id == id)
-        {
+        if manual.is_some_and(|m| m != id) {
+            return Err("请先点击该链的「使用此链」，通过检测后再重新选优".into());
+        }
+        if !store.chain_in_use(id) || !api.chain_plans.iter().any(|p| p.id == id) {
             engine.lock().unwrap().active.clear();
-            return Err("请先使用启用选优的代理链".into());
+            return Err("当前会话缺少该链的自动选优配置，请检查池设置并重启内核".into());
         }
         (
             id.to_owned(),
@@ -343,7 +348,7 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
         )
     };
     let p = api.chain_plans.iter().find(|p| p.id == id).unwrap();
-    let (mut h, force, initial) = {
+    let (mut h, force, initial, urgent) = {
         let mut e = engine.lock().unwrap();
         if e.busy {
             return Err("正在选优".into());
@@ -352,7 +357,12 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
             e.active != id || !e.session.as_ref().is_some_and(|old| old.same_session(&api));
         let force = manual.is_some() || initial && e.pending.as_ref() == Some(&id);
         let mut h = e.history.get(&id).cloned().unwrap_or_default();
-        if !force && !initial && (!p.monitor || h.last.is_some_and(|at| at.elapsed() < PERIOD)) {
+        let urgent = api.chain_failures.lock().unwrap().pending.remove(&id);
+        if !urgent
+            && !force
+            && !initial
+            && (!p.monitor || h.last.is_some_and(|at| at.elapsed() < PERIOD))
+        {
             return Ok(());
         }
         if initial {
@@ -366,9 +376,9 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
         h.status.error = None;
         h.last = Some(Instant::now());
         e.history.insert(id.clone(), h.clone());
-        (h, force, initial)
+        (h, force, initial, urgent)
     };
-    let result = round(&state, &api, p, &url, &mut h, force, initial);
+    let result = round(&state, &api, p, &url, &mut h, force, initial, urgent);
     let mut e = engine.lock().unwrap();
     e.busy = false;
     h.status.busy = false;
@@ -385,6 +395,7 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
         e.active.clear();
     }
     e.history.insert(id, h);
+    e.persist(&state);
     result.map(|_| ())
 }
 
@@ -396,6 +407,7 @@ fn round(
     h: &mut History,
     force: bool,
     initial: bool,
+    urgent: bool,
 ) -> Result<bool, String> {
     let tag = now(api, p)?;
     let current = p.find(&tag).unwrap();
@@ -410,18 +422,19 @@ fn round(
         .iter()
         .map(|(k, n)| (k.to_string(), *n))
         .collect();
-    if !force && !p.monitor {
+    if !force && !urgent && !p.monitor {
         return Ok(false);
     }
-    if api
-        .proxy_group_now_with_timeout("proxy", Duration::from_secs(2))
-        .map_err(|e| e.to_string())?
-        .as_deref()
-        != Some(p.group.as_str())
     {
-        return Err("当前代理链尚未生效".into());
+        let _guard = state.begin_core_transition().map_err(|e| e.to_string())?;
+        if !valid(state, api, &p.id) {
+            return Err("链已切换".into());
+        }
+        ensure_main(api, &p.group, &tag)?;
     }
-    let missing = {
+    let missing = if urgent {
+        vec![]
+    } else {
         let s = state.try_lock_store().ok_or("配置忙")?;
         let missing: HashSet<_> = p.missing.iter().collect();
         s.enabled_nodes()
@@ -429,10 +442,7 @@ fn round(
             .filter(|n| {
                 missing.contains(&n.id)
                     && n.latency_ms.is_none()
-                    && !h
-                        .cool
-                        .get(&n.id)
-                        .is_some_and(|until| *until > Instant::now())
+                    && !h.cool.get(&n.id).is_some_and(|until| *until > epoch())
                     && !s.nodes.iter().any(|stored| {
                         stored.node.id == n.id && stored.latency_error.as_deref() == Some("timeout")
                     })
@@ -476,64 +486,64 @@ fn round(
     if !valid(state, api, &p.id) {
         return Err("链已切换".into());
     }
-    if fresh.keys() != p.keys() {
+    if !urgent && fresh.keys() != p.keys() {
         return Ok(true);
     }
-    h.cool.retain(|_, until| *until > Instant::now());
-    let why = if force {
+    let why = if urgent {
+        "monitor"
+    } else if force {
         "manual"
     } else if initial {
         "initial"
     } else {
         "monitor"
     };
-    let (winner, reason) = choose(h, p, &tag, why, |c| {
-        if !valid(state, api, &p.id) || state.is_core_transitioning() {
-            return Err("链已切换".into());
-        }
-        let result = api.delay(&c.tag, url, 6000);
-        let result = if result
-            .as_ref()
-            .is_err_and(|err| err.to_string().contains("timeout"))
-            && valid(state, api, &p.id)
-        {
-            api.delay(&c.tag, url, 6000)
-        } else {
-            result
-        };
+    let ranked = if urgent { p } else { &fresh };
+    let mut selected = tag.clone();
+    loop {
+        let (winner, reason) = choose(h, ranked, &tag, why, |c| {
+            if !valid(state, api, &p.id) || state.is_core_transitioning() {
+                return Err("链已切换".into());
+            }
+            let result = probe(api, &c.tag, url);
+            if !valid(state, api, &p.id) {
+                return Err("链已切换".into());
+            }
+            Ok(result)
+        })?;
+        h.status.excluded.insert("cooldown".into(), h.cool.len());
         if !valid(state, api, &p.id) {
             return Err("链已切换".into());
         }
-        Ok(result.ok().filter(|ms| *ms > 0))
-    })?;
-    h.status.excluded.insert("cooldown".into(), h.cool.len());
-    if !valid(state, api, &p.id) {
-        return Err("链已切换".into());
-    }
-    let Some((candidate, ms)) = winner else {
-        h.status.ms = None;
-        h.status.error = Some("没有可用候选，等待冷却结束".into());
+        let Some((candidate, mut ms)) = winner else {
+            h.status.ms = None;
+            return Err(EXHAUSTED.into());
+        };
+        if candidate.tag != selected {
+            let _guard = state.begin_core_transition().map_err(|e| e.to_string())?;
+            if !valid(state, api, &p.id)
+                || !state
+                    .try_lock_runtime()
+                    .and_then(|r| r.clash_api_clone())
+                    .is_some_and(|a| a.same_session(api))
+                || now(api, p)? != selected
+            {
+                return Err("代理链已变化，放弃过期结果".into());
+            }
+            switch(api, p, &candidate.tag)?;
+            selected.clone_from(&candidate.tag);
+            if reason == "failed" {
+                let Some(verified) = probe(api, &candidate.tag, url) else {
+                    h.fail(p, candidate);
+                    h.show(p, candidate, None, reason);
+                    continue;
+                };
+                ms = verified;
+            }
+        }
+        h.show(p, candidate, Some(ms), reason);
         return Ok(false);
-    };
-    if candidate.tag != tag {
-        let _guard = state.begin_core_transition().map_err(|e| e.to_string())?;
-        if !valid(state, api, &p.id)
-            || !state
-                .try_lock_runtime()
-                .and_then(|r| r.clash_api_clone())
-                .is_some_and(|a| a.same_session(api))
-            || now(api, p)? != tag
-        {
-            return Err("代理链已变化，放弃过期结果".into());
-        }
-        api.select_proxy(&p.group, &candidate.tag)
-            .map_err(|e| e.to_string())?;
-        if now(api, p)? != candidate.tag {
-            return Err("选择器未确认切换".into());
-        }
     }
-    h.show(p, candidate, Some(ms), reason);
-    Ok(false)
 }
 fn choose<'a>(
     h: &mut History,
@@ -543,12 +553,12 @@ fn choose<'a>(
     mut probe: impl FnMut(&Candidate) -> Result<Option<u32>, String>,
 ) -> Result<(Option<(&'a Candidate, u32)>, &'static str), String> {
     let mut best = None;
-    if why == "monitor" {
+    if matches!(why, "monitor" | "use") {
         let current = p.find(tag).ok_or("当前成员已失效")?;
         if !h.cooling(p, current) {
             if let Some(ms) = probe(current)? {
                 best = Some((current, ms));
-                if !h.degraded(ms) {
+                if why == "use" || !h.degraded(ms) {
                     return Ok((best, why));
                 }
                 why = "slow";
@@ -561,7 +571,10 @@ fn choose<'a>(
         }
     }
     // A failed live path needs a verified replacement immediately.
-    for c in &p.candidates {
+    for (rank, c) in p.candidates.iter().enumerate() {
+        if rank == LIMIT && best.is_some() {
+            break;
+        }
         if h.cooling(p, c) || (why == "slow" && c.tag == tag) {
             continue;
         }
@@ -622,8 +635,8 @@ mod tests {
         assert_eq!(reason, "failed");
         assert_eq!(next.unwrap().0.tag, "path-a");
         assert_eq!(h.cool.len(), 2);
-        assert!(h.cool["b"] > Instant::now() + Duration::from_secs(1790));
-        h.cool.insert("b".into(), Instant::now());
+        assert!(h.cool["b"] > epoch() + 1790);
+        h.cool.insert("b".into(), epoch());
         assert!(!h.cooling(&p, &p.candidates[1]));
     }
     #[test]
@@ -658,6 +671,121 @@ mod tests {
             .0
             .is_none());
     }
+    #[test]
+    fn active_selector_accepts_leaf_and_repairs_cached_node() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = ClashApi::new("127.0.0.1", server.local_addr().unwrap().port(), "mock");
+        let fake = std::thread::spawn(move || {
+            for (verb, value) in [
+                ("GET", "path-a"),
+                ("GET", "node-old"),
+                ("PUT", ""),
+                ("GET", "chain-h1"),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut request = String::new();
+                let mut reader = BufReader::new(&socket);
+                reader.read_line(&mut request).unwrap();
+                assert!(request.starts_with(&format!("{verb} /proxies/proxy ")));
+                let body = serde_json::json!({"now":value}).to_string();
+                write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        ensure_main(&api, "chain-h1", "path-a").unwrap();
+        ensure_main(&api, "chain-h1", "path-a").unwrap();
+        fake.join().unwrap();
+    }
+
+    #[test]
+    fn use_checks_both_targets_and_falls_through() {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api = ClashApi::new("127.0.0.1", server.local_addr().unwrap().port(), "mock");
+        let fake = std::thread::spawn(move || {
+            for (path, target, delay) in [
+                ("path-a", "primary.invalid", Some(10)),
+                ("path-a", "cp.cloudflare.com", None),
+                ("path-b", "primary.invalid", None),
+                ("path-c", "primary.invalid", Some(123)),
+                ("path-c", "cp.cloudflare.com", Some(9)),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut request = String::new();
+                BufReader::new(&socket).read_line(&mut request).unwrap();
+                assert!(
+                    request.contains(path) && request.contains(target),
+                    "{request}"
+                );
+                let status = if delay.is_some() {
+                    "200 OK"
+                } else {
+                    "504 Timeout"
+                };
+                let body = serde_json::json!({"delay":delay}).to_string();
+                write!(socket,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let p = mock();
+        let mut h = History::default();
+        let (winner, why) = choose(&mut h, &p, "path-a", "use", |c| {
+            Ok(probe(&api, &c.tag, "https://primary.invalid/generate_204"))
+        })
+        .unwrap();
+        assert_eq!(
+            winner.map(|(c, ms)| (c.tag.as_str(), ms)),
+            Some(("path-c", 123))
+        );
+        assert_eq!(why, "failed");
+        assert!(h.cool.contains_key("a") && h.cool.contains_key("b"));
+        fake.join().unwrap();
+    }
+
+    #[test]
+    fn second_ten_only_when_first_ten_fail_or_cool() {
+        let mut p = mock();
+        p.candidates = (1..=20)
+            .map(|rank| Candidate {
+                ids: vec![rank.to_string(), "exit".into()],
+                tag: rank.to_string(),
+            })
+            .collect();
+        let mut h = History::default();
+        let mut calls = 0;
+        let (winner, _) = choose(&mut h, &p, "1", "manual", |c| {
+            calls += 1;
+            Ok((c.tag == "20").then_some(77))
+        })
+        .unwrap();
+        assert_eq!(winner.unwrap().0.tag, "20");
+        assert_eq!(calls, 20);
+        let (winner, _) = choose(&mut h, &p, "1", "use", |c| {
+            assert_eq!(c.tag, "20");
+            Ok(Some(90))
+        })
+        .unwrap();
+        assert_eq!(winner.unwrap().0.tag, "20");
+        let mut healthy = History::default();
+        choose(&mut healthy, &p, "1", "manual", |c| {
+            assert!(c.tag.parse::<usize>().unwrap() <= 10);
+            Ok(Some(10))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn three_consecutive_failures_wake_only_the_affected_chain() {
+        let mut f = DialFailures::default();
+        for failure in [true, true, false, true, true] {
+            f.record("a", failure);
+        }
+        f.record("b", true);
+        assert!(f.pending.is_empty());
+        f.record("a", true);
+        assert!(f.pending.remove("a"));
+        assert!(f.pending.is_empty());
+    }
+
     #[test]
     fn exit_auto_requires_consent() {
         use crate::domain::PoolSelection;

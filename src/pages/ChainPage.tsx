@@ -20,13 +20,13 @@ import {
 import "@xyflow/react/dist/style.css";
 import {
   createChain,
-  createPool, chainSelectionStatus, optimizeChain,
+  createPool, chainSelectionStatus, optimizeChain, nodeChainRefs,
   deleteChain,
   deletePool,
   useProxyChain,
   setChainEnabled,
   exportChainYaml,
-  getSettings,
+  getProxyStatus, onProxySnapshot,
   listSubscriptionNodes,
   diagnoseChain,
   listAllNodes,
@@ -44,6 +44,7 @@ import { GlassSeg } from "../components/GlassSeg";
 import { ConfirmModal } from "../components/ConfirmModal";
 import { SolidSelect } from "../components/SolidSelect";
 import { ErrorModal } from "../components/ErrorModal";
+import { ChainRefs, ChainRefBadge } from "../components/ChainRefBadge";
 import { useI18n } from "../i18n";
 import type {
   ChainDiagnosis,
@@ -432,7 +433,7 @@ function RowMenu({
 }
 
 function PoolRow({
-  summary, optimize,
+  summary, optimize, source,
   pool,
   nodes,
   usedByChains,
@@ -442,6 +443,7 @@ function PoolRow({
   onEdit,
   onDelete,
 }: {
+  source?: string;
   summary?: string;
   optimize?: () => void;
   pool: NodePool;
@@ -473,27 +475,23 @@ function PoolRow({
       ...exclude.map((k) => `−${k}`),
     ].join(" ");
   }
+  const description = [source || keywords || t("chain.poolModeExplicit"), summary].filter(Boolean).join(" · ");
   return (
-    <div className="chain-pool-row" title={keywords ?? undefined}>
-      <span className="chain-pool-name">
+    <div className="chain-pool-row">
+      <span className="chain-pool-name" title={pool.name}>
         <span className="chain-pool-glyph" aria-hidden="true">
           <PoolGlyph />
         </span>
         {pool.name}
       </span>
-      {summary && <span className="chain-pool-row-kw" title={summary}>{summary}</span>}
-      {!summary && keywords && <span className="chain-pool-row-kw">{keywords}</span>}
+      <span className="chain-pool-row-kw" title={description}>{description}</span>
       <span className={`pill ${pool.mode.mode === "explicit" ? "target-node" : "target-smart"}`}>
         {pool.mode.mode === "explicit" ? t("chain.poolModeExplicit") : pool.mode.mode === "keyword" ? t("chain.poolModeKeyword") : t("chain.poolModeSubscription")}
       </span>
       <span className="chain-row-meta">
         {memberCount} {t("chain.poolMembersSuffix")}
       </span>
-      {usedByChains > 0 && (
-        <span className="chain-row-meta chain-card-usage">
-          {t("chain.usedByChains", { n: usedByChains })}
-        </span>
-      )}
+      <ChainRefBadge count={usedByChains} />
       <RowMenu
         id={`pool-${pool.id}`}
         openId={openMenuId}
@@ -684,7 +682,7 @@ function PoolEditorModal({
                       if (next.has(n.id)) next.delete(n.id); else next.add(n.id);
                       return next;
                     })} />
-                    {n.name}
+                    {n.name} <ChainRefBadge nodeId={n.id} />
                   </label>
                 ))}
               </div>}
@@ -716,7 +714,7 @@ function PoolEditorModal({
                           checked={nodeIds.has(n.id)}
                           onChange={() => toggleNode(n.id)}
                         />
-                        <span>{n.name}</span>
+                        <span>{n.name}</span><ChainRefBadge nodeId={n.id} />
                       </label>
                     ))}
                   </div>
@@ -1204,7 +1202,8 @@ function ChainFlowEditor({
                         <div key={n.id} className="chain-candidate-item"
                           title={`${n.name} · ${n.subscription_name ?? ""}`}
                           onPointerDown={e => onCandidatePointerDown(e, { kind: "node", node_id: n.id }, n.name)}>
-                          {n.name}{n.subscription_name && ` · ${n.subscription_name}`}
+                          <span className="chain-pool-name">{n.name}{n.subscription_name && ` · ${n.subscription_name}`}</span>
+                          <ChainRefBadge nodeId={n.id} />
                         </div>
                       ))}
                     </div>}
@@ -1593,6 +1592,11 @@ export function ChainPage() {
   const [pools, setPools] = useState<NodePool[]>([]);
   const [chains, setChains] = useState<ProxyChain[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
+  const followSession = useCallback((status: Awaited<ReturnType<typeof getProxyStatus>>) => {
+    setCurrent(status.running && status.core_type === "singbox" && status.runtime_source === "generated"
+      ? status.current_node_id ?? null : null);
+  }, []);
+  useEffect(() => onProxySnapshot(followSession), [followSession]);
   const [activeNodes, setActiveNodes] = useState<ProxyNode[]>([]);
   const [disabledSubs, setDisabledSubs] = useState(new Set<string>());
   const [nodes, setNodes] = useState<ProxyNode[]>([]);
@@ -1642,6 +1646,9 @@ export function ChainPage() {
     return counts;
   }, [chains]);
 
+  const [refs, setRefs] = useState<Record<string, string[]>>({});
+  const [sourceNames, setSourceNames] = useState<Record<string, string>>({});
+  const [checking, setChecking] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [selection, setSelection] = useState<ChainSelectionStatus | null>(null);
   const [optimizing, setOptimizing] = useState(false);
@@ -1651,7 +1658,8 @@ export function ChainPage() {
   useVisibleInterval(refreshSelection, 3000);
   const live = selection && current === `chain:${selection.chain_id}` ? selection : null;
   const optimize = (id: string) => async () => {
-    if (optimizing || live?.busy) return;
+    if (current !== `chain:${id}`) { setError(t("chain.useFirst")); return; }
+    if (optimizing || checking || live?.busy) { setNotice(t("chain.optimizing")); return; }
     setOptimizing(true);
     try { await optimizeChain(id); await refreshSelection(); }
     catch (e) { setError(String(e)); }
@@ -1693,6 +1701,7 @@ export function ChainPage() {
       }
       if (action === "toggle") await setChainEnabled(c.id, c.enabled === false);
       else if (action === "use") {
+        setChecking(c.id);
         const [mix, names, disabled = []] = await useProxyChain(c.id);
         await reload();
         setNotice([t("chain.selected", { name: c.name }), mix && t("chain.autoMix"),
@@ -1717,19 +1726,23 @@ export function ChainPage() {
       }
       await reload();
     } catch (e) { setError(String(e)); }
+    finally { if (action === "use") setChecking(null); }
   }
 
   const reload = useCallback(async () => {
     setLoading(true);
     setError(null);
     try {
-      const [p, c, active, usage, profiles, settings] = await Promise.all([
-        listPools(), listChains(), listAllNodes(), listChainUsage(), listSubscriptions(), getSettings(),
+      const [p, c, active, usage, profiles, runtime, references, status] = await Promise.all([
+        listPools(), listChains(), listAllNodes(), listChainUsage(), listSubscriptions(), getProxyStatus(), nodeChainRefs(), chainSelectionStatus(),
       ]);
+      setRefs(references ?? {});
+      setSelection(status);
+      setSourceNames(Object.fromEntries(profiles.map(s => [s.id, s.name])));
       const sources = profiles.filter(s => !s.custom_kind && s.source_kind !== "custom");
       const entries = await Promise.all(sources.map(async s =>
         (await listSubscriptionNodes(s.id) ?? []).map(n => ({ ...n, subscription_id: s.id, subscription_name: s.name }))));
-      setCurrent(settings.current_node_id ?? null);
+      followSession(runtime);
       setDisabledSubs(new Set(sources.filter(s => !s.enabled).map(s => s.id)));
       const n = Array.from(new Map([...entries.flat(), ...active].map(node => [node.id, node])).values());
       setPools(p);
@@ -1742,7 +1755,7 @@ export function ChainPage() {
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [followSession]);
 
   useEffect(() => {
     void reload();
@@ -1765,6 +1778,7 @@ export function ChainPage() {
   }
 
   return (
+    <ChainRefs.Provider value={refs}>
     <div className="page chain-page">
         <header className="page-header">
           <div>
@@ -1791,7 +1805,8 @@ export function ChainPage() {
               <PoolRow
                 key={p.id}
                 pool={p}
-                nodes={activeNodes}
+                nodes={nodes}
+                source={p.mode.mode === "subscription" ? sourceNames[p.mode.subscription_id] ?? t("chain.poolModeSubscription") : undefined}
                 summary={summary(p.id) ?? (p.selection?.automatic ? t("chain.fastest") : undefined)}
                 optimize={live?.members.some(([id]) => id === p.id) ? optimize(live.chain_id) : undefined}
                 usedByChains={poolChainCount.get(p.id) ?? 0}
@@ -1824,7 +1839,8 @@ export function ChainPage() {
               const issues = c.hops.map(hopIssue);
               const issue = issues.find(Boolean);
               const detail = live?.chain_id === c.id ? summary() : undefined;
-              const canOptimize = current === `chain:${c.id}` && c.hops.some((h, index) => {
+              const inUse = !issue && c.enabled !== false && current === `chain:${c.id}`;
+              const canOptimize = c.enabled !== false && c.hops.some((h, index) => {
                 const policy = h.kind === "pool" && poolById.get(h.pool_id)?.selection;
                 return policy && policy.automatic && (index < c.hops.length - 1 || policy.allow_exit);
               });
@@ -1838,12 +1854,12 @@ export function ChainPage() {
                       <span className="chain-row-meta">
                         {t("chain.hopsCount", { n: c.hops.length })}
                       </span>
-                      <span className="chain-card-usage" title={issue || usageNames.join(" · ")} style={issue ? { color: "var(--danger)" } : undefined}>
+                      <span className={`chain-card-usage${inUse ? " pill chain-ref" : ""}`} title={issue || usageNames.join(" · ")} style={issue ? { color: "var(--danger)" } : undefined}>
                         {issue ? t("chain.invalid") : c.enabled === false ? t("chain.off") : current === `chain:${c.id}` ? t("chain.inUse") : t("chain.on")}
                       </span>
-                      <GlassButton disabled={c.enabled === false} title={t("chain.diag")} onClick={() => void act(c, "diag")}>{t("chain.test")}</GlassButton>
-                      <GlassButton disabled={!issue && (c.enabled === false || current === `chain:${c.id}`)} title={issue || t("chain.useHint")} onClick={() => void act(c, "use")}>{t("chain.use")}</GlassButton>
-                      <GlassButton onClick={() => void act(c, "toggle")}>{t(c.enabled === false ? "chain.turnOn" : "chain.turnOff")}</GlassButton>
+                      <GlassButton className="chain-test" disabled={!!checking || c.enabled === false} title={t("chain.diag")} onClick={() => void act(c, "diag")}>{t("chain.test")}</GlassButton>
+                      <GlassButton variant="primary" disabled={!!checking || inUse} title={issue || t("chain.useHint")} onClick={() => void act(c, "use")}>{t(checking === c.id ? "chain.verifying" : "chain.use")}</GlassButton>
+                      <GlassButton className={c.enabled === false ? "" : "chain-stop"} disabled={!!checking} onClick={() => void act(c, "toggle")}>{t(c.enabled === false ? "chain.turnOn" : "chain.turnOff")}</GlassButton>
                       <RowMenu
                         id={`chain-${c.id}`}
                         openId={menuId}
@@ -1973,5 +1989,6 @@ export function ChainPage() {
       )}
       {error && <ErrorModal message={error} onClose={() => setError(null)} />}
     </div>
+    </ChainRefs.Provider>
   );
 }

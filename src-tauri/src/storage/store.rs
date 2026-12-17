@@ -1443,14 +1443,54 @@ impl AppStore {
         self.selected_nodes_by_subscription.remove(subscription_id);
     }
 
-    /// Permanently hide a subscription node (it stays hidden across
-    /// refreshes until restored). Refuses nodes a chain hop or an explicit
-    /// pool still points at, so deleting never silently breaks a chain.
+    pub fn node_chain_refs(&self) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+        let mut refs = std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
+        for chain in &self.chains {
+            for hop in &chain.hops {
+                match hop {
+                    ChainHop::Node { node_id } => { refs.entry(node_id.clone()).or_default().insert(chain.id.clone()); }
+                    ChainHop::Pool { pool_id } => {
+                        let Some(pool) = self.pools.iter().find(|p| p.id == *pool_id) else { continue };
+                        for n in &self.nodes {
+                            let matches = match &pool.mode {
+                                PoolMode::Explicit { node_ids } => node_ids.contains(&n.node.id),
+                                PoolMode::Subscription { subscription_id } => n.subscription_id == *subscription_id,
+                                PoolMode::Keyword { include, exclude } => crate::domain::name_matches_keywords(&n.node.name, include, exclude),
+                            };
+                            if matches { refs.entry(n.node.id.clone()).or_default().insert(chain.id.clone()); }
+                        }
+                    }
+                }
+            }
+        }
+        refs
+    }
+
+    pub fn confirm_chain_deletion(&self, ids: &std::collections::BTreeSet<String>, confirmed: &[String]) -> AppResult<()> {
+        let refs = self.node_chain_refs();
+        let actual: std::collections::BTreeSet<_> = ids.iter().filter_map(|id| refs.get(id)).flatten().collect();
+        if actual != confirmed.iter().collect() {
+            return Err(AppError::Config("代理链引用已变化，请刷新列表后重新确认".into()));
+        }
+        Ok(())
+    }
+
+    /// Unconfirmed callers retain the original protection for fixed references.
     pub fn validate_node_deletion(&self, id: &str, timeout_only: bool) -> AppResult<()> {
         self.validate_probe_deletion(id, timeout_only.then_some("timeout"))
     }
 
     pub fn validate_probe_deletion(&self, id: &str, reason: Option<&str>) -> AppResult<()> {
+        self.validate_probe_result(id, reason)?;
+        let node = self.find_node(id).ok_or_else(|| AppError::NotFound(id.into()))?;
+        if self.chains.iter().any(|chain| chain.hops.iter().any(|h| matches!(h, ChainHop::Node {node_id} if node_id == id)))
+            || self.pools.iter().any(|p| matches!(&p.mode, PoolMode::Explicit {node_ids} if node_ids.iter().any(|n| n == id))) {
+            return Err(AppError::Config(format!("节点「{}」被代理链或节点池引用，请先确认删除", node.name)));
+        }
+        Ok(())
+    }
+
+    pub fn validate_probe_result(&self, id: &str, reason: Option<&str>) -> AppResult<()> {
         let stored = self
             .nodes
             .iter()
@@ -1476,31 +1516,15 @@ impl AppStore {
                 || s.node_ids.iter().any(|n| n == id) || s.rules.iter().any(|r| r.node_id.as_deref() == Some(id)))) {
             return Err(AppError::Config(format!("节点「{}」仍被选中或被规则引用", stored.node.name)));
         }
-        let node = &stored.node;
-        if self.chains.iter().any(|chain| {
-            chain
-                .hops
-                .iter()
-                .any(|hop| matches!(hop, ChainHop::Node { node_id } if node_id == id))
-        }) {
-            return Err(AppError::Config(format!(
-                "节点「{}」被代理链作为固定跳点使用，请先在代理链中移除它",
-                node.name
-            )));
-        }
-        if self.pools.iter().any(|pool| {
-            matches!(&pool.mode, PoolMode::Explicit { node_ids } if node_ids.iter().any(|entry| entry == id))
-        }) {
-            return Err(AppError::Config(format!(
-                "节点「{}」被指定节点池使用，请先把它从池中移除",
-                node.name
-            )));
-        }
         Ok(())
     }
 
     pub fn delete_node_permanently(&mut self, id: &str) -> AppResult<ProxyNode> {
         self.validate_node_deletion(id, false)?;
+        self.delete_confirmed_node(id)
+    }
+
+    pub fn delete_confirmed_node(&mut self, id: &str) -> AppResult<ProxyNode> {
         let stored = self.nodes.iter().find(|n| n.node.id == id).ok_or_else(|| AppError::NotFound(id.into()))?;
         let (subscription_id, node) = (stored.subscription_id.clone(), stored.node.clone());
         self.nodes.retain(|n| n.node.id != id);
@@ -2625,7 +2649,7 @@ impl AppStore {
             });
             return Err(AppError::Config(detail));
         }
-        if self.before_chain_sources.is_none() && (!names.is_empty() || !disabled.is_empty()) {
+        if self.before_chain_sources.is_none() && (!names.is_empty() || !disabled.is_empty() || (required.len() > 1 && !self.settings.mix_mode)) {
             self.before_chain_sources = Some(ChainSources {
                 mix: self.settings.mix_mode,
                 enabled: original.iter().filter(|s| s.enabled && s.source.contributes_nodes()).map(|s| s.id.clone()).collect(),

@@ -240,10 +240,12 @@ export function toggleFavoriteNode(id: string) {
   return invoke<boolean>("toggle_favorite_node", { id });
 }
 
-/** Hide a subscription node for good (skipped on later refreshes until
- * restored). Refuses nodes a chain hop or an explicit pool uses. */
-export function deleteNode(id: string) {
-  return invoke<void>("delete_node", { id });
+export function nodeChainRefs() {
+  return invoke<Record<string, string[]>>("node_chain_refs");
+}
+
+export function deleteNode(id: string, confirmedChains: string[] = []) {
+  return invoke<void>("delete_node", { id, confirmedChains });
 }
 
 /** Paste share-link nodes into a profile (else the selected node's, else
@@ -265,8 +267,8 @@ export function reorderNodes(ids: string[]) {
 }
 
 /** Hide several nodes at once; the batch is validated before any change. */
-export function deleteNodes(ids: string[], timeoutOnly = false, failureOnly = false) {
-  return invoke<number>("delete_nodes", { ids, timeoutOnly, failureOnly });
+export function deleteNodes(ids: string[], timeoutOnly = false, failureOnly = false, confirmedChains: string[] = []) {
+  return invoke<number>("delete_nodes", { ids, timeoutOnly, failureOnly, confirmedChains });
 }
 
 /** Nodes hidden by deleteNode, optionally limited to one subscription. */

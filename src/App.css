@@ -9652,8 +9652,9 @@ li.virt-pad {
 
 .chain-pool-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.5rem;
+  gap: .18rem .5rem;
   padding: 0.28rem 0.5rem;
   border-radius: var(--radius);
   min-width: 0;
@@ -9664,8 +9665,8 @@ li.virt-pad {
 }
 
 .chain-pool-row .chain-pool-name {
-  flex: 0 1 auto;
-  min-width: 3rem;
+  flex: 1 1 0;
+  min-width: 0;
   font-size: 0.8rem;
 }
 
@@ -9696,12 +9697,12 @@ li.virt-pad {
   vertical-align: -1px;
 }
 
-/* Keyword tokens ride inline after the pool name (full string in the row
-   title). Explicit pools have no keywords — the pill's margin-left:auto keeps
-   the metadata cluster right-aligned in both cases. */
 .chain-pool-row-kw {
-  flex: 1 1 auto;
-  min-width: 2rem;
+  order: 1;
+  flex: 0 0 100%;
+  box-sizing: border-box;
+  padding-left: 1.15rem;
+  min-width: 0;
   font-size: 0.72rem;
   color: var(--muted);
   overflow: hidden;
@@ -9709,10 +9710,26 @@ li.virt-pad {
   text-overflow: ellipsis;
 }
 
-.chain-pool-row .pill {
-  margin-left: auto;
+.chain-pool-row .pill { flex: none; }
+.pill.chain-ref, .chain-card-badges .pill.chain-ref {
+  display: inline-flex;
+  align-items: center;
   flex: none;
+  border-radius: 999px;
+  padding: .12rem .42rem;
+  background: #06231b;
+  color: #2fd67f;
+  border: 1px solid #17523b;
+  font-size: .7rem;
+  line-height: 1.2;
+  white-space: nowrap;
 }
+.node-list-name + .chain-ref, .chain-pool-members .chain-ref { margin-left: .35rem; }
+.chain-pool-members .chain-candidate-item { display: flex; align-items: center; }
+.chain-card-badges .glass-btn.chain-test { background: #80889024; color: var(--text); border-color: #949ba54d; }
+.chain-card-badges .glass-btn.chain-stop { background: #321419; color: #ff777e; border-color: #a33a45; }
+.chain-card-badges .glass-btn.primary { background: var(--accent-blue); color: var(--on-primary); border-color: var(--accent-blue); }
+.chain-card-badges .glass-btn:disabled { opacity: .34; }
 
 /* Shared inline metadata run for pool rows and chain card head badges. */
 .chain-row-meta {

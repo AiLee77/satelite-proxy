@@ -1390,6 +1390,10 @@ const en = {
   "chain.hopsCount": "{n} hops",
   "chain.usedByRuleSets": "Used by {n} rule sets",
   "chain.notUsedByRules": "Not referenced by any rule set",
+  "chain.refs": "Refs {n}",
+  "chain.refWarning": "Deleting these nodes could invalidate {n} chains. Continue?",
+  "chain.useFirst": "Click Use this chain first, then optimize once verification succeeds.",
+  "chain.verifying": "Checking chain…",
   "chain.usedByChains": "Used by {n} chains",
   "chain.confirmDeleteChain": "Delete chain “{name}”? Rules routed through it fall back to PROXY.",
 } as const;
@@ -2729,6 +2733,10 @@ const zh: Record<MessageKey, string> = {
   "chain.hopsCount": "{n} 跳",
   "chain.usedByRuleSets": "被 {n} 个规则集引用",
   "chain.notUsedByRules": "未被规则集引用",
+  "chain.refs": "引用{n}",
+  "chain.refWarning": "删除将使 {n} 条代理链的节点引用失效，可能导致整链不可用。确认继续？",
+  "chain.useFirst": "请先点击这条链的「使用此链」，通过检测后再重新选优。",
+  "chain.verifying": "整链检测中…",
   "chain.usedByChains": "被 {n} 条代理链引用",
   "chain.confirmDeleteChain": "删除代理链「{name}」？引用它的规则会回退到 PROXY。",
 };

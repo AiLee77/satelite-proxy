@@ -551,6 +551,7 @@ pub fn run() {
             commands::use_chain,
             commands::set_chain_enabled,
             commands::export_chain_mihomo_yaml,
+            commands::node_chain_refs,
             commands::list_chain_usage,
             commands::create_chain,
             commands::update_chain,

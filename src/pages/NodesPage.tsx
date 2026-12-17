@@ -12,7 +12,7 @@ import {
   getProxyStatus,
   getSettings,
   listAllNodes,
-  listChains,
+  listChains, nodeChainRefs,
   listCustomConfigNodes,
   listNodeIds,
   onNodeLatencyChanged,
@@ -39,6 +39,7 @@ import { ConfirmModal } from "../components/ConfirmModal";
 import { NodeShareModal } from "../components/NodeShareModal";
 import { RestoreDeletedNodesModal } from "../components/RestoreDeletedNodesModal";
 import { NodeDetailModal } from "../components/NodeDetailModal";
+import { ChainRefBadge } from "../components/ChainRefBadge";
 import { useI18n } from "../i18n";
 import { nodeFeatureBadges, nodeTip } from "../nodeTooltip";
 import { chainVirtualNodes, isChainId } from "../chainNode";
@@ -276,6 +277,12 @@ export function NodesPage() {
   // ⋮ 删除节点 confirmation target; ⋮ 分享 modal target; ⋮ menu "Restore
   // deleted nodes" dialog. All store-backed nodes only (custom mode is
   // read-only: its nodes are parsed from the user's own config).
+  const [refs, setRefs] = useState<Record<string, string[]>>({});
+  const affected = (ids: string[]) => [...new Set(ids.flatMap(id => refs[id] ?? []))];
+  function warning(ids: string[]) {
+    const n = affected(ids).length;
+    return n ? `\n\n${t("chain.refWarning", { n })}` : "";
+  }
   const [deleteTarget, setDeleteTarget] = useState<ProxyNode | null>(null);
   const [shareNode, setShareNode] = useState<ProxyNode | null>(null);
   const [restoreOpen, setRestoreOpen] = useState(false);
@@ -447,12 +454,14 @@ export function NodesPage() {
       // at the top of the list (see chainNode.ts); elsewhere they are hidden.
       const singboxGenerated =
         !custom && (settings.core_type ?? "singbox") === "singbox";
-      const [all, chains] = await Promise.all([
+      const [all, chains, references] = await Promise.all([
         custom
           ? applyCustomLatency(await listCustomConfigNodes(), customLatency)
           : listAllNodes(),
         singboxGenerated ? listChains().catch(() => []) : Promise.resolve([] as ProxyChain[]),
+        custom ? {} : nodeChainRefs(),
       ]);
+      setRefs(references ?? {});
       const withChains: ProxyNode[] = singboxGenerated
         ? [...chainVirtualNodes(chains ?? []), ...all]
         : all;
@@ -1192,7 +1201,7 @@ export function NodesPage() {
    *  list before changing anything. */
   async function onDeleteBatch(ids: string[], kind: "timeout" | "failure" | "search") {
     try {
-      const n = await deleteNodes(ids, kind === "timeout", kind === "failure");
+      const n = await deleteNodes(ids, kind === "timeout", kind === "failure", affected(ids));
       await reload();
       setNotice(t("nodes.deleteBatchDone", { n }));
       window.setTimeout(() => setNotice(null), 2500);
@@ -1543,6 +1552,7 @@ export function NodesPage() {
                     </span>
                     <span>
                       <div className="node-list-name">{n.name}</div>
+                      <ChainRefBadge count={refs[n.id]?.length} />
                     </span>
                     <span className="node-list-sub">
                       {/* Own ellipsis box — the cell is a flex container, so
@@ -1617,6 +1627,7 @@ export function NodesPage() {
                           covered by the single node hover card on the card
                           root (see nodeHoverTitle). */}
                       <div className="node-proto-tags">
+                        <ChainRefBadge count={refs[n.id]?.length} />
                         <code>{isChainId(n.id) ? t("nodes.chainProto") : n.protocol}</code>
                         {nodeFeatureBadges(n).map((b) => (
                           <span key={b} className="node-proto-feat">
@@ -2001,7 +2012,7 @@ export function NodesPage() {
       {deleteTarget && (
         <ConfirmModal
           title={t("nodes.deleteTitle")}
-          message={t("nodes.deleteConfirm", { name: deleteTarget.name })}
+          message={t("nodes.deleteConfirm", { name: deleteTarget.name }) + warning([deleteTarget.id])}
           confirmLabel={t("common.delete")}
           danger
           onClose={() => setDeleteTarget(null)}
@@ -2010,7 +2021,7 @@ export function NodesPage() {
             setDeleteTarget(null);
             void (async () => {
               try {
-                await deleteNode(target.id);
+                await deleteNode(target.id, affected([target.id]));
                 await reload();
               } catch (e) {
                 setError(t("nodes.deleteFailed") + ": " + String(e));
@@ -2030,11 +2041,11 @@ export function NodesPage() {
         <ConfirmModal
           title={t("nodes.deleteBatchTitle")}
           message={
-            batchTarget.kind === "failure"
+            (batchTarget.kind === "failure"
               ? t("nodes.deleteFailuresConfirm", { n: batchTarget.ids.length, unknown: batchTarget.unknown ?? 0 })
               : batchTarget.kind === "timeout"
               ? t("nodes.deleteTimedOutConfirm", { n: batchTarget.ids.length })
-              : t("nodes.deleteSearchedConfirm", { n: batchTarget.ids.length, q: query.trim() })
+              : t("nodes.deleteSearchedConfirm", { n: batchTarget.ids.length, q: query.trim() })) + warning(batchTarget.ids)
           }
           confirmLabel={t("common.delete")}
           danger
