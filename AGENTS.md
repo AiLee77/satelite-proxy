@@ -2,6 +2,7 @@
 
 ## v1.0.48 返修补充（下文同名旧说明以此为准）
 
+- §5.6、§6.2 切链耗时与重载。`state.rs::use_chain` 以 `chain_switch` 目标写两条 info 日志（`prepare_us/scope_us/enabled/disabled/mix_changed/enable_chain/kernel_mode/config_changed` 与 `path/read_us/selector_us/commit_us/close_us/total_ms`），`path` 取 `selector`（订阅范围与 Mix 未变，只切 selector，不写配置不重启）、`reload`（`Runtime::reload_chain`：旧进程继续服务时预生成并写盘，`PUT /configs?force=true` 后以仅存在于新配置的 `reload-<纳秒>` 选择器确认新出站表已装载）、`restart_fallback`（重载未确认或存在副进程委托时停核重启）。重启路径在 `runtime.rs` 另记 `restart_generate_ms/write_ms/launch_ms/ready_ms` 与 `stop_ms/start_ms`。回归 `runtime::stop_behavior_tests::reload_requires_the_new_outbound_table`。前端：`src/chainLive.ts` 保存首页对当前成员集合测得的出口 IP 与整链延迟（成员变化即作废），`ChainPage` 卡片灰字为「前置 成员 → 落地 IP · 地区 · 整链延迟」（无样本时落地显示节点名，前置段可截断、落地段不截断），池行第二行为「第 N 跳前置/落地 · 成员 · 整链延迟」，订阅名、切换原因和排除统计只在悬停提示；地区名由 `src/regionName.ts` 与首页共用。
 - §5.1、§5.6、§6.2 切链提速。`state.rs::use_chain` 只确认本地 selector 并保存，失败回滚。固定链和手动池不做切链探测。自动池优先上次非冷却路径，提交后唤醒 `chain_selection.rs` 后台双目标检测。按会话、链、候选路径及目标缓存成功 10 分钟，主动选优、当前路径巡检与故障复验强制实测。每轮五路并行，按顺位故障转移，`App.tsx` 监听 `chain-failover` 提示成功或耗尽。旧轮次不得覆盖新选择。
 
 - §1、§8 Windows 浏览器回归由 `D:\Playwright-Portable\run-ui-tests.ps1` 按清单运行十项，`scripts/ui-smoke/session.mjs` 在当前应用注入模拟桥。链专项单独运行 `scripts/run-chain-mock.ps1`，冷却文件测试在 `chain_selection/health.rs::cooldown_tests`。范围和警告见 `docs/v1048-audit.md`、`docs/v1048-clippy.txt`。

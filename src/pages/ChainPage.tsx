@@ -46,6 +46,8 @@ import { SolidSelect } from "../components/SolidSelect";
 import { ErrorModal } from "../components/ErrorModal";
 import { ChainRefs, ChainRefBadge } from "../components/ChainRefBadge";
 import { useI18n } from "../i18n";
+import { onChainSample, readChainSample, type ChainLiveSample } from "../chainLive";
+import { countryDisplayName } from "../regionName";
 import type {
   ChainDiagnosis,
   ChainHop,
@@ -69,6 +71,51 @@ function hopLabel(
   }
   const p = poolById.get(hop.pool_id);
   return p ? { text: p.name, stale: false } : { text: "—", stale: true };
+}
+
+/** Exit segment shared by the pool row tooltip and the card subtitle:
+ *  "IP · region" like the dashboard, or the exit node's name when no exit
+ *  IP has been measured yet. */
+function exitLabel(
+  exit: { ip: string; countryCode?: string | null } | null,
+  fallback: string,
+  locale: string,
+): string {
+  if (!exit?.ip) return fallback;
+  return [exit.ip, exit.countryCode ? countryDisplayName(exit.countryCode, locale) : null].filter(Boolean).join(" · ");
+}
+
+const stripProtocol = /\s*(?:[|·｜-]\s*|[\[(（])(?:anytls|vless|vmess|trojan|ss|shadowsocks|hysteria2?|hy2|tuic|socks5?|http|wireguard)[\])）]?\s*$/i;
+
+type Subtitle = { front: string; rest: string; full: string };
+type TFn = ReturnType<typeof useI18n>["t"];
+
+/** Grey line under the chain name, one line for both hops:
+ *  "relay member  →  exit IP · region · chain latency". Only the relay member
+ *  truncates (`front`); the exit and latency (`rest`) stay fully visible. */
+function chainSubtitle(
+  live: ChainSelectionStatus,
+  chain: ProxyChain,
+  nodeById: Map<string, ProxyNode>,
+  sample: ChainLiveSample | null,
+  locale: string,
+  t: TFn,
+): Subtitle | null {
+  const last = chain.hops[chain.hops.length - 1];
+  const isExitPool = (pool: string) => last.kind === "pool" && last.pool_id === pool;
+  const name = (id: string | undefined) => (id ? nodeById.get(id)?.name.replace(stripProtocol, "") ?? "—" : "—");
+  const exitMember = live.members.find(([pool]) => isExitPool(pool));
+  const relayMember = live.members.find(([pool]) => !isExitPool(pool));
+  const first = chain.hops[0];
+  const relayName = name(relayMember?.[1] ?? (first.kind === "node" ? first.node_id : undefined));
+  // Fixed exit hop: its node name stands in until an exit IP has been measured.
+  const exitNode = name(exitMember?.[1] ?? (last.kind === "node" ? last.node_id : undefined));
+  const ms = sample?.ms ?? live.ms;
+  const latency = live.busy ? t("chain.optimizing") : ms == null ? "—" : `${ms} ms`;
+  const exit = exitLabel(sample?.exit ?? null, exitNode, locale);
+  const front = `${t("chain.currentRelay", { name: relayName })} → `;
+  const rest = `${t("chain.currentExit", { name: exit })} · ${latency}`;
+  return { front, rest, full: `${front}${t("chain.currentExit", { name: exitNode })} · ${rest}` };
 }
 
 /** Client-side mirror of a keyword pool's include/exclude name filter —
@@ -433,7 +480,7 @@ function RowMenu({
 }
 
 function PoolRow({
-  summary, optimize, source,
+  summary, optimize, source, role, detail,
   pool,
   nodes,
   usedByChains,
@@ -444,7 +491,12 @@ function PoolRow({
   onDelete,
 }: {
   source?: string;
+  /** "第 1 跳前置" style role of this pool in the chain currently in use. */
+  role?: string;
+  /** Member · whole-chain latency; switch reason and exclusions live in the tooltip. */
   summary?: string;
+  /** Hover-only detail: source/keywords, recent switch reason, exclusions. */
+  detail?: string;
   optimize?: () => void;
   pool: NodePool;
   nodes: ProxyNode[];
@@ -475,7 +527,9 @@ function PoolRow({
       ...exclude.map((k) => `−${k}`),
     ].join(" ");
   }
-  const description = [source || keywords || t("chain.poolModeExplicit"), summary].filter(Boolean).join(" · ");
+  const fallback = t(role ? "chain.poolIdle" : "chain.poolModeExplicit");
+  const line = [role, summary ?? (pool.selection?.automatic ? role ? undefined : t("chain.fastest") : undefined)].filter(Boolean).join(" · ") || fallback;
+  const description = [source || keywords || t("chain.poolModeExplicit"), detail ?? summary].filter(Boolean).join(" · ");
   return (
     <div className="chain-pool-row">
       <span className="chain-pool-name" title={pool.name}>
@@ -484,7 +538,7 @@ function PoolRow({
         </span>
         {pool.name}
       </span>
-      <span className="chain-pool-row-kw" title={description}>{description}</span>
+      <span className={`chain-pool-row-kw${role && !summary ? " pending" : ""}`} title={description}>{line}</span>
       <span className={`pill ${pool.mode.mode === "explicit" ? "target-node" : "target-smart"}`}>
         {pool.mode.mode === "explicit" ? t("chain.poolModeExplicit") : pool.mode.mode === "keyword" ? t("chain.poolModeKeyword") : t("chain.poolModeSubscription")}
       </span>
@@ -1657,6 +1711,23 @@ export function ChainPage() {
   }
   useVisibleInterval(refreshSelection, 3000);
   const live = selection && current === `chain:${selection.chain_id}` ? selection : null;
+  const { locale } = useI18n();
+  /** Dashboard's own exit-IP + whole-chain reading for the live member set. */
+  const [liveSample, setLiveSample] = useState<ChainLiveSample | null>(null);
+  useEffect(() => onChainSample(() => setLiveSample(live ? readChainSample(`chain:${live.chain_id}`, JSON.stringify(live.members)) : null)), [live]);
+  useEffect(() => { setLiveSample(live ? readChainSample(`chain:${live.chain_id}`, JSON.stringify(live.members)) : null); }, [live]);
+  const sample = live && liveSample?.selection === `chain:${live.chain_id}` && liveSample.members === JSON.stringify(live.members) ? liveSample : null;
+
+  /** "第 1 跳前置" / "第 2 跳落地" for a pool while its chain is the live selection. */
+  function poolRole(poolId: string): string | undefined {
+    if (!live) return undefined;
+    const chain = chains.find(c => c.id === live.chain_id);
+    const index = chain?.hops.findIndex(h => h.kind === "pool" && h.pool_id === poolId) ?? -1;
+    if (!chain || index < 0) return undefined;
+    const exit = index === chain.hops.length - 1;
+    return t(exit ? "chain.poolRoleExit" : "chain.poolRoleRelay", { n: index + 1 });
+  }
+
   const optimize = (id: string) => async () => {
     if (current !== `chain:${id}`) { setError(t("chain.useFirst")); return; }
     if (optimizing || checking || live?.busy) { setNotice(t("chain.optimizing")); return; }
@@ -1665,13 +1736,23 @@ export function ChainPage() {
     catch (e) { setError(String(e)); }
     finally { setOptimizing(false); }
   };
-  function summary(poolId?: string) {
+  /** Visible pool line: "current member · whole-chain latency". The reason and
+   *  exclusion counts are hover-only, so the second row stays short. */
+  function summary(poolId?: string): string | undefined {
     if (!live) return undefined;
     const members = live.members.filter(([id]) => !poolId || id === poolId);
     if (!members.length) return undefined;
+    const who = members.map(([, id]) => nodeById.get(id)?.name.replace(stripProtocol, "") ?? "—").join(" → ");
+    const ms = live.busy || optimizing ? t("chain.optimizing") : live.ms == null ? "—" : `${live.ms} ms`;
+    return [who, ms].join(" · ");
+  }
+  /** Hover text for the same pool: why the member was chosen and what is excluded. */
+  function poolDetail(poolId?: string): string | undefined {
+    if (!live) return undefined;
+    if (poolId && !live.members.some(([id]) => id === poolId)) return undefined;
     const reason = live.reason && live.reason !== "monitor" ? t(`chain.${live.reason}`) : "";
     const exclusions = Object.entries(live.excluded).filter(([, n]) => n).map(([key, n]) => `${key} ${n}`).join(", ");
-    return [members.map(([, id]) => nodeById.get(id)?.name ?? "—").join(" → "), live.busy || optimizing ? t("chain.optimizing") : live.ms == null ? "—" : `${live.ms} ms`, reason, live.error, exclusions && `${t("chain.exclusions")} ${exclusions}`].filter(Boolean).join(" · ");
+    return [reason, live.error, exclusions && `${t("chain.exclusions")} ${exclusions}`].filter(Boolean).join(" · ");
   }
   useEffect(() => {
     if (!notice) return;
@@ -1807,7 +1888,9 @@ export function ChainPage() {
                 pool={p}
                 nodes={nodes}
                 source={p.mode.mode === "subscription" ? sourceNames[p.mode.subscription_id] ?? t("chain.poolModeSubscription") : undefined}
-                summary={summary(p.id) ?? (p.selection?.automatic ? t("chain.fastest") : undefined)}
+                role={poolRole(p.id)}
+                summary={summary(p.id)}
+                detail={poolDetail(p.id)}
                 optimize={live?.members.some(([id]) => id === p.id) ? optimize(live.chain_id) : undefined}
                 usedByChains={poolChainCount.get(p.id) ?? 0}
                 flipUp={i >= Math.ceil(pools.length / 2)}
@@ -1839,13 +1922,9 @@ export function ChainPage() {
               const issues = c.hops.map(hopIssue);
               const issue = issues.find(Boolean);
               const title = c.name_manual === false ? c.hops.map(h => hopLabel(h, nodeById, poolById).text).join(" → ") : c.name;
-              const members = live?.chain_id === c.id ? live.members.flatMap(([pool, id]) => {
-                const node = nodeById.get(id);
-                if (!node) return [];
-                const name = node.name.replace(/\s*(?:[|·｜-]\s*|[\[(（])(?:anytls|vless|vmess|trojan|ss|shadowsocks|hysteria2?|hy2|tuic|socks5?|http|wireguard)[\])）]?\s*$/i, "");
-                const last = c.hops[c.hops.length - 1];
-                return [t(last.kind === "pool" && last.pool_id === pool ? "chain.currentExit" : "chain.currentRelay", { name })];
-              }).join(" · ") : "";
+              // One grey line for both hops: "relay member → exit IP · region · chain latency".
+              // The relay name may truncate; the IP/region and latency never do.
+              const subtitle = live?.chain_id === c.id ? chainSubtitle(live, c, nodeById, sample, locale, t) : null;
               const inUse = !issue && c.enabled !== false && current === `chain:${c.id}`;
               const canOptimize = c.enabled !== false && c.hops.some((h, index) => {
                 const policy = h.kind === "pool" && poolById.get(h.pool_id)?.selection;
@@ -1856,7 +1935,7 @@ export function ChainPage() {
                   <div className="chain-card-head">
                     <div className="chain-card-title">
                       <div className="chain-card-name" title={title}>{title}</div>
-                      {members && <div className="chain-card-members" title={members}>{members}</div>}
+                      {subtitle && <div className="chain-card-members" title={subtitle.full}><span className="chain-relay">{subtitle.front}</span><span className="chain-exit">{subtitle.rest}</span></div>}
                     </div>
                     <span className="chain-card-badges">
                       <span className="chain-row-meta">

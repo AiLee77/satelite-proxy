@@ -17,6 +17,7 @@ try {
     const pool = {id:'p',name:'flow-' + 'very-long-name-'.repeat(10),selection:{automatic:true,monitor:true},mode:{mode:'subscription',subscription_id:'s'}};
     let status = null;
     window.calls = [];
+    window.__setMembers = members => { status = {...status, members}; };
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener(){}};
     const callbacks = [];
     window.__TAURI_INTERNALS__ = {
@@ -40,7 +41,7 @@ try {
           get_settings:settings, get_proxy_status:{...settings,running:true,runtime_source:'generated',mixed_port:2080,api_port:19090,up_speed:0,down_speed:0,upload_total:0,download_total:0},
           list_chains:[chain],list_pools:[pool],list_chain_usage:{},node_chain_refs:{first:['c'],backup:['c'],exit:['c']},chain_selection_status:status,
           list_all_nodes:nodes,list_subscription_nodes:nodes,list_subscriptions:[{id:'s',name:'Example',enabled:true,source_kind:'url'}],
-          get_core_info:{},get_lan_ip:'127.0.0.1', 'plugin:event|listen':1,'plugin:app|version':'1.0.48',
+          get_core_info:{},get_lan_ip:'127.0.0.1', check_exit_ip:{ip:'203.0.113.7',countryCode:'HK',viaProxy:true,source:'mock'}, check_ip_metadata:{ip:'203.0.113.7'}, measure_chain_latency:157, 'plugin:event|listen':1,'plugin:app|version':'1.0.48',
         })[cmd] ?? null);
       },
     };
@@ -58,9 +59,34 @@ try {
   await card.getByText('使用此链').waitFor();
   await page.evaluate(()=>window.failover({payload:true}));
   await page.getByText(/已自动切换到验证通过的成员/).waitFor();
-  assert.match(await pool.innerText(), /backup.*157 ms/);
+  // Pool row: hop role · member · whole-chain latency; no subscription name, reason/exclusions hover-only.
+  const rowText = pool.locator('.chain-pool-row-kw');
+  assert.equal((await rowText.innerText()).trim(), '第 1 跳前置 · backup · 157 ms');
+  assert.doesNotMatch(await pool.innerText(), /Example|首次选择|已排除|故障转移/);
+  const tip = await rowText.getAttribute('data-fast-tip') ?? await rowText.getAttribute('title');
+  assert.match(tip ?? '', /故障转移/);
+  assert.match(tip ?? '', /已排除 cooldown 1/);
   assert.equal(await card.locator('.chain-card-name').innerText(),'Example chain');
-  assert.equal(await card.locator('.chain-card-members').innerText(),'当前前置：backup');
+  // No exit IP measured yet (dashboard not visited): fall back to the exit node's name.
+  assert.equal(await card.locator('.chain-card-members').textContent(),'前置 backup → 落地 exit · 157 ms');
+  // Relay member truncates first; exit + latency never do.
+  const fit = await card.locator('.chain-card-members').evaluate(el => {
+    const [relay, exit] = el.querySelectorAll('span');
+    return { relayShrinks: relay.scrollWidth >= relay.clientWidth && getComputedStyle(relay).flexShrink === '1', exitWhole: exit.scrollWidth <= exit.clientWidth && getComputedStyle(exit).flexShrink === '0' };
+  });
+  assert.ok(fit.exitWhole && fit.relayShrinks, JSON.stringify(fit));
+  // Dashboard sample: IP · region like the home readout, same latency value.
+  await nav.filter({hasText:/^概览$/}).click();
+  await page.locator('.dashboard-page').first().waitFor();
+  await page.waitForFunction(() => window.calls.some(([c]) => c === 'measure_chain_latency'));
+  await page.waitForFunction(() => window.calls.some(([c]) => c === 'check_exit_ip'));
+  await nav.filter({hasText:/^代理链$/}).click();
+  await card.getByText('使用中').waitFor();
+  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent.includes('203.0.113.7'));
+  assert.equal(await card.locator('.chain-card-members').textContent(),'前置 backup → 落地 203.0.113.7 · 香港 · 157 ms');
+  // A member change invalidates the sample: back to the exit node name, never a stale IP.
+  await page.evaluate(() => { window.__setMembers?.([['p','other']]); });
+
   const colors = await page.locator('.chain-pool-row .pill,.chain-active,.chain-card-badges .glass-btn').evaluateAll(els => els.map(el => {
     const css = getComputedStyle(el);
     return [css.backgroundColor, css.color, css.borderRadius, css.opacity];

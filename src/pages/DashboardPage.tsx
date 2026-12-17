@@ -25,6 +25,7 @@ import {
   smartSwitchNow,
   stopProxy,
   measureChainLatency,
+  chainSelectionStatus,
   testNodesLatency,
   updateSettings,
 } from "../api";
@@ -38,6 +39,8 @@ import { useI18n } from "../i18n";
 import { ErrorModal } from "../components/ErrorModal";
 import { IpDetailModal, QUALITY_KEYS, TYPE_KEYS } from "../components/IpDetailModal";
 import { chainIdOf, isChainId } from "../chainNode";
+import { countryDisplayName } from "../regionName";
+import { onChainSample, rememberChainSample } from "../chainLive";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
 import { HeroVisual } from "../components/HeroVisual";
@@ -146,25 +149,6 @@ function latencyClass(ms?: number | null) {
   return "lat-slow";
 }
 
-/** Country code overrides, kept in sync with nodeGroups.ts REGIONS table. */
-const COUNTRY_NAME_OVERRIDES_ZH: Record<string, string> = {
-  HK: "香港",
-  TW: "台湾",
-};
-
-/** Country code → localized region name (zh: "US" → "美国") via CLDR.
- *  Falls back to the raw code on invalid codes / engines without the API. */
-function countryDisplayName(cc: string, locale: string): string {
-  const code = cc.toUpperCase();
-  if (locale !== "en" && COUNTRY_NAME_OVERRIDES_ZH[code]) {
-    return COUNTRY_NAME_OVERRIDES_ZH[code];
-  }
-  try {
-    return new Intl.DisplayNames([locale], { type: "region" }).of(code) || cc;
-  } catch {
-    return cc;
-  }
-}
 
 /** Uptime from core_started_at (unix secs) to now, as "HH:MM:SS". */
 function fmtUptime(startedAt?: number | null) {
@@ -268,6 +252,9 @@ export function DashboardPage({
   const [modeBusy, setModeBusy] = useState(false);
   const [latencyProbing, setLatencyProbing] = useState(false);
   const [chainDelay, setChainDelay] = useState<{ id: string; ms: number | null } | null>(null);
+  // Members of the chain in use (`[pool, member]`), for the shared exit sample.
+  const [chainMembers, setChainMembers] = useState<[string, string][]>([]);
+  useEffect(() => onChainSample(() => undefined), []);
   const delayVersion = useRef(0);
   /** Exit-IP half of the network-probe card. A monotonically increasing
    *  version stamps each probe so a slow stale answer can never overwrite
@@ -815,6 +802,8 @@ function coreDisplayName(kind: string | null | undefined): string {
       setLatencyProbing(true);
       try {
         const ms = await measureChainLatency(chainIdOf(currentNodeId));
+        const status = await chainSelectionStatus().catch(() => null);
+        if (status?.chain_id === chainIdOf(currentNodeId) && status.members.length) setChainMembers(status.members);
         if (delayVersion.current === version) setChainDelay({ id: currentNodeId, ms });
       } catch {
         if (delayVersion.current === version) setChainDelay({ id: currentNodeId, ms: null });
@@ -955,6 +944,14 @@ function coreDisplayName(kind: string | null | undefined): string {
           : t("dashboard.disconnected");
 
   const chainSelected = isChainId(currentNodeId) && !customRuntime;
+  // Share the dashboard's own reading (same IP probe, same chain latency call)
+  // with the Proxy Chain page. Keyed by the live member set: a background
+  // failover changes the exit, so the previous IP must not follow it.
+  useEffect(() => {
+    const ms = chainDelay?.id === currentNodeId ? chainDelay.ms : null;
+    const valid = isChainId(currentNodeId) && running && exitIp?.viaProxy && chainMembers.length > 0;
+    rememberChainSample(valid ? { selection: currentNodeId, members: JSON.stringify(chainMembers), exit: exitIp, ms } : null);
+  }, [currentNodeId, running, chainDelay, exitIp, chainMembers]);
   const chainResult = chainDelay?.id === currentNodeId ? chainDelay : null;
   const chainLatencyText = !running ? "—" : latencyProbing || !chainResult
     ? t("nodes.testingAria") : chainResult.ms == null ? t("nodes.probeFailed") : fmtLatency(chainResult.ms);

@@ -377,7 +377,9 @@ mod kernel_selection_poll_tests {
         let (release_tx, release_rx) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut socket, _) = listener.accept().expect("accept selector request");
-            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
             let mut request = Vec::new();
             let mut buf = [0u8; 1024];
             loop {
@@ -386,9 +388,16 @@ mod kernel_selection_poll_tests {
                 request.extend_from_slice(&buf[..count]);
                 if let Some(end) = request.windows(4).position(|w| w == b"\r\n\r\n") {
                     let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
-                    let length: usize = headers.lines().find_map(|line| line.strip_prefix("content-length:"))
-                        .expect("selector body length").trim().parse().unwrap();
-                    if request.len() >= end + 4 + length { break; }
+                    let length: usize = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .expect("selector body length")
+                        .trim()
+                        .parse()
+                        .unwrap();
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
                 }
             }
             seen_tx.send(()).expect("signal request received");
@@ -899,46 +908,96 @@ impl AppState {
         if let Some(chain) = id.strip_prefix(crate::config::CHAIN_SELECTION_PREFIX) {
             // Some snapshots only contain ["proxy"]. Attribute those to the
             // selected chain in this API session, never to another plan.
-            return api.chain_plans.iter().find(|p| p.id == chain).map(|p| p.group.clone());
+            return api
+                .chain_plans
+                .iter()
+                .find(|p| p.id == chain)
+                .map(|p| p.group.clone());
         }
         store.find_node(id).map(|n| n.name.clone())
     }
 
-    pub fn use_chain(&self, app: &tauri::AppHandle, id: &str) -> AppResult<(bool, Vec<String>, Vec<String>)> {
+    pub fn use_chain(
+        &self,
+        app: &tauri::AppHandle,
+        id: &str,
+    ) -> AppResult<(bool, Vec<String>, Vec<String>)> {
         use crate::error::AppError;
+        let total = Instant::now();
         let _guard = self.begin_core_transition()?;
         let mut next = self.lock_store().clone();
+        let prepared = Instant::now();
         let was_enabled = next.chains.iter().any(|c| c.id == id && c.enabled);
         next.set_chain_enabled(id, true)?;
         let old_mix = next.settings.mix_mode;
         let (names, disabled) = next.prepare_chain_sources(id)?;
+        let scoped = Instant::now();
         let mix = !old_mix && next.settings.mix_mode;
-        if let Some(old) = next.settings.current_node_id.as_ref().filter(|n| !n.starts_with("chain:")) {
+        if let Some(old) = next
+            .settings
+            .current_node_id
+            .as_ref()
+            .filter(|n| !n.starts_with("chain:"))
+        {
             next.settings.before_chain_node = Some(old.clone());
         }
         let was_kernel = apply_selected_node(&mut next.settings, format!("chain:{id}"), true);
         let chain = next.chains.iter().find(|c| c.id == id).unwrap();
         let group = crate::config::chain_hop_outbound_tag(chain, chain.hops.len() - 1);
-        let previous = self.lock_runtime().clash_api_clone().filter(|a| a.is_active())
+        let previous = self
+            .lock_runtime()
+            .clash_api_clone()
+            .filter(|a| a.is_active())
             .ok_or_else(|| AppError::Core("请先在首页启动 sing-box，再使用此链".into()))?;
-        let rebuild = !was_enabled || was_kernel || mix || !names.is_empty() || !disabled.is_empty();
+        let scope_changed = mix || !names.is_empty() || !disabled.is_empty();
+        let rebuild = !was_enabled || was_kernel || scope_changed;
+        app_log::info("chain_switch", format!("prepare_us={} scope_us={} enabled={} disabled={} mix_changed={mix} enable_chain={} kernel_mode={was_kernel} config_changed={rebuild}", (prepared-total).as_micros(), (scoped-prepared).as_micros(), names.len(), disabled.len(), !was_enabled));
         let resources = self.resource_dir.as_deref();
-        if rebuild { self.pre_authorize_setuid_if_needed(resources)?; }
-        let prior_tag = if was_kernel { None } else {
-            previous.proxy_group_now_with_timeout("proxy", Duration::from_secs(2))?.map(|tag| {
-                previous.chain_plans.iter().find(|p| p.candidates.iter().any(|c| c.tag == tag))
-                    .map_or(tag, |p| p.group.clone())
-            })
+        let mut path = "selector";
+        let mut runtime_changed = false;
+        let reading = Instant::now();
+        let prior_tag = if was_kernel {
+            None
+        } else {
+            previous
+                .proxy_group_now_with_timeout("proxy", Duration::from_secs(2))?
+                .map(|tag| {
+                    previous
+                        .chain_plans
+                        .iter()
+                        .find(|p| p.candidates.iter().any(|c| c.tag == tag))
+                        .map_or(tag, |p| p.group.clone())
+                })
         };
+        let read_us = reading.elapsed().as_micros();
+        let mut selector_us = 0;
+        let mut commit_us = 0;
+        let mut close_us = 0;
         // Confirm local selectors before committing. Remote verification runs after commit.
         let result = (|| -> AppResult<()> {
             let api = if rebuild {
-                let mut runtime = self.lock_runtime();
-                runtime.restart_core(&self.app_data_dir, resources, &mut next)?;
-                runtime.clash_api_clone().ok_or_else(|| AppError::Core("链路内核未就绪".into()))?
-            } else { previous.clone() };
-            let activation = crate::chain_selection::health::activate(app, &api, id, &group)
-                .map_err(AppError::Core)?;
+                path = "reload";
+                let reloaded = self
+                    .lock_runtime()
+                    .reload_chain(&self.app_data_dir, &next)?;
+                runtime_changed = true;
+                if !reloaded {
+                    path = "restart_fallback";
+                    self.pre_authorize_setuid_if_needed(resources)?;
+                    self.lock_runtime()
+                        .restart_core(&self.app_data_dir, resources, &mut next)?;
+                }
+                self.lock_runtime()
+                    .clash_api_clone()
+                    .ok_or_else(|| AppError::Core("链路内核未就绪".into()))?
+            } else {
+                previous.clone()
+            };
+            let selecting = Instant::now();
+            let activation = crate::chain_selection::health::activate(app, &api, id, &group);
+            selector_us = selecting.elapsed().as_micros();
+            let activation = activation.map_err(AppError::Core)?;
+            let saving = Instant::now();
             let _persistence = self.lock_store_persistence();
             let mut store = self.lock_store();
             // Reapply to the latest store to preserve concurrent latency and UI writes.
@@ -946,7 +1005,9 @@ impl AppState {
             commit.set_chain_enabled(id, true)?;
             commit.prepare_chain_sources(id)?;
             if commit.enabled_node_subscriptions() != next.enabled_node_subscriptions()
-                || serde_json::to_value((&commit.chains, &commit.pools)).ok() != serde_json::to_value((&next.chains, &next.pools)).ok() {
+                || serde_json::to_value((&commit.chains, &commit.pools)).ok()
+                    != serde_json::to_value((&next.chains, &next.pools)).ok()
+            {
                 return Err(AppError::Config("切换期间链路配置已变化，请重试".into()));
             }
             commit.settings.before_chain_node = next.settings.before_chain_node.clone();
@@ -956,19 +1017,29 @@ impl AppState {
             drop(store);
             drop(_persistence);
             crate::chain_selection::health::publish(app, &api, id, activation);
-            if next.settings.close_connections_on_switch { let _ = api.close_all_connections(); }
+            commit_us = saving.elapsed().as_micros();
+            let closing = Instant::now();
+            if next.settings.close_connections_on_switch {
+                let _ = api.close_all_connections();
+            }
+            close_us = closing.elapsed().as_micros();
             Ok(())
         })();
+        app_log::info("chain_switch", format!("path={path} read_us={read_us} selector_us={selector_us} commit_us={commit_us} close_us={close_us} elapsed_ms={} ok={}", total.elapsed().as_millis(), result.is_ok()));
         if let Err(err) = result {
-            if rebuild {
+            if runtime_changed {
                 let mut runtime = self.lock_runtime();
                 let mut original = self.lock_store().clone();
-                let status = runtime.restart_core(&self.app_data_dir, resources, &mut original)
+                let status = runtime
+                    .restart_core(&self.app_data_dir, resources, &mut original)
                     .map_err(|e| AppError::Core(format!("{err}；恢复原配置失败：{e}")))?;
                 self.cache_status(&status);
-                if status.system_proxy { self.record_proxy_ownership(status.mixed_port); }
+                if status.system_proxy {
+                    self.record_proxy_ownership(status.mixed_port);
+                }
                 if let (Some(api), Some(tag)) = (runtime.clash_api_clone(), prior_tag) {
-                    api.select_proxy("proxy", &tag).map_err(|e| AppError::Core(format!("{err}；恢复原选择失败：{e}")))?;
+                    api.select_proxy("proxy", &tag)
+                        .map_err(|e| AppError::Core(format!("{err}；恢复原选择失败：{e}")))?;
                 }
             } else if let Some(tag) = prior_tag {
                 previous.select_proxy("proxy", &tag)?;
@@ -977,9 +1048,15 @@ impl AppState {
         }
         let status = self.lock_runtime().status(&self.lock_store());
         self.cache_status(&status);
-        if status.system_proxy { self.record_proxy_ownership(status.mixed_port); }
+        if status.system_proxy {
+            self.record_proxy_ownership(status.mixed_port);
+        }
         drop(_guard);
         crate::chain_selection::health::WAKE.notify_one();
+        app_log::info(
+            "chain_switch",
+            format!("path={path} total_ms={}", total.elapsed().as_millis()),
+        );
         Ok((mix, names, disabled))
     }
 
@@ -1110,7 +1187,13 @@ impl AppState {
             .filter(|r| !r.id.is_empty())
             .filter_map(|r| {
                 store
-                    .record_latency(&r.id, r.latency_ms, r.tested_at, &r.method, r.error.as_deref())
+                    .record_latency(
+                        &r.id,
+                        r.latency_ms,
+                        r.tested_at,
+                        &r.method,
+                        r.error.as_deref(),
+                    )
                     .then(|| NodeLatencyChange {
                         id: r.id.clone(),
                         name: r.name.clone(),
@@ -1574,19 +1657,24 @@ impl AppState {
             );
             kind
         };
-        if manual && !node_id.starts_with(crate::config::CHAIN_SELECTION_PREFIX)
-            && self.with_store(|s| Ok(s.has_chain_sources()))? {
+        if manual
+            && !node_id.starts_with(crate::config::CHAIN_SELECTION_PREFIX)
+            && self.with_store(|s| Ok(s.has_chain_sources()))?
+        {
             // The running selector still contains the chain-only profiles.
             // Commit the restored selection before rebuilding that selector.
             let _persistence = self.lock_store_persistence();
             let mut store = self.lock_store();
             if store.settings.runtime_source().is_custom() || store.find_node(node_id).is_none() {
-                return Err(crate::error::AppError::Config("该节点已失效，请刷新节点列表".into()));
+                return Err(crate::error::AppError::Config(
+                    "该节点已失效，请刷新节点列表".into(),
+                ));
             }
             let mut next = store.clone();
             next.restore_chain_sources(Some(node_id));
-            let pick = next.settings.current_node_id.clone().ok_or_else(||
-                crate::error::AppError::Config("原订阅没有可恢复的普通节点，请检查订阅".into()))?;
+            let pick = next.settings.current_node_id.clone().ok_or_else(|| {
+                crate::error::AppError::Config("原订阅没有可恢复的普通节点，请检查订阅".into())
+            })?;
             apply_selected_node(&mut next.settings, pick, true);
             next.save(&self.store_path)?;
             *store = next;
@@ -1689,10 +1777,17 @@ impl AppState {
         let node_id = node_id.to_string();
         let (settings, was_kernel) = self.with_store_mut(|store| {
             if node_id.starts_with(crate::config::CHAIN_SELECTION_PREFIX) {
-                if let Some(old) = store.settings.current_node_id.as_ref().filter(|id| !id.starts_with(crate::config::CHAIN_SELECTION_PREFIX)) {
+                if let Some(old) = store
+                    .settings
+                    .current_node_id
+                    .as_ref()
+                    .filter(|id| !id.starts_with(crate::config::CHAIN_SELECTION_PREFIX))
+                {
                     store.settings.before_chain_node = Some(old.clone());
                 }
-            } else { store.settings.before_chain_node = None; }
+            } else {
+                store.settings.before_chain_node = None;
+            }
             let was_kernel = apply_selected_node(&mut store.settings, node_id, manual);
             Ok((store.settings.clone(), was_kernel))
         })?;

@@ -177,6 +177,19 @@ impl ClashApi {
         Ok(())
     }
 
+    /// A successful PUT alone cannot prove that sing-box installed new outbounds.
+    pub(crate) fn reload_chain_config(&self, path: &std::path::Path, marker: &str) -> bool {
+        let result = shared_agent()
+            .put(&format!("{}/configs?force=true", self.base))
+            .set("Authorization", &auth(&self.secret))
+            .timeout(Duration::from_secs(2))
+            .send_json(serde_json::json!({"path": path}));
+        if !result.is_ok_and(|response| (200..300).contains(&response.status())) {
+            return false;
+        }
+        matches!(self.proxy_group_now_with_timeout(marker, Duration::from_millis(500)), Ok(Some(tag)) if tag == "direct")
+    }
+
     /// Switch selector/urltest group `proxy` to outbound `name` (tag).
     pub fn select_proxy(&self, group: &str, name: &str) -> AppResult<()> {
         let body = serde_json::json!({ "name": name });
