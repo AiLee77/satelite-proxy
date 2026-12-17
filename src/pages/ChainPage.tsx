@@ -1630,10 +1630,26 @@ export function ChainPage() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  function hopIssue(h: ChainHop, index: number): string | null {
+    const n = index + 1;
+    if (h.kind === "node") return nodeById.has(h.node_id) ? null : t("chain.missingNode", { n });
+    const pool = poolById.get(h.pool_id);
+    if (!pool) return t("chain.missingPool", { n });
+    const mode = pool.mode;
+    const populated = mode.mode === "explicit" ? mode.node_ids.some(id => nodeById.has(id))
+      : mode.mode === "subscription" ? nodes.some(node => node.subscription_id === mode.subscription_id)
+      : nodes.some(node => poolKeywordMatch(node.name, mode.include, mode.exclude));
+    return populated ? null : t("chain.emptyPool", { n });
+  }
+
   async function act(c: ProxyChain, action: "toggle" | "copy" | "use" | "diag") {
     setNotice("");
     setError(null);
     try {
+      if (action === "use" || action === "diag" || (action === "toggle" && c.enabled === false)) {
+        const issue = c.hops.map(hopIssue).find(Boolean);
+        if (issue) throw `${issue}\n${t("chain.repairHop")}`;
+      }
       if (action === "toggle") await setChainEnabled(c.id, c.enabled === false);
       else if (action === "use") {
         const [mix, names, disabled = []] = await useProxyChain(c.id);
@@ -1762,6 +1778,8 @@ export function ChainPage() {
           <div className="chain-list">
             {chains.map((c, i) => {
               const usageNames = chainUsage[c.id] ?? [];
+              const issues = c.hops.map(hopIssue);
+              const issue = issues.find(Boolean);
               return (
                 <div key={c.id} className="card chain-card">
                   <div className="chain-card-head">
@@ -1772,11 +1790,11 @@ export function ChainPage() {
                       <span className="chain-row-meta">
                         {t("chain.hopsCount", { n: c.hops.length })}
                       </span>
-                      <span className="chain-card-usage" title={usageNames.join(" · ")}>
-                        {c.enabled === false ? t("chain.off") : current === `chain:${c.id}` ? t("chain.inUse") : t("chain.on")}
+                      <span className="chain-card-usage" title={issue || usageNames.join(" · ")} style={issue ? { color: "var(--danger)" } : undefined}>
+                        {issue ? t("chain.invalid") : c.enabled === false ? t("chain.off") : current === `chain:${c.id}` ? t("chain.inUse") : t("chain.on")}
                       </span>
                       <GlassButton disabled={c.enabled === false} title={t("chain.diag")} onClick={() => void act(c, "diag")}>{t("chain.test")}</GlassButton>
-                      <GlassButton disabled={c.enabled === false || current === `chain:${c.id}`} title={t("chain.useHint")} onClick={() => void act(c, "use")}>{t("chain.use")}</GlassButton>
+                      <GlassButton disabled={!issue && (c.enabled === false || current === `chain:${c.id}`)} title={issue || t("chain.useHint")} onClick={() => void act(c, "use")}>{t("chain.use")}</GlassButton>
                       <GlassButton onClick={() => void act(c, "toggle")}>{t(c.enabled === false ? "chain.turnOn" : "chain.turnOff")}</GlassButton>
                       <RowMenu
                         id={`chain-${c.id}`}
@@ -1808,7 +1826,8 @@ export function ChainPage() {
                       internet; pools marked by the layer glyph. */}
                   <div className="chain-stepper">
                     {c.hops.map((hop, i) => {
-                      const { text, stale } = hopLabel(hop, nodeById, poolById);
+                      const stale = Boolean(issues[i]);
+                      const text = issues[i] ?? hopLabel(hop, nodeById, poolById).text;
                       const isPool = hop.kind === "pool";
                       const last = i === c.hops.length - 1;
                       const role = i === 0 ? "entry" : last ? "exit" : "mid";

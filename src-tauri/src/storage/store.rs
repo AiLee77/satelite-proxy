@@ -2533,14 +2533,15 @@ impl AppStore {
         let mut required = std::collections::HashSet::new();
         let owner = |id: &str| self.nodes.iter().find(|n| n.node.id == id)
             .map(|n| n.subscription_id.clone());
-        for hop in &chain.hops {
+        for (index, hop) in chain.hops.iter().enumerate() {
+            let step = index + 1;
             match hop {
                 ChainHop::Node { node_id } => {
-                    required.insert(owner(node_id).ok_or_else(|| AppError::NotFound(node_id.clone()))?);
+                    required.insert(owner(node_id).ok_or_else(|| AppError::Config(format!("第 {step} 跳失效：节点已删除或不再可用，请编辑代理链")))?);
                 }
                 ChainHop::Pool { pool_id } => {
                     let pool = self.pools.iter().find(|p| p.id == *pool_id)
-                        .ok_or_else(|| AppError::NotFound(pool_id.clone()))?;
+                        .ok_or_else(|| AppError::Config(format!("第 {step} 跳失效：节点池已删除或不存在，请编辑代理链重新选择")))?;
                     match &pool.mode {
                         PoolMode::Explicit { node_ids } => required.extend(node_ids.iter().filter_map(|n| owner(n))),
                         PoolMode::Subscription { subscription_id } => { required.insert(subscription_id.clone()); }
@@ -2550,12 +2551,18 @@ impl AppStore {
                 }
             }
         }
+        // A previous chain temporarily narrowed the enabled profiles. Resolve
+        // dynamic pools against the original scope on every chain switch.
+        let baseline: std::collections::HashSet<_> = self.subscriptions.iter()
+            .filter(|s| s.source.contributes_nodes() && self.before_chain_sources.as_ref()
+                .map_or(s.enabled, |snapshot| snapshot.enabled.contains(&s.id)))
+            .map(|s| s.id.as_str()).collect();
         for hop in &chain.hops {
             let ChainHop::Pool { pool_id } = hop else { continue };
             let Some(PoolMode::Keyword { include, exclude }) = self.pools.iter().find(|p| p.id == *pool_id).map(|p| &p.mode) else { continue };
-            let mut matching = self.nodes.iter().filter(|n| crate::config::native_chain_node(&n.node)
-                && crate::domain::name_matches_keywords(&n.node.name, include, exclude));
-            let active: Vec<_> = matching.clone().filter(|n| self.subscriptions.iter().any(|s| s.enabled && s.id == n.subscription_id)).collect();
+            let mut matching = self.nodes.iter().filter(|n| crate::domain::name_matches_keywords(&n.node.name, include, exclude)
+                && crate::config::native_chain_node(&n.node));
+            let active: Vec<_> = matching.clone().filter(|n| baseline.contains(n.subscription_id.as_str())).collect();
             if active.is_empty() && !matching.clone().any(|n| required.contains(&n.subscription_id)) {
                 if let Some(n) = matching.next() { required.insert(n.subscription_id.clone()); }
             }
@@ -2573,9 +2580,32 @@ impl AppStore {
             }
         }
         let original = std::mem::replace(&mut self.subscriptions, subscriptions);
-        if !crate::config::chain_resolves(chain, &self.pools, &self.enabled_nodes(), &self.enabled_node_subscriptions()) {
+        let nodes = self.enabled_nodes();
+        let owners = self.enabled_node_subscriptions();
+        if !crate::config::chain_resolves(chain, &self.pools, &nodes, &owners) {
+            let invalid = chain.hops.iter().enumerate().find(|(_, hop)| {
+                !nodes.iter().any(|node| {
+                    let matches = match hop {
+                        ChainHop::Node { node_id } => node.id == *node_id,
+                        ChainHop::Pool { pool_id } => self.pools.iter().find(|p| p.id == *pool_id)
+                            .is_some_and(|p| match &p.mode {
+                                PoolMode::Explicit { node_ids } => node_ids.contains(&node.id),
+                                PoolMode::Subscription { subscription_id } => owners.get(&node.id) == Some(subscription_id),
+                                PoolMode::Keyword { include, exclude } => crate::domain::name_matches_keywords(&node.name, include, exclude),
+                            }),
+                    };
+                    matches && crate::config::native_chain_node(node)
+                })
+            });
             self.subscriptions = original;
-            return Err(AppError::Config("节点或节点池失效，请先编辑代理链".into()));
+            let detail = invalid.map_or_else(|| "链路无法生成，请检查跳点协议".to_string(), |(index, hop)| {
+                let reason = match hop {
+                    ChainHop::Pool { .. } => "节点池没有可用成员",
+                    ChainHop::Node { .. } => "节点不可用或协议不支持",
+                };
+                format!("第 {} 跳失效：{reason}，请编辑代理链", index + 1)
+            });
+            return Err(AppError::Config(detail));
         }
         if self.before_chain_sources.is_none() && (!names.is_empty() || !disabled.is_empty()) {
             self.before_chain_sources = Some(ChainSources {
@@ -6309,6 +6339,81 @@ mod tests {
         assert!(s.nodes[0].latency_error.is_none());
         assert!(s.validate_node_deletion("n", true).is_err());
         assert!(!s.record_latency("n", None, 12, "clash_api", Some("timeout")));
+    }
+
+    #[test]
+    fn fixed_hops_keep_the_same_outbounds_after_scope_narrows_and_pool_is_removed() {
+        let mut s = AppStore::default();
+        s.settings.mix_mode = true;
+        for id in ["a", "b", "c"] {
+            let mut sub = sample_url_sub(id);
+            sub.id = id.into();
+            sub.enabled = true;
+            s.subscriptions.push(sub);
+            let mut n = mk_stored_node(id, id);
+            n.node.server = format!("{id}.example.com");
+            n.subscription_id = id.into();
+            s.nodes.push(n);
+        }
+        let pool = s.create_pool("entries", PoolMode::Explicit { node_ids: vec!["b".into()] }).unwrap();
+        let chain = s.create_chain("BC", vec![ChainHop::Node { node_id: "b".into() }, ChainHop::Node { node_id: "c".into() }]).unwrap();
+        s.settings.current_node_id = Some(format!("chain:{}", chain.id));
+        let hops = |store: &AppStore| {
+            let opts = crate::runtime::build_options(store, "mock".into());
+            let built = crate::config::build_singbox_config(&store.enabled_nodes(), &opts).unwrap();
+            let outbounds = built.value["outbounds"].as_array().unwrap();
+            [0, 1].map(|i| {
+                let tag = crate::config::chain_hop_outbound_tag(&chain, i);
+                outbounds.iter().find(|o| o["tag"] == tag).unwrap().clone()
+            })
+        };
+        let original = hops(&s);
+        s.delete_pool(&pool.id).unwrap();
+        s.prepare_chain_sources(&chain.id).unwrap();
+        assert_eq!(s.enabled_node_ids_sorted(), ["b", "c"]);
+        assert_eq!(hops(&s), original);
+        assert_eq!(original[1]["detour"], original[0]["tag"]);
+    }
+
+    #[test]
+    fn pool_scope_switch_retains_original_keyword_sources_and_exit_detour() {
+        let mut s = AppStore::default();
+        s.settings.mix_mode = true;
+        for (id, name, enabled) in [("a", "entry-A", true), ("b", "entry-B", true), ("c", "exit", false), ("d", "other", false)] {
+            let mut sub = sample_url_sub(id);
+            sub.id = id.into();
+            sub.enabled = enabled;
+            s.subscriptions.push(sub);
+            let mut n = mk_stored_node(id, name);
+            n.subscription_id = id.into();
+            s.nodes.push(n);
+        }
+        let node = |id: &str| ChainHop::Node { node_id: id.into() };
+        let first = s.create_chain("CD", vec![node("c"), node("d")]).unwrap();
+        let pool = s.create_pool("entries", PoolMode::Keyword { include: vec!["entry".into()], exclude: vec![] }).unwrap();
+        let chain = s.create_chain("pool-C", vec![ChainHop::Pool { pool_id: pool.id.clone() }, node("c")]).unwrap();
+        s.prepare_chain_sources(&first.id).unwrap();
+        s.settings.current_node_id = Some(format!("chain:{}", first.id));
+        assert_eq!(s.enabled_node_ids_sorted(), ["c", "d"]);
+        s.prepare_chain_sources(&chain.id).unwrap();
+        s.settings.current_node_id = Some(format!("chain:{}", chain.id));
+        assert_eq!(s.enabled_node_ids_sorted(), ["a", "b", "c"]);
+        let opts = crate::runtime::build_options(&s, "mock".into());
+        let built = crate::config::build_singbox_config(&s.enabled_nodes(), &opts).unwrap();
+        let outbounds = built.value["outbounds"].as_array().unwrap();
+        let entry = outbounds.iter().find(|o| o["tag"] == pool.outbound_tag()).unwrap();
+        assert_eq!(entry["outbounds"].as_array().unwrap().len(), 2);
+        let exit = crate::config::chain_hop_outbound_tag(&chain, 1);
+        assert_eq!(outbounds.iter().find(|o| o["tag"] == exit).unwrap()["detour"], pool.outbound_tag());
+        assert_eq!(outbounds.iter().find(|o| o["tag"] == "proxy").unwrap()["default"], exit);
+        s.restore_chain_sources(None);
+        assert_eq!(s.enabled_node_ids_sorted(), ["a", "b"]);
+        assert!(s.delete_pool(&pool.id).is_err());
+        s.pools.clear(); // orphaned reference in a historical store
+        let error = s.prepare_chain_sources(&chain.id).unwrap_err().to_string();
+        assert!(error.contains("第 1 跳") && error.contains("节点池"), "{error}");
+        assert_eq!(s.enabled_node_ids_sorted(), ["a", "b"]);
+        assert!(!s.has_chain_sources());
     }
 
     #[test]
