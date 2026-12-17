@@ -511,7 +511,7 @@ pub struct AppState {
     kernel_selection_poll: Mutex<KernelSelectionPoll>,
 }
 
-struct CoreTransitionGuard<'a> {
+pub(crate) struct CoreTransitionGuard<'a> {
     flag: &'a AtomicBool,
 }
 
@@ -934,7 +934,7 @@ impl AppState {
         self.with_store_mut(|store| store.set_chain_enabled(id, enabled))
     }
 
-    fn begin_core_transition(&self) -> AppResult<CoreTransitionGuard<'_>> {
+    pub(crate) fn begin_core_transition(&self) -> AppResult<CoreTransitionGuard<'_>> {
         self.core_transitioning
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| crate::error::AppError::Core("内核正在切换，请稍候".into()))?;
@@ -1571,7 +1571,7 @@ impl AppState {
                 let tags: Vec<String> = nodes.iter().map(crate::config::outbound_tag).collect();
                 let entry = crate::config::chain_entry_tags(
                     std::slice::from_ref(&chain),
-                    &store.pools,
+                    &store.config_pools(),
                     &nodes,
                     &tags,
                     &store.enabled_node_subscriptions(),

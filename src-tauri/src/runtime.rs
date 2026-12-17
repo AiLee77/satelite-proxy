@@ -1321,12 +1321,13 @@ impl Runtime {
         self.last_config_path = Some(config_path.clone());
         self.last_binary_path = Some(bin.clone());
 
-        let api = ClashApi::new("127.0.0.1", ports.api_port, &secret).with_unified_delay(
+        let mut api = ClashApi::new("127.0.0.1", ports.api_port, &secret).with_unified_delay(
             UnifiedDelay::Lane(UnifiedLane {
                 port: probe.port,
                 secret: probe.secret,
             }),
         );
+        api.chain_plans = std::sync::Arc::new(crate::chain_selection::plans(&opts.chains, &opts.pools, &nodes, &opts.node_subscriptions));
         // TUN start can take a few seconds (utun + routes) — or much longer
         // when the wintun adapter itself is slow to come up. Health uses a
         // short base window (we hold the runtime lock here), extended on
@@ -2536,7 +2537,7 @@ pub(crate) fn build_options_on_ports(
         rules: store.enabled_rules_sorted(),
         rule_sets: store.enabled_rule_sets(),
         node_subscriptions: store.enabled_node_subscriptions(),
-        pools: store.pools.clone(),
+        pools: store.config_pools(),
         chains: store.chains.clone(),
         tun_enabled: store.settings.tun_enabled,
         tun_stack: store.settings.tun_stack.clone(),

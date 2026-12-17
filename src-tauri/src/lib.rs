@@ -16,6 +16,7 @@ mod remote_rule_auto;
 mod rule_apply;
 mod runtime;
 mod services;
+mod chain_selection;
 mod smart_switch;
 mod srs;
 mod state;
@@ -288,6 +289,7 @@ pub fn run() {
             remote_rule_auto::spawn(app.handle().clone());
 
             // Smart node switch (docs/auto.md): passive + on-demand probe.
+            chain_selection::spawn(app.handle().clone());
             smart_switch::spawn(app.handle().clone());
 
             // Core watchdog: a core that dies without a user stop is
@@ -538,6 +540,8 @@ pub fn run() {
             commands::save_rule,
             commands::remove_rule,
             commands::set_rule_enabled,
+            chain_selection::chain_selection_status,
+            chain_selection::optimize_chain,
             commands::list_pools,
             commands::create_pool,
             commands::update_pool,

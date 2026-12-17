@@ -1292,7 +1292,7 @@ pub async fn generate_singbox_config(
                 store.enabled_rules_sorted(),
                 store.enabled_rule_sets(),
                 store.dns.clone(),
-                store.pools.clone(),
+                store.config_pools(),
                 store.chains.clone(),
                 store.enabled_node_subscriptions(),
             ))
@@ -1430,7 +1430,7 @@ pub async fn preview_singbox_config(
                 store.enabled_rules_sorted(),
                 store.enabled_rule_sets(),
                 store.dns.clone(),
-                store.pools.clone(),
+                store.config_pools(),
                 store.chains.clone(),
                 store.enabled_node_subscriptions(),
             ))

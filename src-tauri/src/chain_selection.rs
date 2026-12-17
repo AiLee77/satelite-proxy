@@ -1,0 +1,689 @@
+//! Bounded whole-chain selection. Tags are stable across changes in latency order.
+use crate::{
+    api::ClashApi,
+    config::{chain_hop_outbound_tag, native_chain_node},
+    domain::{ChainHop, NodePool, PoolMode, ProxyChain, ProxyNode},
+    state::AppState,
+};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Manager, State};
+
+const LIMIT: usize = 10;
+const PERIOD: Duration = Duration::from_secs(300);
+#[derive(Clone, Debug)]
+pub struct Candidate {
+    pub ids: Vec<String>,
+    pub tag: String,
+}
+impl Candidate {
+    pub fn hop_tag(&self, i: usize) -> String {
+        if i + 1 == self.ids.len() {
+            self.tag.clone()
+        } else {
+            format!("{}-h{i}", self.tag)
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct Plan {
+    pub id: String,
+    pub group: String,
+    pub candidates: Vec<Candidate>,
+    pools: Vec<(usize, String, u16)>,
+    monitor: bool,
+    missing: Vec<String>,
+    excluded: BTreeMap<&'static str, usize>,
+}
+impl Plan {
+    fn keys(&self) -> HashSet<&str> {
+        self.candidates.iter().map(|c| c.tag.as_str()).collect()
+    }
+    fn find(&self, tag: &str) -> Option<&Candidate> {
+        self.candidates.iter().find(|c| c.tag == tag)
+    }
+}
+pub fn plans(
+    chains: &[ProxyChain],
+    pools: &[NodePool],
+    nodes: &[ProxyNode],
+    owners: &HashMap<String, String>,
+) -> Vec<Plan> {
+    chains
+        .iter()
+        .filter(|c| c.enabled)
+        .filter_map(|c| plan(c, pools, nodes, owners))
+        .collect()
+}
+fn member(mode: &PoolMode, n: &ProxyNode, owners: &HashMap<String, String>) -> bool {
+    match mode {
+        PoolMode::Explicit { node_ids } => node_ids.contains(&n.id),
+        PoolMode::Subscription { subscription_id } => owners.get(&n.id) == Some(subscription_id),
+        PoolMode::Keyword { include, exclude } => {
+            crate::domain::name_matches_keywords(&n.name, include, exclude)
+        }
+    }
+}
+
+pub fn plan(
+    chain: &ProxyChain,
+    pools: &[NodePool],
+    nodes: &[ProxyNode],
+    owners: &HashMap<String, String>,
+) -> Option<Plan> {
+    let last = chain.hops.len().checked_sub(1)?;
+    let mut p = Plan {
+        id: chain.id.clone(),
+        group: chain_hop_outbound_tag(chain, last),
+        candidates: vec![],
+        pools: vec![],
+        monitor: true,
+        missing: vec![],
+        excluded: BTreeMap::new(),
+    };
+    for (i, h) in chain.hops.iter().enumerate() {
+        if let ChainHop::Pool { pool_id } = h {
+            if let Some(policy) = pools
+                .iter()
+                .find(|pool| pool.id == *pool_id)
+                .and_then(|pool| pool.selection.as_ref())
+                .filter(|s| s.automatic && (i != last || s.allow_exit))
+            {
+                p.pools
+                    .push((i, pool_id.clone(), policy.cooldown_minutes.clamp(1, 1440)));
+                p.monitor &= policy.monitor;
+            }
+        }
+    }
+    if p.pools.is_empty() {
+        return None;
+    }
+    let mut choices = vec![Vec::new(); chain.hops.len()];
+    let mut fixed = HashSet::new();
+    // Resolve fixed hops first. An exit without explicit consent stays pinned across candidates.
+    for dynamic in [false, true] {
+        for (i, h) in chain.hops.iter().enumerate() {
+            if dynamic != p.pools.iter().any(|x| x.0 == i) {
+                continue;
+            }
+            let mut list: Vec<&ProxyNode> = match h {
+                ChainHop::Node { node_id } => nodes.iter().filter(|n| n.id == *node_id).collect(),
+                ChainHop::Pool { pool_id } => {
+                    let Some(pool) = pools.iter().find(|pool| pool.id == *pool_id) else {
+                        return Some(p);
+                    };
+                    let mut matched: Vec<_> = nodes
+                        .iter()
+                        .filter(|n| member(&pool.mode, n, owners))
+                        .collect();
+                    if let PoolMode::Explicit { node_ids } = &pool.mode {
+                        let absent = node_ids.len().saturating_sub(matched.len());
+                        if absent > 0 {
+                            *p.excluded.entry("deleted_or_disabled").or_default() += absent;
+                        }
+                        matched.sort_by_key(|n| node_ids.iter().position(|id| id == &n.id));
+                    }
+                    matched.retain(|n| {
+                        let reason = if n.id.starts_with("chain:") {
+                            Some("virtual")
+                        } else if fixed.contains(&n.id) {
+                            Some("loop")
+                        } else if let Some(reason) = pool.excluded.get(&n.id) {
+                            Some(*reason)
+                        } else if matches!(n.protocol, crate::domain::Protocol::WireGuard)
+                            || !native_chain_node(n)
+                        {
+                            Some("unsupported")
+                        } else {
+                            None
+                        };
+                        if let Some(r) = reason {
+                            *p.excluded.entry(r).or_default() += 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if dynamic {
+                        matched.sort_by_key(|n| n.latency_ms.unwrap_or(u32::MAX));
+                        p.missing.extend(
+                            matched
+                                .iter()
+                                .filter(|n| n.latency_ms.is_none())
+                                .map(|n| n.id.clone()),
+                        );
+                    }
+                    matched
+                }
+            };
+            if list.is_empty() {
+                return Some(p);
+            }
+            if !dynamic {
+                list.truncate(1);
+                if !fixed.insert(list[0].id.clone()) {
+                    return Some(p);
+                }
+            }
+            choices[i] = list;
+        }
+    }
+    // Rotate ranked lists together. Bound the number of complete paths, even for multiple pools.
+    let width = choices.iter().map(Vec::len).max().unwrap_or(0);
+    for rank in 0..width {
+        let mut ids = Vec::new();
+        let mut used = fixed.clone();
+        for (i, list) in choices.iter().enumerate() {
+            if !p.pools.iter().any(|x| x.0 == i) {
+                ids.push(list[0].id.clone());
+                continue;
+            }
+            let pick = (0..list.len())
+                .map(|j| list[(rank + j) % list.len()])
+                .find(|n| !used.contains(&n.id));
+            let Some(n) = pick else { break };
+            used.insert(n.id.clone());
+            ids.push(n.id.clone());
+        }
+        if ids.len() != choices.len() || p.candidates.iter().any(|c| c.ids == ids) {
+            continue;
+        }
+        let hash = format!("{:x}", Sha256::digest(ids.join("|").as_bytes()));
+        p.candidates.push(Candidate {
+            ids,
+            tag: format!("{}-opt-{}", p.group, &hash[..16]),
+        });
+        if p.candidates.len() == LIMIT {
+            break;
+        }
+    }
+    Some(p)
+}
+
+#[derive(Default, Clone, serde::Serialize)]
+pub struct Status {
+    chain_id: String,
+    members: Vec<(String, String)>,
+    ms: Option<u32>,
+    reason: String,
+    busy: bool,
+    excluded: BTreeMap<String, usize>,
+    error: Option<String>,
+}
+#[derive(Default, Clone)]
+struct History {
+    tag: String,
+    baseline: Option<u32>,
+    slow: u8,
+    cool: HashMap<String, Instant>,
+    last: Option<Instant>,
+    status: Status,
+}
+impl History {
+    fn degraded(&mut self, ms: u32) -> bool {
+        let base = *self.baseline.get_or_insert(ms);
+        if ms > base.saturating_mul(2) {
+            self.slow = self.slow.saturating_add(1);
+        } else {
+            self.slow = 0;
+            self.baseline = Some(((base as u64 * 3 + ms as u64) / 4) as u32);
+        }
+        self.slow >= 2
+    }
+    fn cooling(&self, p: &Plan, c: &Candidate) -> bool {
+        p.pools.iter().any(|(i, _, _)| {
+            self.cool
+                .get(&c.ids[*i])
+                .is_some_and(|until| *until > Instant::now())
+        })
+    }
+    fn fail(&mut self, p: &Plan, c: &Candidate) {
+        for (i, _, minutes) in &p.pools {
+            self.cool.insert(
+                c.ids[*i].clone(),
+                Instant::now() + Duration::from_secs(*minutes as u64 * 60),
+            );
+        }
+    }
+    fn show(&mut self, p: &Plan, c: &Candidate, ms: Option<u32>, why: &str) {
+        if self.tag != c.tag {
+            self.baseline = ms;
+            self.slow = 0;
+            self.status.reason = why.into();
+            self.tag = c.tag.clone();
+        }
+        self.status.members = p
+            .pools
+            .iter()
+            .map(|(i, id, _)| (id.clone(), c.ids[*i].clone()))
+            .collect();
+        self.status.ms = ms;
+    }
+}
+#[derive(Default)]
+pub(crate) struct Engine {
+    history: HashMap<String, History>,
+    active: String,
+    busy: bool,
+    pending: Option<String>,
+    session: Option<ClashApi>,
+}
+type Shared = Mutex<Engine>;
+#[tauri::command(async)]
+pub fn chain_selection_status(engine: State<'_, Shared>) -> Result<Option<Status>, String> {
+    let e = engine.lock().unwrap();
+    Ok(e.history.get(&e.active).map(|h| h.status.clone()))
+}
+#[tauri::command]
+pub async fn optimize_chain(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || run(&app, Some(&id)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+pub fn spawn(app: AppHandle) {
+    app.manage(Shared::default());
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let handle = app.clone();
+            let _ = tauri::async_runtime::spawn_blocking(move || run(&handle, None)).await;
+        }
+    });
+}
+fn valid(state: &AppState, api: &ClashApi, id: &str) -> bool {
+    api.is_active() && state.try_lock_store().is_some_and(|s| s.chain_in_use(id))
+}
+fn now(api: &ClashApi, p: &Plan) -> Result<String, String> {
+    api.proxy_group_now_with_timeout(&p.group, Duration::from_secs(2))
+        .map_err(|e| e.to_string())?
+        .filter(|tag| p.find(tag).is_some())
+        .ok_or_else(|| "代理链选择器尚未就绪".to_string())
+}
+fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let engine = app.state::<Shared>();
+    let Some(api) = state.try_clash_api_clone() else {
+        if engine
+            .lock()
+            .unwrap()
+            .session
+            .as_ref()
+            .is_some_and(|old| !old.is_active())
+        {
+            engine.lock().unwrap().active.clear();
+        }
+        return Err("请先启动代理链".into());
+    };
+    let (id, url) = {
+        let store = state.try_lock_store().ok_or("配置忙，请稍后重试")?;
+        let id = store
+            .settings
+            .current_node_id
+            .as_deref()
+            .and_then(|s| s.strip_prefix("chain:"))
+            .unwrap_or_default();
+        if !store.chain_in_use(id)
+            || manual.is_some_and(|m| m != id)
+            || !api.chain_plans.iter().any(|p| p.id == id)
+        {
+            engine.lock().unwrap().active.clear();
+            return Err("请先使用启用选优的代理链".into());
+        }
+        (
+            id.to_owned(),
+            if store.settings.probe_url.trim().is_empty() {
+                "https://www.gstatic.com/generate_204".into()
+            } else {
+                store.settings.probe_url.clone()
+            },
+        )
+    };
+    let p = api.chain_plans.iter().find(|p| p.id == id).unwrap();
+    let (mut h, force, initial) = {
+        let mut e = engine.lock().unwrap();
+        if e.busy {
+            return Err("正在选优".into());
+        }
+        let initial =
+            e.active != id || !e.session.as_ref().is_some_and(|old| old.same_session(&api));
+        let force = manual.is_some() || initial && e.pending.as_ref() == Some(&id);
+        let mut h = e.history.get(&id).cloned().unwrap_or_default();
+        if !force && !initial && (!p.monitor || h.last.is_some_and(|at| at.elapsed() < PERIOD)) {
+            return Ok(());
+        }
+        if initial {
+            e.pending = None;
+        }
+        e.active = id.clone();
+        e.session = Some(api.clone());
+        e.busy = true;
+        h.status.chain_id = id.clone();
+        h.status.busy = true;
+        h.status.error = None;
+        h.last = Some(Instant::now());
+        e.history.insert(id.clone(), h.clone());
+        (h, force, initial)
+    };
+    let result = round(&state, &api, p, &url, &mut h, force, initial);
+    let mut e = engine.lock().unwrap();
+    e.busy = false;
+    h.status.busy = false;
+    if let Err(err) = &result {
+        h.status.error = Some(err.clone());
+    }
+    if matches!(result, Ok(true)) {
+        e.pending = Some(id.clone());
+        drop(e);
+        crate::rule_apply::request_restart(app.clone(), vec![]);
+        e = engine.lock().unwrap();
+    }
+    if result.is_err() && initial && h.status.members.is_empty() {
+        e.active.clear();
+    }
+    e.history.insert(id, h);
+    result.map(|_| ())
+}
+
+fn round(
+    state: &AppState,
+    api: &ClashApi,
+    p: &Plan,
+    url: &str,
+    h: &mut History,
+    force: bool,
+    initial: bool,
+) -> Result<bool, String> {
+    let tag = now(api, p)?;
+    let current = p.find(&tag).unwrap();
+    h.show(
+        p,
+        current,
+        if initial { None } else { h.status.ms },
+        "initial",
+    );
+    h.status.excluded = p
+        .excluded
+        .iter()
+        .map(|(k, n)| (k.to_string(), *n))
+        .collect();
+    if !force && !p.monitor {
+        return Ok(false);
+    }
+    if api
+        .proxy_group_now_with_timeout("proxy", Duration::from_secs(2))
+        .map_err(|e| e.to_string())?
+        .as_deref()
+        != Some(p.group.as_str())
+    {
+        return Err("当前代理链尚未生效".into());
+    }
+    let missing = {
+        let s = state.try_lock_store().ok_or("配置忙")?;
+        let missing: HashSet<_> = p.missing.iter().collect();
+        s.enabled_nodes()
+            .into_iter()
+            .filter(|n| {
+                missing.contains(&n.id)
+                    && n.latency_ms.is_none()
+                    && !h
+                        .cool
+                        .get(&n.id)
+                        .is_some_and(|until| *until > Instant::now())
+                    && !s.nodes.iter().any(|stored| {
+                        stored.node.id == n.id && stored.latency_error.as_deref() == Some("timeout")
+                    })
+            })
+            .collect::<Vec<_>>()
+    };
+    if !missing.is_empty() {
+        let results = tauri::async_runtime::block_on(crate::services::latency::probe_nodes(
+            &missing,
+            Some(6000),
+            Some(8),
+            Some(api.clone()),
+            url.into(),
+        ))
+        .map_err(|e| e.to_string())?;
+        if !valid(state, api, &p.id) {
+            return Err("链已切换".into());
+        }
+        let changes = state.try_apply_latency_results(&results).ok_or("配置忙")?;
+        crate::state::emit_node_latency_changes(&changes);
+    }
+    let fresh = {
+        let s = state.try_lock_store().ok_or("配置忙")?;
+        let c = s.chains.iter().find(|c| c.id == p.id).ok_or("链已删除")?;
+        plan(
+            c,
+            &s.config_pools(),
+            &s.enabled_nodes(),
+            &s.enabled_node_subscriptions(),
+        )
+        .ok_or("选优已关闭")?
+    };
+    h.status.excluded = fresh
+        .excluded
+        .iter()
+        .map(|(k, n)| (k.to_string(), *n))
+        .collect();
+    if fresh.candidates.is_empty() {
+        return Err("没有合格的整链候选".into());
+    }
+    if !valid(state, api, &p.id) {
+        return Err("链已切换".into());
+    }
+    if fresh.keys() != p.keys() {
+        return Ok(true);
+    }
+    h.cool.retain(|_, until| *until > Instant::now());
+    let why = if force {
+        "manual"
+    } else if initial {
+        "initial"
+    } else {
+        "monitor"
+    };
+    let (winner, reason) = choose(h, p, &tag, why, |c| {
+        if !valid(state, api, &p.id) || state.is_core_transitioning() {
+            return Err("链已切换".into());
+        }
+        let result = api.delay(&c.tag, url, 6000);
+        let result = if result
+            .as_ref()
+            .is_err_and(|err| err.to_string().contains("timeout"))
+            && valid(state, api, &p.id)
+        {
+            api.delay(&c.tag, url, 6000)
+        } else {
+            result
+        };
+        if !valid(state, api, &p.id) {
+            return Err("链已切换".into());
+        }
+        Ok(result.ok().filter(|ms| *ms > 0))
+    })?;
+    h.status.excluded.insert("cooldown".into(), h.cool.len());
+    if !valid(state, api, &p.id) {
+        return Err("链已切换".into());
+    }
+    let Some((candidate, ms)) = winner else {
+        h.status.ms = None;
+        h.status.error = Some("没有可用候选，等待冷却结束".into());
+        return Ok(false);
+    };
+    if candidate.tag != tag {
+        let _guard = state.begin_core_transition().map_err(|e| e.to_string())?;
+        if !valid(state, api, &p.id)
+            || !state
+                .try_lock_runtime()
+                .and_then(|r| r.clash_api_clone())
+                .is_some_and(|a| a.same_session(api))
+            || now(api, p)? != tag
+        {
+            return Err("代理链已变化，放弃过期结果".into());
+        }
+        api.select_proxy(&p.group, &candidate.tag)
+            .map_err(|e| e.to_string())?;
+        if now(api, p)? != candidate.tag {
+            return Err("选择器未确认切换".into());
+        }
+    }
+    h.show(p, candidate, Some(ms), reason);
+    Ok(false)
+}
+fn choose<'a>(
+    h: &mut History,
+    p: &'a Plan,
+    tag: &str,
+    mut why: &'static str,
+    mut probe: impl FnMut(&Candidate) -> Result<Option<u32>, String>,
+) -> Result<(Option<(&'a Candidate, u32)>, &'static str), String> {
+    let mut best = None;
+    if why == "monitor" {
+        let current = p.find(tag).ok_or("当前成员已失效")?;
+        if !h.cooling(p, current) {
+            if let Some(ms) = probe(current)? {
+                best = Some((current, ms));
+                if !h.degraded(ms) {
+                    return Ok((best, why));
+                }
+                why = "slow";
+            } else {
+                h.fail(p, current);
+                why = "failed";
+            }
+        } else {
+            why = "failed";
+        }
+    }
+    // A failed live path needs a verified replacement immediately.
+    for c in &p.candidates {
+        if h.cooling(p, c) || (why == "slow" && c.tag == tag) {
+            continue;
+        }
+        if let Some(ms) = probe(c)? {
+            if why == "failed" {
+                return Ok((Some((c, ms)), why));
+            }
+            if best.is_none_or(|(_, old)| ms < old) {
+                best = Some((c, ms));
+            }
+        } else {
+            h.fail(p, c);
+        }
+    }
+    Ok((best, why))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn mock() -> Plan {
+        Plan {
+            id: "mock".into(),
+            group: "chain-h1".into(),
+            monitor: true,
+            missing: vec![],
+            excluded: Default::default(),
+            pools: vec![(0, "p".into(), 30)],
+            candidates: ["a", "b", "c"]
+                .map(|id| Candidate {
+                    ids: vec![id.into(), "exit".into()],
+                    tag: format!("path-{id}"),
+                })
+                .to_vec(),
+        }
+    }
+    #[test]
+    fn whole_chain_beats_first_rank_and_failure_cools() {
+        let p = mock();
+        let mut h = History::default();
+        let mut calls = vec![];
+        let (best, _) = choose(&mut h, &p, "path-a", "initial", |c| {
+            calls.push(c.tag.clone());
+            Ok(match c.tag.as_str() {
+                "path-a" => Some(400),
+                "path-b" => Some(80),
+                _ => None,
+            })
+        })
+        .unwrap();
+        assert_eq!(calls, ["path-a", "path-b", "path-c"]);
+        assert_eq!(best.unwrap().0.tag, "path-b");
+        let (next, reason) = choose(&mut h, &p, "path-b", "monitor", |c| {
+            assert_ne!(c.tag, "path-c");
+            Ok((c.tag == "path-a").then_some(210))
+        })
+        .unwrap();
+        assert_eq!(reason, "failed");
+        assert_eq!(next.unwrap().0.tag, "path-a");
+        assert_eq!(h.cool.len(), 2);
+        assert!(h.cool["b"] > Instant::now() + Duration::from_secs(1790));
+        h.cool.insert("b".into(), Instant::now());
+        assert!(!h.cooling(&p, &p.candidates[1]));
+    }
+    #[test]
+    fn normal_or_one_slow_sample_never_scans() {
+        let p = mock();
+        let mut h = History::default();
+        h.show(&p, &p.candidates[0], Some(100), "initial");
+        for ms in [100, 201, 100, 250] {
+            let (v, _) = choose(&mut h, &p, "path-a", "monitor", |c| {
+                assert_eq!(c.tag, "path-a");
+                Ok(Some(ms))
+            })
+            .unwrap();
+            assert_eq!(v.unwrap().0.tag, "path-a");
+        }
+        let (v, why) = choose(&mut h, &p, "path-a", "monitor", |c| {
+            Ok(Some(if c.tag == "path-a" { 300 } else { 120 }))
+        })
+        .unwrap();
+        assert_eq!(why, "slow");
+        assert_eq!(v.unwrap().0.tag, "path-b");
+    }
+    #[test]
+    fn all_cooled_do_not_retry() {
+        let p = mock();
+        let mut h = History::default();
+        for c in &p.candidates {
+            h.fail(&p, c);
+        }
+        assert!(choose(&mut h, &p, "path-a", "manual", |_| panic!())
+            .unwrap()
+            .0
+            .is_none());
+    }
+    #[test]
+    fn exit_auto_requires_consent() {
+        use crate::domain::PoolSelection;
+        let mut pool = NodePool::new(
+            "test",
+            PoolMode::Subscription {
+                subscription_id: "s".into(),
+            },
+        );
+        pool.selection = Some(PoolSelection {
+            automatic: true,
+            ..Default::default()
+        });
+        let c = ProxyChain::new(
+            "x",
+            vec![
+                ChainHop::Node {
+                    node_id: "a".into(),
+                },
+                ChainHop::Pool {
+                    pool_id: pool.id.clone(),
+                },
+            ],
+        );
+        assert!(plan(&c, &[pool.clone()], &[], &HashMap::new()).is_none());
+        pool.selection.as_mut().unwrap().allow_exit = true;
+        assert!(plan(&c, &[pool], &[], &HashMap::new()).is_some());
+    }
+}

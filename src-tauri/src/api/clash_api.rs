@@ -85,6 +85,7 @@ pub struct ClashApi {
     /// Only set for a core whose config the app generated. `None` = unknown,
     /// i.e. a custom profile: the caller falls back to plain API calls.
     pub unified: Option<UnifiedDelay>,
+    pub(crate) chain_plans: Arc<Vec<crate::chain_selection::Plan>>,
     active: Arc<AtomicBool>,
 }
 
@@ -118,6 +119,7 @@ impl ClashApi {
             base: format!("http://{host}:{port}"),
             secret: secret.to_string(),
             unified: None,
+            chain_plans: Arc::default(),
             active: Arc::new(AtomicBool::new(true)),
         }
     }

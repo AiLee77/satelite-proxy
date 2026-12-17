@@ -20,7 +20,7 @@ import {
 import "@xyflow/react/dist/style.css";
 import {
   createChain,
-  createPool,
+  createPool, chainSelectionStatus, optimizeChain,
   deleteChain,
   deletePool,
   useProxyChain,
@@ -37,6 +37,8 @@ import {
   updateChain,
   updatePool,
 } from "../api";
+import { useVisibleInterval } from "../hooks/useVisibleInterval";
+import type { ChainSelectionStatus, PoolSelection } from "../types";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
 import { ConfirmModal } from "../components/ConfirmModal";
@@ -430,6 +432,7 @@ function RowMenu({
 }
 
 function PoolRow({
+  summary, optimize,
   pool,
   nodes,
   usedByChains,
@@ -439,6 +442,8 @@ function PoolRow({
   onEdit,
   onDelete,
 }: {
+  summary?: string;
+  optimize?: () => void;
   pool: NodePool;
   nodes: ProxyNode[];
   /** How many chains route through this pool — deletion-risk hint. */
@@ -476,7 +481,8 @@ function PoolRow({
         </span>
         {pool.name}
       </span>
-      {keywords && <span className="chain-pool-row-kw">{keywords}</span>}
+      {summary && <span className="chain-pool-row-kw" title={summary}>{summary}</span>}
+      {!summary && keywords && <span className="chain-pool-row-kw">{keywords}</span>}
       <span className={`pill ${pool.mode.mode === "explicit" ? "target-node" : "target-smart"}`}>
         {pool.mode.mode === "explicit" ? t("chain.poolModeExplicit") : pool.mode.mode === "keyword" ? t("chain.poolModeKeyword") : t("chain.poolModeSubscription")}
       </span>
@@ -494,6 +500,7 @@ function PoolRow({
         setOpenId={setOpenMenuId}
         flipUp={flipUp}
         items={[
+          ...(optimize ? [{ key: "opt", label: t("chain.optimize"), onClick: optimize }] : []),
           { key: "edit", label: t("common.edit"), onClick: onEdit },
           { key: "delete", label: t("common.delete"), danger: true, onClick: onDelete },
         ]}
@@ -517,6 +524,7 @@ function PoolEditorModal({
   onSaved: () => void;
 }) {
   const { t } = useI18n();
+  const [policy, setPolicy] = useState<PoolSelection>(pool?.selection ?? { automatic: false, allow_exit: false, monitor: true, cooldown_minutes: 30 });
   const [name, setName] = useState(pool?.name ?? "");
   const [mode, setMode] = useState<PoolMode["mode"]>(pool?.mode.mode ?? "explicit");
   const [subscriptionId, setSubscriptionId] = useState(
@@ -595,9 +603,9 @@ function PoolEditorModal({
     setError(null);
     try {
       if (pool) {
-        await updatePool(pool.id, trimmed, poolMode);
+        await updatePool(pool.id, trimmed, poolMode, policy);
       } else {
-        await createPool(trimmed, poolMode);
+        await createPool(trimmed, poolMode, policy);
       }
       onSaved();
     } catch (err) {
@@ -630,6 +638,17 @@ function PoolEditorModal({
               autoFocus
             />
           </label>
+          <div className="field">
+            <span>{t("chain.strategy")}</span>
+            <GlassSeg value={policy.automatic ? "auto" : "manual"} ariaLabel={t("chain.strategy")}
+              options={[{ value: "manual", label: t("chain.manualPick") }, { value: "auto", label: t("chain.fastest") }]}
+              onChange={v => setPolicy({ ...policy, automatic: v === "auto" })} />
+            {policy.automatic && <>
+              <label><input type="checkbox" checked={policy.monitor} onChange={e => setPolicy({ ...policy, monitor: e.target.checked })} /> {t("chain.monitor")}</label>
+              <label><input type="checkbox" checked={policy.allow_exit} onChange={e => setPolicy({ ...policy, allow_exit: e.target.checked })} /> {t("chain.exitAuto")}</label>
+              <label>{t("chain.cooldown")} <input type="number" min={1} max={1440} style={{ width: 88 }} value={policy.cooldown_minutes || ""} onChange={e => setPolicy({ ...policy, cooldown_minutes: Math.max(0, Math.min(1440, Math.trunc(Number(e.target.value)))) })} /></label>
+            </>}
+          </div>
           <label className="field">
             <span>{t("chain.poolMode")}</span>
             <GlassSeg
@@ -1624,6 +1643,28 @@ export function ChainPage() {
   }, [chains]);
 
   const [notice, setNotice] = useState("");
+  const [selection, setSelection] = useState<ChainSelectionStatus | null>(null);
+  const [optimizing, setOptimizing] = useState(false);
+  async function refreshSelection() {
+    if (pools.some(p => p.selection?.automatic)) setSelection(await chainSelectionStatus().catch(() => null));
+  }
+  useVisibleInterval(refreshSelection, 3000);
+  const live = selection && current === `chain:${selection.chain_id}` ? selection : null;
+  const optimize = (id: string) => async () => {
+    if (optimizing || live?.busy) return;
+    setOptimizing(true);
+    try { await optimizeChain(id); await refreshSelection(); }
+    catch (e) { setError(String(e)); }
+    finally { setOptimizing(false); }
+  };
+  function summary(poolId?: string) {
+    if (!live) return undefined;
+    const members = live.members.filter(([id]) => !poolId || id === poolId);
+    if (!members.length) return undefined;
+    const reason = live.reason && live.reason !== "monitor" ? t(`chain.${live.reason}`) : "";
+    const exclusions = Object.entries(live.excluded).filter(([, n]) => n).map(([key, n]) => `${key} ${n}`).join(", ");
+    return [members.map(([, id]) => nodeById.get(id)?.name ?? "—").join(" → "), live.busy || optimizing ? t("chain.optimizing") : live.ms == null ? "—" : `${live.ms} ms`, reason, live.error, exclusions && `${t("chain.exclusions")} ${exclusions}`].filter(Boolean).join(" · ");
+  }
   useEffect(() => {
     if (!notice) return;
     const timer = window.setTimeout(() => setNotice(""), 5000);
@@ -1751,6 +1792,8 @@ export function ChainPage() {
                 key={p.id}
                 pool={p}
                 nodes={activeNodes}
+                summary={summary(p.id) ?? (p.selection?.automatic ? t("chain.fastest") : undefined)}
+                optimize={live?.members.some(([id]) => id === p.id) ? optimize(live.chain_id) : undefined}
                 usedByChains={poolChainCount.get(p.id) ?? 0}
                 flipUp={i >= Math.ceil(pools.length / 2)}
                 openMenuId={menuId}
@@ -1780,11 +1823,16 @@ export function ChainPage() {
               const usageNames = chainUsage[c.id] ?? [];
               const issues = c.hops.map(hopIssue);
               const issue = issues.find(Boolean);
+              const detail = live?.chain_id === c.id ? summary() : undefined;
+              const canOptimize = current === `chain:${c.id}` && c.hops.some((h, index) => {
+                const policy = h.kind === "pool" && poolById.get(h.pool_id)?.selection;
+                return policy && policy.automatic && (index < c.hops.length - 1 || policy.allow_exit);
+              });
               return (
                 <div key={c.id} className="card chain-card">
                   <div className="chain-card-head">
-                    <span className="chain-card-name" title={c.name}>
-                      {c.name}
+                    <span className="chain-card-name" title={detail ? `${c.name} · ${detail}` : c.name}>
+                      {c.name}{detail && ` · ${detail}`}
                     </span>
                     <span className="chain-card-badges">
                       <span className="chain-row-meta">
@@ -1803,6 +1851,7 @@ export function ChainPage() {
                         flipUp={i >= Math.ceil(chains.length / 2)}
                         items={[
                           { key: "copy", label: t("chain.clone"), onClick: () => void act(c, "copy") },
+                          ...(canOptimize ? [{ key: "opt", label: t("chain.optimize"), onClick: optimize(c.id) }] : []),
                           { key: "text", label: t("chain.copyText"), onClick: () => void navigator.clipboard.writeText(c.hops.map(h => hopLabel(h, nodeById, poolById).text).join(" → ")).catch(e => setError(String(e))) },
                           { key: "yaml", label: t("chain.copyYaml"), onClick: () => setExportId(c.id) },
                           {

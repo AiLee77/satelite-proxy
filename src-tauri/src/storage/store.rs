@@ -1035,6 +1035,24 @@ impl AppStore {
         }
     }
 
+    pub(crate) fn config_pools(&self) -> Vec<crate::domain::NodePool> {
+        let mut pools = self.pools.clone();
+        if pools.iter().any(|p| p.selection.as_ref().is_some_and(|s| s.automatic)) {
+            let mut excluded = std::collections::HashMap::new();
+            for n in &self.nodes {
+                let reason = if self.deleted_node_ids.contains(&n.node.id) { "deleted" }
+                    else if n.node.latency_ms.is_none() && n.latency_error.as_deref() == Some("timeout") { "timeout" }
+                    else if crate::runtime::node_delegatable(&self.settings, &n.node) { "delegated" }
+                    else { continue };
+                excluded.insert(n.node.id.clone(), reason);
+            }
+            for p in pools.iter_mut().filter(|p| p.selection.as_ref().is_some_and(|s| s.automatic)) {
+                p.excluded.clone_from(&excluded);
+            }
+        }
+        pools
+    }
+
     pub fn enabled_nodes(&self) -> Vec<ProxyNode> {
         let enabled: std::collections::HashSet<_> = self
             .subscriptions
@@ -2582,7 +2600,7 @@ impl AppStore {
         let original = std::mem::replace(&mut self.subscriptions, subscriptions);
         let nodes = self.enabled_nodes();
         let owners = self.enabled_node_subscriptions();
-        if !crate::config::chain_resolves(chain, &self.pools, &nodes, &owners) {
+        if !crate::config::chain_resolves(chain, &self.config_pools(), &nodes, &owners) {
             let invalid = chain.hops.iter().enumerate().find(|(_, hop)| {
                 !nodes.iter().any(|node| {
                     let matches = match hop {

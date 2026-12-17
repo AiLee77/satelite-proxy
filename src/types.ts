@@ -998,7 +998,18 @@ export type PoolMode =
 /** Named, reusable node pool — referenced by chain hops and by
  *  Rule/RuleSet `chain` targets (via the chain's hops), so multiple
  *  chains can share one pool definition. */
+export interface PoolSelection { automatic: boolean; allow_exit: boolean; monitor: boolean; cooldown_minutes: number }
+export interface ChainSelectionStatus {
+  chain_id: string;
+  members: [string, string][];
+  ms: number | null;
+  reason: "initial" | "manual" | "slow" | "failed" | "monitor" | "";
+  busy: boolean;
+  excluded: Record<string, number>;
+  error?: string | null;
+}
 export interface NodePool {
+  selection?: PoolSelection;
   id: string;
   name: string;
   mode: PoolMode;

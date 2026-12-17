@@ -20,14 +20,29 @@ pub fn list_pools(state: State<'_, AppState>) -> Result<Vec<NodePool>, String> {
         .map_err(|e| e.to_string())
 }
 
+fn save_selection(store: &mut crate::storage::AppStore, mut pool: NodePool, selection: Option<crate::domain::PoolSelection>) -> NodePool {
+    if let Some(mut policy) = selection {
+        policy.cooldown_minutes = policy.cooldown_minutes.clamp(1, 1440);
+        pool.selection = policy.automatic.then_some(policy);
+        if let Some(p) = store.pools.iter_mut().find(|p| p.id == pool.id) {
+            p.selection.clone_from(&pool.selection);
+        }
+    }
+    pool
+}
+
 #[tauri::command(async)]
 pub fn create_pool(
     state: State<'_, AppState>,
     name: String,
     mode: PoolMode,
+    selection: Option<crate::domain::PoolSelection>,
 ) -> Result<NodePool, String> {
     state
-        .with_store_mut(|store| store.create_pool(&name, mode))
+        .with_store_mut(|store| {
+            let pool = store.create_pool(&name, mode)?;
+            Ok(save_selection(store, pool, selection))
+        })
         .map_err(|e| e.to_string())
 }
 
@@ -38,9 +53,13 @@ pub fn update_pool(
     id: String,
     name: String,
     mode: PoolMode,
+    selection: Option<crate::domain::PoolSelection>,
 ) -> Result<NodePool, String> {
     let pool = state
-        .with_store_mut(|store| store.update_pool(&id, &name, mode))
+        .with_store_mut(|store| {
+            let pool = store.update_pool(&id, &name, mode)?;
+            Ok(save_selection(store, pool, selection))
+        })
         .map_err(|e| e.to_string())?;
     // A pool's membership feeds every chain/rule that references it —
     // always worth a restart, same as editing a rule set's keyword filter.

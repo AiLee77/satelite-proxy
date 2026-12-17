@@ -2,6 +2,8 @@
 
 ## v1.0.48 返修补充（下文同名旧说明以此为准）
 
+- §3、§5、§6 节点池整链选优由 `src-tauri/src/chain_selection.rs` 负责。`NodePool.selection` 缺省手动，成员来源仍由 `PoolMode` 决定。`config_pools` 在副本上标记排除项，`config/builder.rs` 预生成最多十条独立候选路径，末跳挂到链专属 selector，`ClashApi.chain_plans` 随运行会话保存映射。`lib.rs` 注册 `chain_selection_status`、`optimize_chain` 并启动后台任务。`src/api.ts` 与 `ChainPage` 接入池设置、状态与 ⋮ 重新选优。仅当前生成配置的 sing-box 链参加，默认每五分钟检测，连续两次超过基线两倍再比较，成员冷却默认三十分钟，落地自动切换需显式允许。初筛集合变化才请求重建，正常选优走 selector PUT。离线测试 `chain_selection::tests`、`automatic_subscription_candidates_are_independent_complete_chains`。
+
 第四轮（§5.1、§5.2、§5.6、§5.8、§6.2、§6.3、§7）。`AppStore.before_chain_sources` 是可缺省的原 Mix 与启用订阅 ID 快照，首次改变来源时保存，切链不覆盖。`prepare_chain_sources` 仅保留跳点来源，`use_chain` 返回 Mix 开启标志、开启和关闭的订阅名。停用、退出链和失效回落经 `restore_chain_sources`，优先选恢复范围内的指定普通节点，其次 `before_chain_node`。`measure_chain_latency`（`commands/chain.rs`、`lib.rs`、`api.ts::measureChainLatency`）仅对当前链末跳出站按诊断方式测一次，首页两处共用，不加轮询。首页只读活动内核版本。失败删除以 `latencyStream.ts::failureKind` 和 `storage/store.rs::validate_probe_deletion` 为准，含已测无值且原因不明的结果，排除超时、不支持、配置与 TLS 错误，后端仍复查整批引用。前端深链仅通过 `ImportIntentContext` 监听 Rust 插件事件。
 
 第三轮试用（§5.1、§5.2、§5.6、§5.8、§6.2、§6.3、§7）：`ChainPage` 卡片的检测、使用、启停为直接按钮，池候选可展开添加固定节点。`lib.rs` 注册 `commands/chain.rs::use_chain`（`src/api.ts::useProxyChain`），返回本次是否开启 Mix 和启用的订阅名。`state.rs::use_chain` 在副本上经 `AppStore::prepare_chain_sources` 校验，保留已启用来源，固定跳、指定池及订阅池补齐来源，关键词池为空才补匹配来源。来源变更时保存后按需排队重启，未变沿用原热切。节点列表右键菜单复用网格操作。`services/latency.rs` 仅直拨握手明确拒绝、重置或中止记 `connection_failed`，`delete_nodes(failure_only)` 重查整批结果与引用。`ConfigPage` 本地配置用逐行分享链接复用 `ShareQrModal`。内核设置 `.core-preferences` 双列布局，`MihomoGroupsCard` 默认折叠。

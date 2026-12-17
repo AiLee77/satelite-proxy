@@ -417,6 +417,9 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
     {
         if let Some(tag) = chain_entry_tags.get(chain_id) {
             selected_tag = tag.clone();
+        } else if opts.chains.iter().find(|c| c.id == chain_id && c.enabled)
+            .and_then(|c| crate::chain_selection::plan(c, &opts.pools, nodes, &opts.node_subscriptions)).is_some() {
+            return Err(AppError::Config("当前自动代理链没有可用候选，请检查池成员、超时和协议支持".into()));
         }
     }
     // Main group (after the chain outbounds so every member tag it names is
@@ -1697,6 +1700,28 @@ fn build_chain_outbounds_for(
     node_subscriptions: &std::collections::HashMap<String, String>,
 ) -> Option<(Vec<Value>, String)> {
     use crate::domain::ChainHop;
+
+    if let Some(plan) = crate::chain_selection::plan(chain, pools, nodes, node_subscriptions) {
+        let mut out = Vec::new();
+        let mut exits = Vec::new();
+        for candidate in &plan.candidates {
+            let mut prev = None;
+            for (i, id) in candidate.ids.iter().enumerate() {
+                let node = nodes.iter().find(|n| &n.id == id)?;
+                if !tags.contains(&outbound_tag(node)) { return None; }
+                let tag = candidate.hop_tag(i);
+                let (_, mut ob, extra) = node_to_outbound_tagged(node, Some(&tag)).ok()?;
+                if let Some(previous) = prev { ob["detour"] = json!(previous); }
+                out.extend(extra);
+                out.push(ob);
+                prev = Some(tag);
+            }
+            exits.push(candidate.tag.clone());
+        }
+        let default = exits.first()?;
+        out.push(json!({"type":"selector", "tag":plan.group, "outbounds":exits, "default":default}));
+        return Some((out, plan.group));
+    }
 
     let last = chain.hops.len().saturating_sub(1);
 
@@ -5422,6 +5447,50 @@ mod tests {
         n.id = id.into();
         n.name = name.into();
         n
+    }
+
+    #[test]
+    fn automatic_subscription_candidates_are_independent_complete_chains() {
+        use crate::domain::{ChainHop, NodePool, PoolMode, PoolSelection, ProxyChain};
+        let mut opts = base_build_options();
+        let mut nodes = Vec::new();
+        for i in 0..19 {
+            let mut n = sample_node(&format!("n{i}"), "mock");
+            n.server = format!("n{i}.example.com");
+            n.latency_ms = Some(100 - i);
+            opts.node_subscriptions.insert(n.id.clone(), if i == 18 { "other" } else { "sub" }.into());
+            nodes.push(n);
+        }
+        let mut pool = NodePool::new("mock", PoolMode::Subscription {subscription_id: "sub".into()});
+        pool.selection = Some(PoolSelection { automatic: true, ..Default::default() });
+        for (id, reason) in [("n16", "timeout"), ("n15", "delegated"), ("n14", "deleted")] {
+            pool.excluded.insert(id.into(), reason);
+        }
+        let chain = ProxyChain::new("test", vec![ChainHop::Pool {pool_id:pool.id.clone()}, ChainHop::Node {node_id:"n17".into()}]);
+        opts.current_node_id = Some(format!("chain:{}",chain.id));
+        opts.pools = vec![pool];
+        opts.chains = vec![chain.clone()];
+        let built = build_singbox_config(&nodes, &opts).unwrap();
+        let obs = built.value["outbounds"].as_array().unwrap();
+        let group = chain_hop_outbound_tag(&chain, 1);
+        let selector = obs.iter().find(|o|o["tag"]==group).unwrap();
+        assert_eq!(selector["type"], "selector");
+        assert_eq!(obs.iter().find(|o|o["tag"]=="proxy").unwrap()["default"],group);
+        let paths = selector["outbounds"].as_array().unwrap();
+        assert_eq!(paths.len(),10);
+        for (i,tag) in paths.iter().enumerate() {
+            let exit = obs.iter().find(|o|o["tag"]==*tag).unwrap();
+            let entry = obs.iter().find(|o|o["tag"]==exit["detour"]).unwrap();
+            assert_eq!(exit["server"],"n17.example.com");
+            assert_eq!(entry["server"],format!("n{}.example.com",13-i));
+            assert!(entry.get("detour").is_none());
+        }
+        let before = crate::chain_selection::plans(&opts.chains,&opts.pools,&nodes,&opts.node_subscriptions);
+        nodes[12].latency_ms=Some(1);
+        let after = crate::chain_selection::plans(&opts.chains,&opts.pools,&nodes,&opts.node_subscriptions);
+        assert_eq!(before[0].candidates[1].tag, after[0].candidates[0].tag);
+        opts.node_subscriptions.clear();
+        assert!(build_singbox_config(&nodes,&opts).is_err());
     }
 
     #[test]

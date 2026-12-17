@@ -200,7 +200,22 @@ pub async fn diagnose(
     }
 
     // The whole-chain tag rules point at (the last hop's chain-local tag).
-    let exit_tag = plan.last().and_then(|p| p.chained_tag.clone());
+    if let Some(selection) = api.chain_plans.iter().find(|p| p.id == chain.id) {
+        let client = api.clone();
+        let group = selection.group.clone();
+        let current = tauri::async_runtime::spawn_blocking(move || client.proxy_group_now_with_timeout(&group, std::time::Duration::from_secs(2))).await.ok().and_then(Result::ok).flatten();
+        if let Some(candidate) = selection.candidates.iter().find(|c| Some(&c.tag) == current.as_ref()) {
+            for (i, hop) in plan.iter_mut().enumerate() {
+                if let Some(id) = candidate.ids.get(i) {
+                    let node = nodes.iter().find(|n| &n.id == id);
+                    hop.solo_tag = node.map(crate::config::outbound_tag);
+                    hop.chained_tag = Some(candidate.hop_tag(i));
+                    if let Some(n) = node { hop.label = n.name.clone(); }
+                }
+            }
+        }
+    }
+    let exit_tag = api.chain_plans.iter().find(|p| p.id == chain.id).map(|p|p.group.clone()).or_else(||plan.last().and_then(|p| p.chained_tag.clone()));
 
     // Fire phase: one blocking task per DISTINCT tag (deduped), all in
     // parallel; results are joined in tag order afterwards.

@@ -22,6 +22,21 @@ pub enum PoolMode {
     Subscription { subscription_id: String },
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PoolSelection {
+    pub automatic: bool,
+    pub allow_exit: bool,
+    pub monitor: bool,
+    pub cooldown_minutes: u16,
+}
+
+impl Default for PoolSelection {
+    fn default() -> Self {
+        Self { automatic: false, allow_exit: false, monitor: true, cooldown_minutes: 30 }
+    }
+}
+
 /// Named, reusable node pool. Referenced by [`ProxyChain`] hops and (later)
 /// by `Rule`/`RuleSet` as a routing target, so multiple rules can share one
 /// pool definition instead of repeating keyword filters.
@@ -30,6 +45,11 @@ pub struct NodePool {
     pub id: String,
     pub name: String,
     pub mode: PoolMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<PoolSelection>,
+    /// Runtime-only exclusions, populated on configuration copies.
+    #[serde(skip)]
+    pub excluded: std::collections::HashMap<String, &'static str>,
 }
 
 impl NodePool {
@@ -39,6 +59,8 @@ impl NodePool {
             id,
             name: name.trim().to_string(),
             mode,
+            selection: None,
+            excluded: Default::default(),
         }
     }
 

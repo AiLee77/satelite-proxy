@@ -16,6 +16,8 @@ import type {
   NodeLatencyChange,
   NodePool,
   PoolMode,
+  PoolSelection,
+  ChainSelectionStatus,
   ProxyChain,
   ProxyNode,
   ProxyStatus,
@@ -1052,12 +1054,15 @@ export function listPools() {
   return invoke<NodePool[]>("list_pools");
 }
 
-export function createPool(name: string, mode: PoolMode) {
-  return invoke<NodePool>("create_pool", { name, mode });
+export const chainSelectionStatus = () => invoke<ChainSelectionStatus | null>("chain_selection_status");
+export const optimizeChain = (id: string) => invoke<void>("optimize_chain", { id });
+
+export function createPool(name: string, mode: PoolMode, selection?: PoolSelection) {
+  return invoke<NodePool>("create_pool", { name, mode, selection });
 }
 
-export function updatePool(id: string, name: string, mode: PoolMode) {
-  return invoke<NodePool>("update_pool", { id, name, mode });
+export function updatePool(id: string, name: string, mode: PoolMode, selection?: PoolSelection) {
+  return invoke<NodePool>("update_pool", { id, name, mode, selection });
 }
 
 export function deletePool(id: string) {
