@@ -1690,6 +1690,7 @@ mod tests {
     fn default_opts() -> BuildOptions {
         BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,

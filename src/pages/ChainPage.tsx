@@ -46,8 +46,7 @@ import { SolidSelect } from "../components/SolidSelect";
 import { ErrorModal } from "../components/ErrorModal";
 import { ChainRefs, ChainRefBadge } from "../components/ChainRefBadge";
 import { useI18n } from "../i18n";
-import { onChainSample, readChainSample, type ChainLiveSample } from "../chainLive";
-import { countryDisplayName } from "../regionName";
+import { chainSampleKeys, onChainSample, poolKeywordMatch, readChainSample } from "../chainLive";
 import type {
   ChainDiagnosis,
   ChainHop,
@@ -73,57 +72,56 @@ function hopLabel(
   return p ? { text: p.name, stale: false } : { text: "—", stale: true };
 }
 
-/** Exit segment shared by the pool row tooltip and the card subtitle:
- *  "IP · region" like the dashboard, or the exit node's name when no exit
- *  IP has been measured yet. */
-function exitLabel(
-  exit: { ip: string; countryCode?: string | null } | null,
-  fallback: string,
-  locale: string,
-): string {
-  if (!exit?.ip) return fallback;
-  return [exit.ip, exit.countryCode ? countryDisplayName(exit.countryCode, locale) : null].filter(Boolean).join(" · ");
-}
-
+/** Geodesic exit label: the public IP as the home page measured it
+ *  through the chain, plus the IP's country code — "178.x.x.x · US". Empty
+ *  when nothing was measured. */
 const stripProtocol = /\s*(?:[|·｜-]\s*|[\[(（])(?:anytls|vless|vmess|trojan|ss|shadowsocks|hysteria2?|hy2|tuic|socks5?|http|wireguard)[\])）]?\s*$/i;
 
-type Subtitle = { front: string; rest: string; full: string };
+type ExitLine = { text: string; full: string };
 type TFn = ReturnType<typeof useI18n>["t"];
 
-/** Grey line under the chain name, one line for both hops:
- *  "relay member  →  exit IP · region · chain latency". Only the relay member
- *  truncates (`front`); the exit and latency (`rest`) stay fully visible. */
-function chainSubtitle(
-  live: ChainSelectionStatus,
+/** Grey line under every chain's name: the chain's final exit as the
+ *  internet sees it — "IP · country code · whole-chain latency", e.g.
+ *  "178.x.x.x · US · 157 ms". The chain in use shows its live reading; a
+ *  chain not in use shows the last one, marked as such, or "未测". No IP
+ *  (yet) falls back to the exit hop's name; the latency slot falls back to
+ *  the engine's own reading. `session` is the running core's start time: a
+ *  reading of an earlier core is never reused. */
+function chainExitLine(
   chain: ProxyChain,
+  nodes: ProxyNode[],
+  pools: NodePool[],
   nodeById: Map<string, ProxyNode>,
-  sample: ChainLiveSample | null,
-  locale: string,
+  live: ChainSelectionStatus | null,
+  inUse: boolean,
+  optimizing: boolean,
+  session: number | null,
   t: TFn,
-): Subtitle | null {
-  const last = chain.hops[chain.hops.length - 1];
-  const isExitPool = (pool: string) => last.kind === "pool" && last.pool_id === pool;
-  const name = (id: string | undefined) => (id ? nodeById.get(id)?.name.replace(stripProtocol, "") ?? "—" : "—");
-  const exitMember = live.members.find(([pool]) => isExitPool(pool));
-  const relayMember = live.members.find(([pool]) => !isExitPool(pool));
-  const first = chain.hops[0];
-  const relayName = name(relayMember?.[1] ?? (first.kind === "node" ? first.node_id : undefined));
-  // Fixed exit hop: its node name stands in until an exit IP has been measured.
-  const exitNode = name(exitMember?.[1] ?? (last.kind === "node" ? last.node_id : undefined));
-  const ms = sample?.ms ?? live.ms;
-  const latency = live.busy ? t("chain.optimizing") : ms == null ? "—" : `${ms} ms`;
-  const exit = exitLabel(sample?.exit ?? null, exitNode, locale);
-  const front = `${t("chain.currentRelay", { name: relayName })} → `;
-  const rest = `${t("chain.currentExit", { name: exit })} · ${latency}`;
-  return { front, rest, full: `${front}${t("chain.currentExit", { name: exitNode })} · ${rest}` };
-}
-
-/** Client-side mirror of a keyword pool's include/exclude name filter —
- *  display-only (dot count preview); the backend re-evaluates at build time. */
-function poolKeywordMatch(name: string, include: string[], exclude: string[]): boolean {
-  const n = name.toLowerCase();
-  if (include.length && !include.some((k) => n.includes(k.toLowerCase()))) return false;
-  return !exclude.some((k) => n.includes(k.toLowerCase()));
+): ExitLine {
+  const keys = chainSampleKeys(chain, live?.members ?? [], nodes, pools);
+  const last = readChainSample(chain.id, keys.defKey, session, inUse ? keys.pathKey : undefined);
+  const hopName = (hop: ChainHop) => hop.kind === "node"
+    ? nodeById.get(hop.node_id)?.name.replace(stripProtocol, "") ?? "—"
+    : pools.find(p => p.id === hop.pool_id)?.name ?? "—";
+  const lastHop = chain.hops[chain.hops.length - 1];
+  const liveExit = lastHop.kind === "pool" ? live?.members.find(([pool]) => pool === lastHop.pool_id)?.[1] : undefined;
+  const liveName = liveExit ? nodeById.get(liveExit)?.name.replace(stripProtocol, "") ?? "" : "";
+  const exitName = liveName || hopName(lastHop);
+  const ip = last?.exit?.ip;
+  const ms = last?.ms ?? live?.ms ?? null;
+  const latency = live?.busy || optimizing ? t("chain.optimizing") : ms == null ? "—" : `${ms} ms`;
+  const path = chain.hops.map(hopName).join(" → ");
+  let text: string;
+  if (inUse) {
+    text = ip
+      ? [ip, last?.exit?.countryCode || null, latency].filter(Boolean).join(" · ")
+      : ms == null && !live?.busy && !optimizing ? t("chain.untested") : [exitName, latency].join(" · ");
+  } else {
+    text = last?.exit?.ip
+      ? [last.exit.ip, last.exit.countryCode || null, latency, t("chain.lastMeasured")].filter(Boolean).join(" · ")
+      : t("chain.untested");
+  }
+  return { text, full: ip ? `${text} · ${path}` : text };
 }
 
 /** Whitespace-separated keyword list → trimmed non-empty tokens. */
@@ -1711,12 +1709,13 @@ export function ChainPage() {
   }
   useVisibleInterval(refreshSelection, 3000);
   const live = selection && current === `chain:${selection.chain_id}` ? selection : null;
-  const { locale } = useI18n();
-  /** Dashboard's own exit-IP + whole-chain reading for the live member set. */
-  const [liveSample, setLiveSample] = useState<ChainLiveSample | null>(null);
-  useEffect(() => onChainSample(() => setLiveSample(live ? readChainSample(`chain:${live.chain_id}`, JSON.stringify(live.members)) : null)), [live]);
-  useEffect(() => { setLiveSample(live ? readChainSample(`chain:${live.chain_id}`, JSON.stringify(live.members)) : null); }, [live]);
-  const sample = live && liveSample?.selection === `chain:${live.chain_id}` && liveSample.members === JSON.stringify(live.members) ? liveSample : null;
+  /** The home page's exit readings, re-read whenever one arrives. */
+  const [, setSampleTick] = useState(0);
+  useEffect(() => onChainSample(() => setSampleTick(n => n + 1)), []);
+  /** Core session the readings must belong to (`core_started_at`); follows
+   *  lifecycle pushes, no polling. */
+  const [session, setSession] = useState<number | null>(null);
+  useEffect(() => onProxySnapshot(s => setSession(s.core_started_at ?? null)), []);
 
   /** "第 1 跳前置" / "第 2 跳落地" for a pool while its chain is the live selection. */
   function poolRole(poolId: string): string | undefined {
@@ -1824,6 +1823,7 @@ export function ChainPage() {
       const entries = await Promise.all(sources.map(async s =>
         (await listSubscriptionNodes(s.id) ?? []).map(n => ({ ...n, subscription_id: s.id, subscription_name: s.name }))));
       followSession(runtime);
+      setSession(runtime.core_started_at ?? null);
       setDisabledSubs(new Set(sources.filter(s => !s.enabled).map(s => s.id)));
       const n = Array.from(new Map([...entries.flat(), ...active].map(node => [node.id, node])).values());
       setPools(p);
@@ -1922,10 +1922,10 @@ export function ChainPage() {
               const issues = c.hops.map(hopIssue);
               const issue = issues.find(Boolean);
               const title = c.name_manual === false ? c.hops.map(h => hopLabel(h, nodeById, poolById).text).join(" → ") : c.name;
-              // One grey line for both hops: "relay member → exit IP · region · chain latency".
-              // The relay name may truncate; the IP/region and latency never do.
-              const subtitle = live?.chain_id === c.id ? chainSubtitle(live, c, nodeById, sample, locale, t) : null;
+              // One grey line for every chain: "IP · country code · chain latency"
+              // (live reading while in use, last reading or "未测" otherwise).
               const inUse = !issue && c.enabled !== false && current === `chain:${c.id}`;
+              const subtitle = chainExitLine(c, nodes, pools, nodeById, live?.chain_id === c.id ? live : null, inUse, optimizing, session, t);
               const canOptimize = c.enabled !== false && c.hops.some((h, index) => {
                 const policy = h.kind === "pool" && poolById.get(h.pool_id)?.selection;
                 return policy && policy.automatic && (index < c.hops.length - 1 || policy.allow_exit);
@@ -1935,7 +1935,7 @@ export function ChainPage() {
                   <div className="chain-card-head">
                     <div className="chain-card-title">
                       <div className="chain-card-name" title={title}>{title}</div>
-                      {subtitle && <div className="chain-card-members" title={subtitle.full}><span className="chain-relay">{subtitle.front}</span><span className="chain-exit">{subtitle.rest}</span></div>}
+                      {subtitle && <div className="chain-card-members" title={subtitle.full}><span className="chain-exit">{subtitle.text}</span></div>}
                     </div>
                     <span className="chain-card-badges">
                       <span className="chain-row-meta">

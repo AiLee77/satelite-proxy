@@ -7,7 +7,7 @@ mod settings;
 mod subscription;
 mod sudoku;
 
-pub use chain::{pool_outbound_tag_for_id, ChainHop, NodePool, PoolMode, PoolSelection, ProxyChain};
+pub use chain::{ChainHop, NodePool, PoolMode, PoolSelection, ProxyChain};
 pub use dns::*;
 pub use node::*;
 pub use rule::{

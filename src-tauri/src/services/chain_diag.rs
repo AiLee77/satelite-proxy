@@ -1,7 +1,7 @@
 //! Chain diagnostics: probe every hop of a [`ProxyChain`] through the live
 //! Clash delay API, two probes per hop —
 //!
-//! - **solo**: the hop's standalone outbound (plain node tag / shared pool
+//! - **solo**: the hop's standalone outbound (plain node tag / chain-local pool
 //!   selector) — is this node/pool alive on its own?
 //! - **chained**: the hop's chain-prefix outbound (the same tags the config
 //!   generator mints: chain-local clone/selector at hop i, which dials
@@ -178,22 +178,16 @@ pub async fn diagnose(
             }
             ChainHop::Pool { pool_id } => {
                 let p = pools.iter().find(|p| &p.id == pool_id);
-                let shared = crate::domain::pool_outbound_tag_for_id(pool_id);
+                // Every pool hop of a manual chain has its own chain-local
+                // selector over detour clones (`build_chain_outbounds_for`),
+                // the entry hop included — it has no other "solo" form.
+                let local = crate::config::chain_hop_outbound_tag(&chain, i);
                 plan.push(Planned {
                     label: p.map(|p| p.name.clone()).unwrap_or_else(|| "—".into()),
                     kind: "pool",
                     stale: p.is_none(),
-                    // hop[0] pools are client-side entries — their chain
-                    // prefix IS the shared selector; deeper pools have a
-                    // chain-local selector over detour clones.
-                    solo_tag: p.map(|_| shared.clone()),
-                    chained_tag: if p.is_none() {
-                        None
-                    } else if i == 0 {
-                        Some(shared)
-                    } else {
-                        Some(crate::config::chain_hop_outbound_tag(&chain, i))
-                    },
+                    solo_tag: p.map(|_| local.clone()),
+                    chained_tag: p.map(|_| local),
                 });
             }
         }

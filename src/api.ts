@@ -377,6 +377,28 @@ export function onNodeLatencyChanged(
   };
 }
 
+const chainFailoverListeners = new Set<(payload: boolean) => void>();
+let chainFailoverListening = false;
+
+function ensureChainFailoverListener() {
+  if (chainFailoverListening) return;
+  chainFailoverListening = true;
+  void listen<boolean>("chain-failover", (event) => {
+    for (const listener of chainFailoverListeners) listener(Boolean(event.payload));
+  });
+}
+
+/** Backend `chain-failover` push (a member switch of the chain in use, or
+ *  exhaustion). The home page uses it to drop and re-measure its exit sample
+ *  for the chain — event-driven, no polling. Returns an unsubscribe fn. */
+export function onChainFailover(listener: (payload: boolean) => void): () => void {
+  ensureChainFailoverListener();
+  chainFailoverListeners.add(listener);
+  return () => {
+    chainFailoverListeners.delete(listener);
+  };
+}
+
 /**
  * Re-fetch the proxy status and publish it to the snapshot + subscribers.
  * Used by the backend `core-status-changed` listener and by operation error

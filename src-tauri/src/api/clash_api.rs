@@ -86,6 +86,10 @@ pub struct ClashApi {
     /// i.e. a custom profile: the caller falls back to plain API calls.
     pub unified: Option<UnifiedDelay>,
     pub(crate) chain_plans: Arc<Vec<crate::chain_selection::Plan>>,
+    /// Chains the running config can route (any selection mode) and the
+    /// hash of the definition each was generated from. A switch that finds
+    /// its chain here with an unchanged hash only moves the `proxy` selector.
+    pub(crate) chain_entries: Arc<std::collections::HashMap<String, u64>>,
     pub(crate) chain_failures: Arc<std::sync::Mutex<crate::chain_selection::DialFailures>>,
     active: Arc<AtomicBool>,
 }
@@ -121,6 +125,7 @@ impl ClashApi {
             secret: secret.to_string(),
             unified: None,
             chain_plans: Arc::default(),
+            chain_entries: Arc::default(),
             chain_failures: Arc::default(),
             active: Arc::new(AtomicBool::new(true)),
         }
@@ -175,19 +180,6 @@ impl ClashApi {
             )));
         }
         Ok(())
-    }
-
-    /// A successful PUT alone cannot prove that sing-box installed new outbounds.
-    pub(crate) fn reload_chain_config(&self, path: &std::path::Path, marker: &str) -> bool {
-        let result = shared_agent()
-            .put(&format!("{}/configs?force=true", self.base))
-            .set("Authorization", &auth(&self.secret))
-            .timeout(Duration::from_secs(2))
-            .send_json(serde_json::json!({"path": path}));
-        if !result.is_ok_and(|response| (200..300).contains(&response.status())) {
-            return false;
-        }
-        matches!(self.proxy_group_now_with_timeout(marker, Duration::from_millis(500)), Ok(Some(tag)) if tag == "direct")
     }
 
     /// Switch selector/urltest group `proxy` to outbound `name` (tag).

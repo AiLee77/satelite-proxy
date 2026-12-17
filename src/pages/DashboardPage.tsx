@@ -10,7 +10,9 @@ import {
   getSubscription,
   listAllNodes,
   listChains,
+  listPools,
   listSubscriptions,
+  onChainFailover,
   onNodeLatencyChanged,
   onProxySnapshot,
   peekProxyStatus,
@@ -40,7 +42,7 @@ import { ErrorModal } from "../components/ErrorModal";
 import { IpDetailModal, QUALITY_KEYS, TYPE_KEYS } from "../components/IpDetailModal";
 import { chainIdOf, isChainId } from "../chainNode";
 import { countryDisplayName } from "../regionName";
-import { onChainSample, rememberChainSample } from "../chainLive";
+import { chainSampleKeys, rememberChainSample } from "../chainLive";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
 import { HeroVisual } from "../components/HeroVisual";
@@ -52,6 +54,7 @@ import type { ProxyChain,
   ExitIpInfo,
   GenerateConfigResult,
   OutboundMode,
+  NodePool,
   ProxyNode,
   ProxyStatus,
   SubscriptionTraffic,
@@ -254,7 +257,7 @@ export function DashboardPage({
   const [chainDelay, setChainDelay] = useState<{ id: string; ms: number | null } | null>(null);
   // Members of the chain in use (`[pool, member]`), for the shared exit sample.
   const [chainMembers, setChainMembers] = useState<[string, string][]>([]);
-  useEffect(() => onChainSample(() => undefined), []);
+  const [chainPools, setChainPools] = useState<NodePool[]>([]);
   const delayVersion = useRef(0);
   /** Exit-IP half of the network-probe card. A monotonically increasing
    *  version stamps each probe so a slow stale answer can never overwrite
@@ -325,6 +328,7 @@ function coreDisplayName(kind: string | null | undefined): string {
       const detailP = Promise.all([
         listSubscriptions(),
         listAllNodes(),
+        listPools().catch(() => [] as NodePool[]),
         statusP.then(([settings, status]) => {
           const kind = status?.core_type ?? settings.core_type;
           return getCoreInfo(kind === "xray" || kind === "mihomo" ? kind : "singbox").catch(() => null);
@@ -344,7 +348,8 @@ function coreDisplayName(kind: string | null | undefined): string {
       pushSpark(status);
       setStatusReady(true);
 
-      const [subList, nodeList, core, lan] = await detailP;
+      const [subList, nodeList, pools, core, lan] = await detailP;
+      setChainPools(pools ?? []);
       setSubs(subList);
       setLanIp(lan ?? null);
       setNodes(nodeList);
@@ -465,6 +470,7 @@ function coreDisplayName(kind: string | null | undefined): string {
             listChains().then(cs => {
               if (peekProxyStatus()?.current_node_id === nid) setCurrentChain(cs.find(c => c.id === wanted) ?? null);
             }).catch(() => undefined);
+            listPools().then(setChainPools).catch(() => undefined);
           } else {
             const node = nodes.find(n => n.id === nid);
             if (node) setCurrentNode(node);
@@ -947,11 +953,39 @@ function coreDisplayName(kind: string | null | undefined): string {
   // Share the dashboard's own reading (same IP probe, same chain latency call)
   // with the Proxy Chain page. Keyed by the live member set: a background
   // failover changes the exit, so the previous IP must not follow it.
+  // Share the dashboard's own reading (same IP probe, same chain latency call)
+  // with the Proxy Chain page, keyed by the chain's definition, the path it
+  // was measured on and the core session (`chainSampleKeys`): a failover, an
+  // edit or a restart changes a key, so the previous IP is dropped at once
+  // and can never be shown for a path it was not measured on. Only a reading
+  // of the chain that is the selection *right now* is stored — the status
+  // poll and the chain lookup land in different renders, hence the id check.
+  const coreSession = proxy?.core_started_at ?? null;
+  const measuredChain = currentChain && currentNodeId === `chain:${currentChain.id}` ? currentChain : null;
   useEffect(() => {
+    if (!measuredChain) return;
+    const { defKey, pathKey } = chainSampleKeys(measuredChain, chainMembers, nodes, chainPools);
     const ms = chainDelay?.id === currentNodeId ? chainDelay.ms : null;
-    const valid = isChainId(currentNodeId) && running && exitIp?.viaProxy && chainMembers.length > 0;
-    rememberChainSample(valid ? { selection: currentNodeId, members: JSON.stringify(chainMembers), exit: exitIp, ms } : null);
-  }, [currentNodeId, running, chainDelay, exitIp, chainMembers]);
+    const valid = running && exitIp?.viaProxy === true && Boolean(exitIp.ip);
+    rememberChainSample(measuredChain.id, valid
+      ? { defKey, pathKey, exit: { ip: exitIp.ip, countryCode: exitIp.countryCode }, ms, session: coreSession }
+      : null);
+  }, [measuredChain, currentNodeId, running, chainDelay, exitIp, chainMembers, nodes, chainPools, coreSession]);
+  // A background failover changed the path under the selection: drop the
+  // reading of the old path now and re-measure once (the same two probes the
+  // selection edge runs) — event-driven, no polling.
+  useEffect(() => onChainFailover((payload) => {
+    if (!payload || !running || !isChainId(currentNodeId)) return;
+    setChainMembers([]);
+    exitIpVersionRef.current++;
+    setIpDetail(null);
+    setExitIp(null);
+    setMeta(null);
+    setLookupFailed(false);
+    setExitIpProbing(false);
+    void onProbeExitIp();
+    void onProbeLatency(true);
+  }), [running, currentNodeId]);
   const chainResult = chainDelay?.id === currentNodeId ? chainDelay : null;
   const chainLatencyText = !running ? "—" : latencyProbing || !chainResult
     ? t("nodes.testingAria") : chainResult.ms == null ? t("nodes.probeFailed") : fmtLatency(chainResult.ms);

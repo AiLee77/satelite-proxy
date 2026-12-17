@@ -9616,9 +9616,8 @@ li.virt-pad {
 .node-list-name + .chain-ref, .chain-pool-members .chain-ref { margin-left: .35rem; }
 .chain-pool-members .chain-candidate-item { display: flex; align-items: center; }
 .chain-card-title { min-width: 0; }
-.chain-card-members { display: flex; color: var(--muted); font-size: .75rem; margin-top: .18rem; white-space: nowrap; min-width: 0; }
-/* Relay member shrinks first; the exit (IP · region) and latency stay whole. */
-.chain-card-members .chain-relay { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.chain-card-members { display: flex; color: var(--muted); font-size: .75rem; margin-top: .18rem; white-space: nowrap; min-width: 0; overflow: hidden; }
+/* The exit line (IP · country code · latency) stays on one line, whole. */
 .chain-card-members .chain-exit { flex: none; }
 .chain-pool-row-kw.pending { font-style: italic; opacity: .8; }
 .chain-card-badges .glass-btn:disabled { opacity: .34; }

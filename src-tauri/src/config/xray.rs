@@ -346,6 +346,7 @@ pub fn build_xray_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResult<
         value: Value::Object(config),
         outbound_tags: tags,
         selected_tag,
+        chain_entries: Default::default(),
     })
 }
 
@@ -503,6 +504,7 @@ pub fn build_xray_sidecar_config(
         value: Value::Object(config),
         outbound_tags: tags,
         selected_tag,
+        chain_entries: Default::default(),
     })
 }
 
@@ -1625,6 +1627,7 @@ mod tests {
     fn default_opts() -> BuildOptions {
         BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -3672,6 +3675,7 @@ mod tests {
 
         let base = || BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,

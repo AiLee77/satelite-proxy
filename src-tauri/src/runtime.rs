@@ -1350,12 +1350,15 @@ impl Runtime {
                 secret: probe.secret,
             }),
         );
+        // Same node set and owners the generator resolved the chains against.
+        let (chain_nodes, chain_owners) = opts.chain_resolution(&nodes);
         api.chain_plans = std::sync::Arc::new(crate::chain_selection::plans(
             &opts.chains,
             &opts.pools,
-            &nodes,
-            &opts.node_subscriptions,
+            &chain_nodes,
+            &chain_owners,
         ));
+        api.chain_entries = std::sync::Arc::new(opts.chain_entries_issued(&built.chain_entries));
         // TUN start can take a few seconds (utun + routes) — or much longer
         // when the wintun adapter itself is slow to come up. Health uses a
         // short base window (we hold the runtime lock here), extended on
@@ -2363,74 +2366,6 @@ impl Runtime {
         Ok(self.status(store))
     }
 
-    /// Stage the next generated config while the current process still serves traffic.
-    pub(crate) fn reload_chain(&mut self, dir: &Path, store: &AppStore) -> AppResult<bool> {
-        let Some(api) = self.api.clone() else {
-            return Ok(false);
-        };
-        let Some(ports) = self.live_ports.clone() else {
-            return Ok(false);
-        };
-        let Some(UnifiedDelay::Lane(lane)) = &api.unified else {
-            return Ok(false);
-        };
-        let start = Instant::now();
-        let nodes = store.enabled_nodes();
-        if !self.sidecars.is_empty()
-            || compute_sidecar_plan(&store.settings, &store.chains, &nodes).is_some()
-        {
-            crate::app_log::info("chain_switch", "reload skipped: sidecar listeners");
-            return Ok(false);
-        }
-        let mut opts = build_options_on_ports(store, api.secret.clone(), Some(&ports));
-        opts.probe = Some(ProbeLane {
-            port: lane.port,
-            secret: lane.secret.clone(),
-        });
-        let mut built = build_singbox_config(&nodes, &opts)?;
-        // A stale /configs success must never make us publish the old routing table.
-        let marker = format!(
-            "reload-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        built.value["outbounds"]
-            .as_array_mut()
-            .ok_or_else(|| AppError::Config("缺少出站配置".into()))?
-            .push(serde_json::json!({"type":"selector","tag":marker,"outbounds":["direct"]}));
-        let plans = crate::chain_selection::plans(
-            &opts.chains,
-            &opts.pools,
-            &nodes,
-            &opts.node_subscriptions,
-        );
-        let generated = Instant::now();
-        let path = write_active_config(dir, &built)?;
-        let written = Instant::now();
-        let confirmed = api.reload_chain_config(&path, &marker) && dial_mixed_ok(ports.mixed_port);
-        crate::app_log::info(
-            "chain_switch",
-            format!(
-                "generate_ms={} write_ms={} reload_ms={} confirmed={confirmed}",
-                (generated - start).as_millis(),
-                (written - generated).as_millis(),
-                written.elapsed().as_millis()
-            ),
-        );
-        if !confirmed {
-            return Ok(false);
-        }
-        let mut fresh = ClashApi::new("127.0.0.1", ports.api_port, &api.secret)
-            .with_unified_delay(UnifiedDelay::Lane(lane.clone()));
-        fresh.chain_plans = std::sync::Arc::new(plans);
-        api.deactivate();
-        self.api = Some(fresh);
-        self.clear_live_connections();
-        Ok(true)
-    }
-
     pub fn restart_core(
         &mut self,
         app_data_dir: &Path,
@@ -2671,6 +2606,7 @@ pub(crate) fn build_options_on_ports(
         rules: store.enabled_rules_sorted(),
         rule_sets: store.enabled_rule_sets(),
         node_subscriptions: store.enabled_node_subscriptions(),
+        chain_scope: store.chain_scope(),
         pools: store.config_pools(),
         chains: store.chains.clone(),
         tun_enabled: store.settings.tun_enabled,
@@ -3641,142 +3577,6 @@ mod sidecar_plan_tests {
 
 #[cfg(test)]
 mod stop_behavior_tests {
-
-    /// The path key carries a marker that only exists in the staged document. A
-    /// reload that keeps serving the previous table must be reported as unconfirmed.
-    #[test]
-    fn reload_requires_the_new_outbound_table() {
-        use std::io::{BufRead, BufReader, Read, Write};
-        fn serve(api_port: u16, mixed_port: u16, accept_new: bool) {
-            let api_listener = std::net::TcpListener::bind(("127.0.0.1", api_port)).unwrap();
-            let mixed = std::net::TcpListener::bind(("127.0.0.1", mixed_port)).unwrap();
-            std::thread::spawn(move || {
-                for stream in mixed.incoming() {
-                    drop(stream);
-                }
-            });
-            let mut marker = String::new();
-            let mut reloaded = false;
-            for stream in api_listener.incoming() {
-                let mut stream = stream.unwrap();
-                let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let mut head = String::new();
-                reader.read_line(&mut head).unwrap();
-                let mut length = 0;
-                loop {
-                    let mut line = String::new();
-                    reader.read_line(&mut line).unwrap();
-                    if line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                let (status, payload) = if head.starts_with("PUT /configs") {
-                    reloaded = accept_new;
-                    let path = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["path"]
-                        .as_str()
-                        .unwrap()
-                        .to_owned();
-                    let text = std::fs::read_to_string(path).unwrap();
-                    marker = text
-                        .split("\\\"tag\\\": \\\"reload-")
-                        .nth(1)
-                        .and_then(|rest| rest.split('"').next())
-                        .unwrap_or_default()
-                        .to_owned();
-                    ("204 No Content", "".to_string())
-                } else if let Some(tag) = head
-                    .strip_prefix("GET /proxies/")
-                    .and_then(|rest| rest.split_whitespace().next())
-                {
-                    let known = tag == "proxy"
-                        || (reloaded
-                            && tag.starts_with("reload-")
-                            && tag.ends_with(marker.as_str()));
-                    (
-                        if known { "200 OK" } else { "404 Not Found" },
-                        serde_json::json!({"now":"direct"}).to_string(),
-                    )
-                } else {
-                    ("404 Not Found", "{}".into())
-                };
-                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{payload}", payload.len()).unwrap();
-            }
-        }
-        for accepted in [false, true] {
-            let dir = std::env::temp_dir().join(format!(
-                "satelite-reload-{}-{}-{accepted}",
-                std::process::id(),
-                now_unix_nanos_for_test()
-            ));
-            let mut store = AppStore::default();
-            for (name, label) in [("a", "entry"), ("b", "exit")] {
-                let uri = format!(
-                    "vless://22222222-2222-2222-2222-222222222222@{label}.node:443?encryption=none&security=tls&sni={label}.node&type=tcp#{label}"
-                );
-                let outcome =
-                    crate::services::import::import_from_text(Some(name.into()), uri, None)
-                        .unwrap();
-                store.upsert_subscription(outcome.subscription, outcome.nodes);
-            }
-            store.settings.current_node_id = Some("first".into());
-            let api_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let mixed_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-            let api_port = api_listener.local_addr().unwrap().port();
-            let mixed_port = mixed_listener.local_addr().unwrap().port();
-            drop(api_listener);
-            drop(mixed_listener);
-            let lane_port = std::net::TcpListener::bind(("127.0.0.1", 0))
-                .unwrap()
-                .local_addr()
-                .unwrap()
-                .port();
-            let fake = std::thread::spawn(move || serve(api_port, mixed_port, accepted));
-            let mut runtime = Runtime::new();
-            runtime.live_ports = Some(crate::core::ports::PortPlan {
-                mixed_port,
-                api_port,
-                ..Default::default()
-            });
-            runtime.api = Some(
-                ClashApi::new("127.0.0.1", api_port, "mock").with_unified_delay(
-                    UnifiedDelay::Lane(UnifiedLane {
-                        port: lane_port,
-                        secret: "lane".into(),
-                    }),
-                ),
-            );
-            std::fs::create_dir_all(&dir).unwrap();
-            let confirmed = runtime.reload_chain(&dir, &store).unwrap();
-            assert_eq!(
-                confirmed, accepted,
-                "only a reload that installs the new table may count"
-            );
-            if accepted {
-                assert!(runtime.api.as_ref().unwrap().is_active());
-                let path = dir.join("config").join("active.json");
-                let text = std::fs::read_to_string(&path).unwrap();
-                assert!(
-                    text.contains("\"tag\": \"reload-"),
-                    "the marker outbound belongs to the staged document"
-                );
-            }
-            drop(runtime);
-            drop(fake);
-            let _ = std::fs::remove_dir_all(dir);
-        }
-    }
-
-    fn now_unix_nanos_for_test() -> u128 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    }
     use super::*;
     use crate::proxy::{SystemProxy, SystemProxySnapshot};
     use std::sync::{Arc, Mutex};

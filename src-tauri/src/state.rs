@@ -949,11 +949,19 @@ impl AppState {
             .clash_api_clone()
             .filter(|a| a.is_active())
             .ok_or_else(|| AppError::Core("请先在首页启动 sing-box，再使用此链".into()))?;
-        let scope_changed = mix || !names.is_empty() || !disabled.is_empty();
-        let rebuild = !was_enabled || was_kernel || scope_changed;
-        app_log::info("chain_switch", format!("prepare_us={} scope_us={} enabled={} disabled={} mix_changed={mix} enable_chain={} kernel_mode={was_kernel} config_changed={rebuild}", (prepared-total).as_micros(), (scoped-prepared).as_micros(), names.len(), disabled.len(), !was_enabled));
+        // Every enabled chain is generated into the running config ahead of
+        // time, so a switch only moves the `proxy` selector. A rebuild needs
+        // a reason: the chain was not part of what this core was generated
+        // from (it was disabled, or its definition changed since), or the
+        // main group is a kernel url-test (it never lists chains). A change
+        // of subscriptions (the chain's own sources) is not one.
+        let entries = previous.chain_entries.clone();
+        let shape = crate::config::chain_shape(chain);
+        let rebuild_reason =
+            crate::config::chain_switch_reason(was_kernel, was_enabled, entries.get(id).copied(), shape);
+        app_log::info("chain_switch", format!("prepare_us={} scope_us={} enabled={} disabled={} mix_changed={mix} enable_chain={} kernel_mode={was_kernel} generated={} rebuild={rebuild_reason}", (prepared-total).as_micros(), (scoped-prepared).as_micros(), names.len(), disabled.len(), !was_enabled, entries.contains_key(id)));
         let resources = self.resource_dir.as_deref();
-        let mut path = "selector";
+        let path = if rebuild_reason.is_empty() { "selector" } else { "restart" };
         let mut runtime_changed = false;
         let reading = Instant::now();
         let prior_tag = if was_kernel {
@@ -975,18 +983,11 @@ impl AppState {
         let mut close_us = 0;
         // Confirm local selectors before committing. Remote verification runs after commit.
         let result = (|| -> AppResult<()> {
-            let api = if rebuild {
-                path = "reload";
-                let reloaded = self
-                    .lock_runtime()
-                    .reload_chain(&self.app_data_dir, &next)?;
+            let api = if !rebuild_reason.is_empty() {
                 runtime_changed = true;
-                if !reloaded {
-                    path = "restart_fallback";
-                    self.pre_authorize_setuid_if_needed(resources)?;
-                    self.lock_runtime()
-                        .restart_core(&self.app_data_dir, resources, &mut next)?;
-                }
+                self.pre_authorize_setuid_if_needed(resources)?;
+                self.lock_runtime()
+                    .restart_core(&self.app_data_dir, resources, &mut next)?;
                 self.lock_runtime()
                     .clash_api_clone()
                     .ok_or_else(|| AppError::Core("链路内核未就绪".into()))?

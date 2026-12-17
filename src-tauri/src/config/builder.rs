@@ -25,6 +25,18 @@ pub const PROBE_INBOUND_TAG: &str = "probe-in";
 /// hand out a free one (see `runtime::pick_probe_port`).
 pub const PROBE_FALLBACK_PORT: u16 = 26487;
 
+/// Nodes no enabled subscription contributes but an enabled chain depends on
+/// (see `AppStore::chain_scope`). The sing-box generator emits their
+/// outbounds so chain hops can dial them, and keeps them out of the main
+/// selector, the shared pool selectors and every rule pool: a chain may use
+/// them, ordinary routing may not.
+#[derive(Debug, Default, Clone)]
+pub struct ChainScope {
+    pub nodes: Vec<ProxyNode>,
+    /// Node id → owning subscription id, over `nodes`.
+    pub owners: std::collections::HashMap<String, String>,
+}
+
 #[derive(Clone)]
 pub struct BuildOptions {
     pub mixed_port: u16,
@@ -44,6 +56,9 @@ pub struct BuildOptions {
     /// generator. Feeds subscription-scoped node pools
     /// (`RuleTarget::Subscription`); empty means no node belongs to any.
     pub node_subscriptions: std::collections::HashMap<String, String>,
+    /// Chain-only nodes (not part of the enabled subscriptions) plus their
+    /// owners. Empty = every chain hop must come from `nodes`.
+    pub chain_scope: ChainScope,
     /// Reusable node pools, referenced by chain hops (and, in the future,
     /// directly by rules). Always passed in full — pools don't have an
     /// enabled/disabled flag, unlike rule sets.
@@ -172,7 +187,69 @@ pub fn apply_udp_node_compatibility(nodes: &mut [ProxyNode], allow_insecure: boo
     changed
 }
 
+/// Stable hash of a chain's definition (name, hops, enabled flag). The
+/// running config records it per chain so a switch can tell "the chain I was
+/// generated from" from "the same id, edited since" without rebuilding.
+pub(crate) fn chain_shape(chain: &crate::domain::ProxyChain) -> u64 {
+    use sha2::Digest;
+    let text = serde_json::to_string(chain).unwrap_or_default();
+    u64::from_be_bytes(sha2::Sha256::digest(text.as_bytes())[..8].try_into().unwrap())
+}
+
+/// Why using a chain must rebuild the running config instead of only moving
+/// the `proxy` selector (see `AppState::use_chain`): the main group is a
+/// kernel url-test (it never lists chains), the chain was disabled when this
+/// core was generated, or its definition changed since (`generated` is the
+/// shape hash the running config was built from, if any). Empty = selector.
+pub(crate) fn chain_switch_reason(
+    kernel_mode: bool,
+    was_enabled: bool,
+    generated: Option<u64>,
+    shape: u64,
+) -> &'static str {
+    if kernel_mode {
+        "kernel_mode"
+    } else if !was_enabled {
+        "chain_disabled"
+    } else if generated != Some(shape) {
+        "config_stale"
+    } else {
+        ""
+    }
+}
+
 impl BuildOptions {
+    /// The nodes and subscription owners the sing-box generator resolves
+    /// chains against: `nodes` plus the chain scope, deduplicated by id.
+    /// Runtime code that must agree with the generated outbounds (automatic
+    /// plans, entry lookups) reads chains through this pair.
+    pub(crate) fn chain_resolution(
+        &self,
+        nodes: &[ProxyNode],
+    ) -> (Vec<ProxyNode>, std::collections::HashMap<String, String>) {
+        let mut all = nodes.to_vec();
+        for extra in &self.chain_scope.nodes {
+            if !all.iter().any(|n| n.id == extra.id) {
+                all.push(extra.clone());
+            }
+        }
+        let mut owners = self.node_subscriptions.clone();
+        owners.extend(self.chain_scope.owners.iter().map(|(id, sub)| (id.clone(), sub.clone())));
+        (all, owners)
+    }
+
+    /// Shape hashes for the chains a build issued entry tags for.
+    pub(crate) fn chain_entries_issued(
+        &self,
+        entries: &std::collections::HashMap<String, String>,
+    ) -> std::collections::HashMap<String, u64> {
+        self.chains
+            .iter()
+            .filter(|c| entries.contains_key(&c.id))
+            .map(|c| (c.id.clone(), chain_shape(c)))
+            .collect()
+    }
+
     pub fn normalized_tun_stack(&self) -> &str {
         match self.tun_stack.to_ascii_lowercase().as_str() {
             "system" => "system",
@@ -287,6 +364,10 @@ pub struct BuiltConfig {
     pub value: Value,
     pub outbound_tags: Vec<String>,
     pub selected_tag: String,
+    /// Chain id → entry tag for every enabled chain this config can route
+    /// (fixed, manual-pool and automatic-pool chains alike). Empty in the
+    /// Xray/mihomo generators, which do not build chains.
+    pub chain_entries: std::collections::HashMap<String, String>,
 }
 
 /// Convert nodes into a complete sing-box config document.
@@ -311,11 +392,25 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
             format!("{renamed} 个节点 id 重复，已在生成时改写 tag 以避免 sing-box 校验失败"),
         );
     }
+    // Chain-only nodes join the build (their outbounds, resolvers and probe
+    // accounts are all emitted) but are flagged so they never enter `tags`.
+    let mut chain_only = std::collections::HashSet::new();
+    for extra in &opts.chain_scope.nodes {
+        if !owned_nodes.iter().any(|n| n.id == extra.id) {
+            chain_only.insert(extra.id.clone());
+            owned_nodes.push(extra.clone());
+        }
+    }
     let nodes: &[ProxyNode] = &owned_nodes;
+    // Subscription owners over every node in this build, chain-only included.
+    let mut owners = opts.node_subscriptions.clone();
+    owners.extend(opts.chain_scope.owners.iter().map(|(id, sub)| (id.clone(), sub.clone())));
 
     let mut node_outbounds = Vec::new();
     let mut node_endpoints = Vec::new();
     let mut tags = Vec::new();
+    // Every produced node tag, chain-only ones too — chain hops may dial any of them.
+    let mut live_tags = Vec::new();
     let mut errors = Vec::new();
 
     for node in nodes {
@@ -331,7 +426,10 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
             .and_then(|plan| plan.port_for(&node.id))
         {
             let tag = outbound_tag(node);
-            tags.push(tag.clone());
+            live_tags.push(tag.clone());
+            if !chain_only.contains(&node.id) {
+                tags.push(tag.clone());
+            }
             node_outbounds.push(json!({
                 "type": "socks",
                 "tag": tag,
@@ -342,7 +440,10 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
         }
         match node_to_outbound(node) {
             Ok((tag, outbound, extra_outbounds)) => {
-                tags.push(tag);
+                live_tags.push(tag.clone());
+                if !chain_only.contains(&node.id) {
+                    tags.push(tag);
+                }
                 // Detour outbounds (e.g. shadowtls) aren't user-selectable
                 // nodes, so they're appended to the outbounds list but kept
                 // out of `tags`. They must precede the outbound that
@@ -405,8 +506,8 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
         &opts.chains,
         &opts.pools,
         nodes,
-        &tags,
-        &opts.node_subscriptions,
+        &live_tags,
+        &owners,
     );
     outbounds.extend(chain_outbounds);
     // A chain picked as the current selection routes through its entry tag.
@@ -614,9 +715,11 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
         }));
     }
     if opts.probe.is_some() {
-        // One rule per node: the lane's account for a node leaves through
-        // that node, whatever the user's rules, modes or route.final say.
-        for tag in &tags {
+        // One rule per node (chain-only nodes included: the node page lists
+        // them while their chain is in use): the lane's account for a node
+        // leaves through that node, whatever the user's rules, modes or
+        // route.final say.
+        for tag in &live_tags {
             route_rules.push(json!({
                 "inbound": [PROBE_INBOUND_TAG],
                 "auth_user": [tag],
@@ -817,6 +920,7 @@ pub fn build_singbox_config(nodes: &[ProxyNode], opts: &BuildOptions) -> AppResu
         value,
         outbound_tags: tags,
         selected_tag,
+        chain_entries: chain_entry_tags,
     })
 }
 
@@ -1585,10 +1689,12 @@ fn pool_member_tags(
     }
 }
 
-/// One `selector` outbound per [`NodePool`]. Pools with no live members are
-/// skipped (a selector with an empty `outbounds` list is invalid sing-box
-/// config) — chain hops referencing an empty pool fall back to `direct` at
-/// resolution time, mirroring the empty-Smart-pool fallback.
+/// One `selector` outbound per [`NodePool`], over the enabled subscriptions'
+/// nodes. Pools with no live members are skipped (a selector with an empty
+/// `outbounds` list is invalid sing-box config). Chains do not dial these
+/// shared selectors — each chain builds its own per-hop selector
+/// (`build_chain_outbounds_for`) — so they are kept only for compatibility
+/// with anything addressing `pool-<id>` through the Clash API.
 #[cfg(test)]
 fn build_pool_selectors(
     pools: &[crate::domain::NodePool],
@@ -1677,38 +1783,31 @@ pub fn chain_hop_outbound_tag(chain: &crate::domain::ProxyChain, hop_index: usiz
 /// no detour (the client dials it directly). Only `Node` hops need a minted
 /// outbound (their own extra_outbounds, e.g. shadowtls, ride along).
 ///
-/// `Pool` hops split by position. A pool at hop[0] is the client-side entry:
-/// the client dials the selected member directly, so the shared pool
-/// selector works as-is. A pool at i ≥ 1 is dialed through hop[i-1], which
-/// the shared selector's detour-less members can't express — it's expanded
-/// into per-member clones (each carrying `detour` → the previous hop's tag)
-/// grouped under a chain-local selector, so whichever member is picked keeps
-/// chaining.
-///
-/// sing-box requires a `detour` target to be defined before the outbound
-/// that references it, so hops are emitted in forward order (each hop's
-/// target — the previous hop — already precedes it). Returns `None` if any
-/// hop is unreachable (stale id / empty pool / member that can't map to an
-/// outbound) — a chain with a broken link can't route traffic, so the whole
-/// chain is treated as absent rather than silently truncated.
+/// `Pool` hops — at any position — get a chain-local selector over clones of
+/// the pool's live members (resolved against every live node tag of this
+/// build, chain-only nodes included). At i ≥ 1 each clone carries `detour` →
+/// the previous hop's tag, so whichever member is picked keeps chaining; at
+/// hop[0] the clones are dialed by the client directly. The chain therefore
+/// references nothing outside itself — not the shared `pool-<id>` selectors,
+/// which follow the enabled subscriptions — and can be generated ahead of
+/// the chain ever being selected.
 fn build_chain_outbounds_for(
     chain: &crate::domain::ProxyChain,
     pools: &[crate::domain::NodePool],
     nodes: &[ProxyNode],
-    tags: &[String],
-    live_pool_ids: &std::collections::HashSet<&str>,
-    node_subscriptions: &std::collections::HashMap<String, String>,
+    live_tags: &[String],
+    owners: &std::collections::HashMap<String, String>,
 ) -> Option<(Vec<Value>, String)> {
     use crate::domain::ChainHop;
 
-    if let Some(plan) = crate::chain_selection::plan(chain, pools, nodes, node_subscriptions) {
+    if let Some(plan) = crate::chain_selection::plan(chain, pools, nodes, owners) {
         let mut out = Vec::new();
         let mut exits = Vec::new();
         for candidate in &plan.candidates {
             let mut prev = None;
             for (i, id) in candidate.ids.iter().enumerate() {
                 let node = nodes.iter().find(|n| &n.id == id)?;
-                if !tags.contains(&outbound_tag(node)) { return None; }
+                if !live_tags.contains(&outbound_tag(node)) { return None; }
                 let tag = candidate.hop_tag(i);
                 let (_, mut ob, extra) = node_to_outbound_tagged(node, Some(&tag)).ok()?;
                 if let Some(previous) = prev { ob["detour"] = json!(previous); }
@@ -1726,7 +1825,8 @@ fn build_chain_outbounds_for(
     let last = chain.hops.len().saturating_sub(1);
 
     // Resolve every hop's tag first, bailing out on any dead hop before
-    // emitting anything.
+    // emitting anything. `tags` here are every live node tag of this build,
+    // chain-only nodes included (see `ChainScope`).
     let mut hop_tags: Vec<String> = Vec::with_capacity(chain.hops.len());
     for (i, hop) in chain.hops.iter().enumerate() {
         match hop {
@@ -1738,29 +1838,28 @@ fn build_chain_outbounds_for(
                 let live = nodes
                     .iter()
                     .find(|n| &n.id == node_id)
-                    .is_some_and(|n| tags.iter().any(|t| t == &outbound_tag(n)));
+                    .is_some_and(|n| live_tags.iter().any(|t| t == &outbound_tag(n)));
                 if !live {
                     return None;
                 }
                 hop_tags.push(chain_hop_outbound_tag(chain, i));
             }
             ChainHop::Pool { pool_id } => {
-                if !live_pool_ids.contains(pool_id.as_str()) {
+                let pool = pools.iter().find(|p| &p.id == pool_id)?;
+                if pool_member_nodes(pool, nodes, live_tags, owners).is_empty() {
                     return None;
                 }
-                // hop[0] pool: client-side entry, shared selector is fine;
-                // pools at i ≥ 1 get a chain-local selector over clones.
-                let tag = if i == 0 {
-                    crate::domain::pool_outbound_tag_for_id(pool_id)
-                } else {
-                    chain_hop_outbound_tag(chain, i)
-                };
-                hop_tags.push(tag);
+                // Every pool hop gets its own chain-local selector over
+                // clones of the members — the entry hop included. The chain
+                // then depends on nothing outside itself (not the shared
+                // pool selectors, which follow the enabled subscriptions), so
+                // it can be generated ahead of time and switched by selector.
+                hop_tags.push(chain_hop_outbound_tag(chain, i));
             }
         }
     }
 
-    let mut outbounds = Vec::with_capacity(chain.hops.len());
+    let mut outbounds = Vec::new();
     // Emit in forward order so each hop's detour target (the previous hop)
     // already precedes it.
     for i in 0..chain.hops.len() {
@@ -1770,12 +1869,12 @@ fn build_chain_outbounds_for(
             Some(hop_tags[i - 1].clone())
         };
         match &chain.hops[i] {
-            ChainHop::Pool { pool_id } if i != 0 => {
+            ChainHop::Pool { pool_id } => {
                 let pool = pools
                     .iter()
                     .find(|p| &p.id == pool_id)
                     .expect("liveness checked in the tag pass");
-                let members = pool_member_nodes(pool, nodes, tags, node_subscriptions);
+                let members = pool_member_nodes(pool, nodes, live_tags, owners);
                 let mut clone_tags = Vec::with_capacity(members.len());
                 for (j, node) in members.into_iter().enumerate() {
                     let clone_tag = format!("{}-m{j}", hop_tags[i]);
@@ -1790,8 +1889,7 @@ fn build_chain_outbounds_for(
                     outbounds.push(ob);
                     clone_tags.push(clone_tag);
                 }
-                // A pool with zero clones was filtered by `live_pool_ids`
-                // already; guard anyway — an empty selector is invalid.
+                // An empty selector is invalid sing-box config.
                 if clone_tags.is_empty() {
                     return None;
                 }
@@ -1803,9 +1901,6 @@ fn build_chain_outbounds_for(
                     "default": default,
                 }));
             }
-            // hop[0] pool: the shared pool selector is emitted by
-            // `build_pool_selectors` and is dialed by the client directly.
-            ChainHop::Pool { .. } => {}
             ChainHop::Node { node_id } => {
                 let node = nodes
                     .iter()
@@ -1891,25 +1986,15 @@ fn build_chain_outbounds_with_subscriptions(
     chains: &[crate::domain::ProxyChain],
     pools: &[crate::domain::NodePool],
     nodes: &[ProxyNode],
-    tags: &[String],
-    node_subscriptions: &std::collections::HashMap<String, String>,
+    live_tags: &[String],
+    owners: &std::collections::HashMap<String, String>,
 ) -> (Vec<Value>, std::collections::HashMap<String, String>) {
-    let live_pool_ids: std::collections::HashSet<&str> = pools
-        .iter()
-        .filter(|p| !pool_member_tags(p, nodes, tags, node_subscriptions).is_empty())
-        .map(|p| p.id.as_str())
-        .collect();
     let mut outbounds = Vec::new();
     let mut entry_tags = std::collections::HashMap::new();
     for chain in chains.iter().filter(|chain| chain.enabled) {
-        if let Some((chain_outbounds, entry_tag)) = build_chain_outbounds_for(
-            chain,
-            pools,
-            nodes,
-            tags,
-            &live_pool_ids,
-            node_subscriptions,
-        ) {
+        if let Some((chain_outbounds, entry_tag)) =
+            build_chain_outbounds_for(chain, pools, nodes, live_tags, owners)
+        {
             outbounds.extend(chain_outbounds);
             entry_tags.insert(chain.id.clone(), entry_tag);
         }
@@ -2811,6 +2896,7 @@ mod tests {
     fn colliding_node_ids_yield_unique_outbound_tags() {
         let opts = || BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -2944,6 +3030,7 @@ mod tests {
             &[node],
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4241,6 +4328,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4356,6 +4444,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4422,6 +4511,7 @@ mod tests {
         let nodes = vec![sample_ss()];
         let base = || BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -4464,6 +4554,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 allow_lan: true,
                 ..base()
             },
@@ -4482,6 +4573,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4555,6 +4647,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4605,6 +4698,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4660,6 +4754,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4734,6 +4829,7 @@ mod tests {
         let nodes = vec![sample_ss()];
         let base = |ipv6: bool| BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -4789,6 +4885,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -4834,6 +4931,7 @@ mod tests {
         let nodes = vec![sample_ss()];
         let base = |block_quic: bool| BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -4909,6 +5007,7 @@ mod tests {
         set.strategy = RuleSetStrategy::Direct;
         let base = |bypass_lan: bool| BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -5032,6 +5131,7 @@ mod tests {
             &[],
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -5075,6 +5175,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -5119,6 +5220,7 @@ mod tests {
                 &nodes,
                 &BuildOptions {
                     node_subscriptions: std::collections::HashMap::new(),
+                    chain_scope: Default::default(),
                     mixed_port: 2080,
                     allow_lan: false,
                     api_port: 19090,
@@ -5164,6 +5266,7 @@ mod tests {
             &nodes,
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -5225,6 +5328,7 @@ mod tests {
             &[node],
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -5282,6 +5386,7 @@ mod tests {
             &[node],
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -5343,6 +5448,7 @@ mod tests {
             &[hk, sg.clone()],
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 mixed_port: 2080,
                 allow_lan: false,
                 api_port: 19090,
@@ -5589,6 +5695,7 @@ mod tests {
         use crate::domain::{ChainHop, ProxyChain};
         let opts = |chains: Vec<ProxyChain>| BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -5968,21 +6075,24 @@ mod tests {
     }
 
     #[test]
-    fn chain_with_leading_pool_reuses_the_shared_selector_as_client_entry() {
-        // A pool at hop[0] is the client-side entry — the client dials the
-        // selected member directly, so the shared pool selector works as-is
-        // and the exit node clone detours into it. No expansion needed.
+    fn chain_with_leading_pool_gets_its_own_entry_selector() {
+        // A pool at hop[0] is the client-side entry. It now gets a
+        // chain-local selector over clones of its own members (no detour:
+        // the client dials them directly) and the exit clone detours into
+        // that selector — never into the shared `pool-<id>` selector, which
+        // follows the enabled subscriptions and would leave the chain
+        // unresolvable whenever its members come from elsewhere.
         use crate::domain::{ChainHop, NodePool, PoolMode, ProxyChain};
         let nodes = vec![sample_node("n1", "PoolMember"), sample_node("n2", "Exit")];
         let tags: Vec<String> = nodes.iter().map(outbound_tag).collect();
         let pool = NodePool::new(
-            "落地池",
+            "前置",
             PoolMode::Explicit {
                 node_ids: vec!["n1".into()],
             },
         );
         let chain = ProxyChain::new(
-            "过池链",
+            "测试链",
             vec![
                 ChainHop::Pool {
                     pool_id: pool.id.clone(),
@@ -5995,27 +6105,122 @@ mod tests {
         let (chain_outbounds, entry_tags) =
             build_chain_outbounds(&[chain.clone()], &[pool.clone()], &nodes, &tags);
         let entry = entry_tags[&chain.id].clone();
-        assert_ne!(
-            entry,
-            pool.outbound_tag(),
-            "route points at the exit node clone, not the entry pool selector"
-        );
+        assert_eq!(entry, chain_hop_outbound_tag(&chain, 1));
+        let hop0 = chain_hop_outbound_tag(&chain, 0);
 
         let exit_ob = chain_outbounds
             .iter()
             .find(|o| o["tag"] == json!(entry))
             .expect("exit clone emitted");
-        assert_eq!(
-            exit_ob["detour"],
-            json!(pool.outbound_tag()),
-            "exit clone dials through the (client-side) pool selector"
-        );
+        assert_eq!(exit_ob["detour"], json!(hop0), "exit clone dials through the chain's entry selector");
+        let selector = chain_outbounds
+            .iter()
+            .find(|o| o["type"] == json!("selector") && o["tag"] == json!(hop0))
+            .expect("chain-local entry selector emitted");
+        let members = selector["outbounds"].as_array().expect("members");
+        assert_eq!(members.len(), 1, "one clone per pool member");
+        assert_eq!(selector["default"], members[0]);
+        let member = chain_outbounds
+            .iter()
+            .find(|o| o["tag"] == members[0])
+            .expect("member clone emitted");
+        assert!(member.get("detour").is_none(), "entry clones are dialed by the client");
         assert!(
-            chain_outbounds
-                .iter()
-                .all(|o| o["type"] != json!("selector")),
-            "a hop[0] pool needs no chain-local selector"
+            chain_outbounds.iter().all(|o| o["tag"] != json!(pool.outbound_tag())),
+            "the shared pool selector is no part of the chain"
         );
+    }
+
+    #[test]
+    fn enabled_chains_are_generated_ahead_of_selection_from_the_chain_scope() {
+        // `hidden` belongs to a subscription the user did not enable; an
+        // enabled chain uses it as its entry. The build must still carry the
+        // whole chain (so using it is a selector move), while `hidden`
+        // stays out of everything ordinary routing can reach.
+        use crate::config::CHAIN_SELECTION_PREFIX;
+        use crate::domain::{ChainHop, ProxyChain};
+        let hidden = sample_node("hidden", "Hidden relay");
+        let exit = sample_node("n2", "Exit");
+        let ordinary = sample_node("n9", "Ordinary");
+        let chain = ProxyChain::new(
+            "隐藏来源链",
+            vec![
+                ChainHop::Node { node_id: "hidden".into() },
+                ChainHop::Node { node_id: "n2".into() },
+            ],
+        );
+        let mut disabled = chain.clone();
+        disabled.id = "off".into();
+        disabled.name = "停用链".into();
+        disabled.enabled = false;
+        let mut opts = base_build_options();
+        opts.chain_scope.nodes = vec![hidden.clone()];
+        opts.chain_scope.owners.insert("hidden".into(), "sub-off".into());
+        opts.chains = vec![chain.clone(), disabled.clone()];
+        opts.current_node_id = Some(format!("{}{}", CHAIN_SELECTION_PREFIX, chain.id));
+        opts.probe = Some(ProbeLane { port: 26487, secret: "lane".into() });
+        let built = build_singbox_config(&[ordinary.clone(), exit.clone()], &opts).expect("build");
+        let value = &built.value;
+        let outbounds = value["outbounds"].as_array().unwrap();
+        let tag_of = |tag: &str| outbounds.iter().find(|o| o["tag"] == json!(tag)).cloned();
+
+        let entry = chain_hop_outbound_tag(&chain, 1);
+        assert_eq!(built.chain_entries.get(&chain.id), Some(&entry));
+        assert!(!built.chain_entries.contains_key(&disabled.id), "disabled chains are not generated");
+        assert_eq!(built.selected_tag, entry, "the selected chain is the main selector's default");
+
+        let group = outbounds.iter().find(|o| o["tag"] == json!("proxy")).unwrap();
+        let members = group["outbounds"].as_array().unwrap();
+        assert!(members.contains(&json!(entry)), "chain entry listed: {members:?}");
+        assert!(members.contains(&json!(outbound_tag(&ordinary))));
+        assert!(members.contains(&json!(outbound_tag(&exit))));
+        assert!(
+            !members.contains(&json!(outbound_tag(&hidden))),
+            "a chain-only node is not directly selectable"
+        );
+        assert!(!built.outbound_tags.contains(&outbound_tag(&hidden)), "nor a member of any rule pool");
+
+        // The chain itself is complete: entry clone → detour → hidden clone.
+        let relay = tag_of(&chain_hop_outbound_tag(&chain, 0)).expect("relay clone emitted");
+        assert!(relay.get("detour").is_none());
+        let exit_clone = tag_of(&entry).expect("exit clone emitted");
+        assert_eq!(exit_clone["detour"], json!(chain_hop_outbound_tag(&chain, 0)));
+        // The node's own outbound exists too (latency tests from the node page).
+        tag_of(&outbound_tag(&hidden)).expect("chain-only node outbound emitted");
+
+        // Unified-delay probe accounts cover it as well.
+        let accounts: Vec<&str> = value["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["inbound"] == json!([PROBE_INBOUND_TAG]))
+            .filter_map(|r| r["auth_user"][0].as_str())
+            .collect();
+        assert!(accounts.contains(&outbound_tag(&hidden).as_str()));
+        assert!(accounts.contains(&outbound_tag(&ordinary).as_str()));
+    }
+
+    #[test]
+    fn chain_switch_rebuilds_only_for_a_real_reason() {
+        use crate::domain::ProxyChain;
+        let shape = chain_shape(&ProxyChain::new(
+            "c",
+            vec![crate::domain::ChainHop::Node { node_id: "a".into() }],
+        ));
+        assert_eq!(chain_switch_reason(false, true, Some(shape), shape), "");
+        assert_eq!(chain_switch_reason(false, true, Some(shape ^ 1), shape), "config_stale");
+        assert_eq!(chain_switch_reason(false, true, None, shape), "config_stale");
+        assert_eq!(chain_switch_reason(false, false, None, shape), "chain_disabled");
+        assert_eq!(chain_switch_reason(true, true, Some(shape), shape), "kernel_mode");
+        // Editing hops (same id) or the name changes the shape; latency does not.
+        let mut edited = ProxyChain::new(
+            "c",
+            vec![crate::domain::ChainHop::Node { node_id: "b".into() }],
+        );
+        assert_ne!(chain_shape(&edited), shape);
+        edited.name = "renamed".into();
+        edited.hops = vec![crate::domain::ChainHop::Node { node_id: "a".into() }];
+        assert_ne!(chain_shape(&edited), shape);
     }
 
     #[test]
@@ -6155,6 +6360,7 @@ mod tests {
     fn sidecar_opts(plan: Option<SidecarPlan>) -> BuildOptions {
         BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -6527,6 +6733,7 @@ mod tests {
     fn base_build_options() -> BuildOptions {
         BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: 2080,
             allow_lan: false,
             api_port: 19090,
@@ -6630,6 +6837,7 @@ mod tests {
         });
         let opts = BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             tls_fragment_singbox: true,
             ..base_build_options()
         };
@@ -6693,6 +6901,7 @@ mod tests {
         let whole_set_group = set.smart_set_outbound_tag();
         let opts = BuildOptions {
             node_subscriptions: subs,
+            chain_scope: Default::default(),
             rule_sets: vec![set, mixed],
             ..base_build_options()
         };
@@ -6864,6 +7073,7 @@ mod tests {
             &[entry, exit],
             &BuildOptions {
                 node_subscriptions: std::collections::HashMap::new(),
+                chain_scope: Default::default(),
                 chains: vec![chain],
                 ..base_build_options()
             },
@@ -7011,6 +7221,7 @@ mod tests {
                 &[node.clone()],
                 &BuildOptions {
                     node_subscriptions: std::collections::HashMap::new(),
+                    chain_scope: Default::default(),
                     tun_enabled: tun,
                     ..base_build_options()
                 },
@@ -7080,6 +7291,7 @@ mod tests {
         let port = 30000 + (std::process::id() % 10000) as u16;
         let opts = BuildOptions {
             node_subscriptions: std::collections::HashMap::new(),
+            chain_scope: Default::default(),
             mixed_port: port,
             api_port: port + 1,
             ..base_build_options()

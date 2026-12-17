@@ -1384,8 +1384,8 @@ const en = {
   "chain.diagHint":
     "Solo = this hop's standalone latency; Chained = latency through the chain prefix ending at this hop — the last row is the whole chain. Solo ✓ but Chained ✗ pinpoints the hop whose relay is refused (typically an entry-optimised node rejecting foreign sources). The real-exit probes (ip.sb latency + geo/IP facts) go through the app's built-in loopback diagnostics inbound — no rule needed.",
   "chain.hopsCount": "{n} hops",
-  "chain.currentRelay": "Relay {name}",
-  "chain.currentExit": "Exit {name}",
+  "chain.lastMeasured": "last measured",
+  "chain.untested": "Not tested",
   "chain.poolRoleRelay": "Hop {n} relay",
   "chain.poolRoleExit": "Hop {n} exit",
   "chain.poolIdle": "Not in the chain in use",
@@ -2728,8 +2728,8 @@ const zh: Record<MessageKey, string> = {
   "chain.diagHint":
     "「单跳」= 该跳单独出网延迟；「代理链至此」= 经完整代理链前缀到该跳出网的延迟，末行即整链。单跳 ✓ 但代理链 ✗ 即可定位断在被中转进入的那一跳（通常是入口优化节点拒绝境外来源）。真实探测（ip.sb 延迟 + 出口归属地/IP 质量信息）走应用内置的回环诊断入口，无需配置任何规则。",
   "chain.hopsCount": "{n} 跳",
-  "chain.currentRelay": "前置 {name}",
-  "chain.currentExit": "落地 {name}",
+  "chain.lastMeasured": "上次实测",
+  "chain.untested": "未测",
   "chain.poolRoleRelay": "第 {n} 跳前置",
   "chain.poolRoleExit": "第 {n} 跳落地",
   "chain.poolIdle": "未在使用中的链路",

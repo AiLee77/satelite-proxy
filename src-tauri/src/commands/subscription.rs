@@ -838,7 +838,7 @@ fn persist_import_replacing(
     let (view, node_set_changed) = state
         .with_store_mut(|store| {
             let mut outcome = outcome;
-            let node_ids_before = store.enabled_node_ids_sorted();
+            let node_ids_before = store.config_node_ids_sorted();
             if let Some(remove_id) = remove_id.filter(|remove_id| *remove_id != sub_id) {
                 store
                     .subscriptions
@@ -855,7 +855,7 @@ fn persist_import_replacing(
             store.upsert_subscription(outcome.subscription, outcome.nodes)?;
             store.ensure_subscription_enable_policy();
             store.ensure_current_node_valid();
-            let node_ids_after = store.enabled_node_ids_sorted();
+            let node_ids_after = store.config_node_ids_sorted();
             let view = store
                 .get_subscription(&sub_id)
                 .map(|s| s.to_view())

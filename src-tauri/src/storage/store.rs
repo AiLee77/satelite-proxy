@@ -1067,11 +1067,11 @@ impl AppStore {
             .collect()
     }
 
-    /// Sorted ids of the nodes the generated config would include (same filter
-    /// as [`Self::enabled_nodes`]). Subscription imports compare this before
-    /// and after to decide whether the running core needs a rebuild — node ids
-    /// are content hashes, so a renamed or rotated node silently changes the
-    /// id set the running core was built from.
+    /// Sorted ids of the enabled subscriptions' nodes (same filter as
+    /// [`Self::enabled_nodes`]). Production code compares
+    /// [`Self::config_node_ids_sorted`], which adds the chain scope; this
+    /// narrower set stays as the test oracle for the enable policy itself.
+    #[cfg(test)]
     pub fn enabled_node_ids_sorted(&self) -> Vec<String> {
         let enabled: std::collections::HashSet<_> = self
             .subscriptions
@@ -2565,13 +2565,14 @@ impl AppStore {
             .map(|n| n.id);
     }
 
-    /// Resolve first, then replace the active source set as one operation.
-    pub fn prepare_chain_sources(&mut self, id: &str) -> AppResult<(Vec<String>, Vec<String>)> {
-        if self.settings.core_type != "singbox" || self.settings.runtime_source().is_custom() {
-            return Err(AppError::Config("代理链仅适用于 sing-box 生成配置".into()));
-        }
-        let chain = self.chains.iter().find(|c| c.id == id && c.enabled)
-            .ok_or_else(|| AppError::NotFound(id.into()))?;
+    /// Subscriptions an enabled chain needs for its hops: every owner of a
+    /// fixed hop or an explicit-pool member, the source of a subscription
+    /// pool, and for a keyword pool the matching nodes inside the user's own
+    /// (pre-chain) source set — or, when that set has no match at all, the
+    /// first subscription that has one. Pure: the caller decides whether to
+    /// apply it to `subscriptions` (chain switch) or only to resolve chain
+    /// outbounds ahead of time (config generation).
+    pub(crate) fn chain_required_sources(&self, chain: &crate::domain::ProxyChain) -> AppResult<std::collections::HashSet<String>> {
         let mut required = std::collections::HashSet::new();
         let owner = |id: &str| self.nodes.iter().find(|n| n.node.id == id)
             .map(|n| n.subscription_id.clone());
@@ -2610,6 +2611,77 @@ impl AppStore {
             }
             required.extend(active.into_iter().map(|n| n.subscription_id.clone()));
         }
+        Ok(required)
+    }
+
+    /// Nodes that belong to no enabled subscription but that some enabled
+    /// chain needs for one of its hops, with their subscription owners. The
+    /// sing-box generator emits them (and only them — never as main-selector
+    /// or rule-pool members) so every enabled chain is already routable when
+    /// the config starts; switching chains then only moves the selector.
+    /// Empty outside the sing-box generated-config mode.
+    pub(crate) fn chain_scope(&self) -> crate::config::ChainScope {
+        let mut scope = crate::config::ChainScope::default();
+        if !self.chain_sources_allowed() {
+            return scope;
+        }
+        let enabled: std::collections::HashSet<&str> = self
+            .subscriptions
+            .iter()
+            .filter(|s| s.enabled && s.source.contributes_nodes())
+            .map(|s| s.id.as_str())
+            .collect();
+        let mut sources = std::collections::HashSet::new();
+        for chain in self.chains.iter().filter(|c| c.enabled) {
+            if let Ok(required) = self.chain_required_sources(chain) {
+                sources.extend(required);
+            }
+        }
+        for stored in &self.nodes {
+            if enabled.contains(stored.subscription_id.as_str())
+                || !sources.contains(&stored.subscription_id)
+                || !crate::config::native_chain_node(&stored.node)
+            {
+                continue;
+            }
+            scope.owners.insert(stored.node.id.clone(), stored.subscription_id.clone());
+            scope.nodes.push(stored.node.clone());
+        }
+        scope
+    }
+
+    /// Chains route only through the sing-box main core on a generated config.
+    pub(crate) fn chain_sources_allowed(&self) -> bool {
+        self.settings.core_type == "singbox" && !self.settings.runtime_source().is_custom()
+    }
+
+    /// Every node the generated sing-box config carries: the enabled
+    /// subscriptions' nodes plus the chain scope. Rebuild decisions compare
+    /// this set, so retiring a node some chain still dials regenerates too.
+    pub(crate) fn config_nodes(&self) -> Vec<ProxyNode> {
+        let mut nodes = self.enabled_nodes();
+        let scope = self.chain_scope();
+        let present: std::collections::HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
+        nodes.extend(scope.nodes.into_iter().filter(|extra| !present.contains(&extra.id)));
+        nodes
+    }
+
+    /// Sorted ids of [`Self::config_nodes`] — the comparison twin of
+    /// [`Self::enabled_node_ids_sorted`].
+    pub(crate) fn config_node_ids_sorted(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.config_nodes().into_iter().map(|n| n.id).collect();
+        ids.sort();
+        ids
+    }
+
+    /// Resolve first, then replace the active source set as one operation.
+    pub fn prepare_chain_sources(&mut self, id: &str) -> AppResult<(Vec<String>, Vec<String>)> {
+        if self.settings.core_type != "singbox" || self.settings.runtime_source().is_custom() {
+            return Err(AppError::Config("代理链仅适用于 sing-box 生成配置".into()));
+        }
+        let chain = self.chains.iter().find(|c| c.id == id && c.enabled)
+            .ok_or_else(|| AppError::NotFound(id.into()))?;
+        let required = self.chain_required_sources(chain)?;
         let mut subscriptions = self.subscriptions.clone();
         let mut names = Vec::new();
         let mut disabled = Vec::new();
@@ -6443,10 +6515,13 @@ mod tests {
         let opts = crate::runtime::build_options(&s, "mock".into());
         let built = crate::config::build_singbox_config(&s.enabled_nodes(), &opts).unwrap();
         let outbounds = built.value["outbounds"].as_array().unwrap();
-        let entry = outbounds.iter().find(|o| o["tag"] == pool.outbound_tag()).unwrap();
+        // The entry pool is the chain's own selector over clones of both
+        // matching members; the exit clone dials through it.
+        let hop0 = crate::config::chain_hop_outbound_tag(&chain, 0);
+        let entry = outbounds.iter().find(|o| o["tag"] == hop0).unwrap();
         assert_eq!(entry["outbounds"].as_array().unwrap().len(), 2);
         let exit = crate::config::chain_hop_outbound_tag(&chain, 1);
-        assert_eq!(outbounds.iter().find(|o| o["tag"] == exit).unwrap()["detour"], pool.outbound_tag());
+        assert_eq!(outbounds.iter().find(|o| o["tag"] == exit).unwrap()["detour"], hop0);
         assert_eq!(outbounds.iter().find(|o| o["tag"] == "proxy").unwrap()["default"], exit);
         s.restore_chain_sources(None);
         assert_eq!(s.enabled_node_ids_sorted(), ["a", "b"]);
@@ -6492,6 +6567,69 @@ mod tests {
             assert_eq!(s.prepare_chain_sources(&chain.id).unwrap().0.len(), 1);
             assert!(s.settings.mix_mode && s.subscriptions[1].enabled && !s.subscriptions[2].enabled);
         }
+    }
+
+    #[test]
+    fn chain_scope_covers_disabled_chain_sources_without_enabling_them() {
+        // The config is generated with every enabled chain resolvable, even
+        // when the user's enabled subscriptions alone cannot resolve it. The
+        // scope names those extra nodes; it never flips an enabled flag.
+        let mut s = AppStore::default();
+        for (id, active) in [("a", true), ("b", false), ("c", false)] {
+            let mut sub = sample_url_sub(id);
+            sub.id = id.into();
+            sub.enabled = active;
+            s.subscriptions.push(sub);
+            let mut n = mk_stored_node(id, id);
+            n.subscription_id = id.into();
+            s.nodes.push(n);
+        }
+        for mode in [
+            PoolMode::Subscription { subscription_id: "b".into() },
+            PoolMode::Explicit { node_ids: vec!["b".into()] },
+            PoolMode::Keyword { include: vec!["b".into()], exclude: vec![] },
+        ] {
+            let pool = crate::domain::NodePool::new("pool", mode);
+            s.pools.push(pool.clone());
+            s.create_chain(
+                "test",
+                vec![
+                    ChainHop::Node { node_id: "a".into() },
+                    ChainHop::Pool { pool_id: pool.id.clone() },
+                    ChainHop::Node { node_id: "c".into() },
+                ],
+            ).unwrap();
+            let scope = s.chain_scope();
+            let mut ids: Vec<&str> = scope.nodes.iter().map(|n| n.id.as_str()).collect();
+            ids.sort_unstable();
+            // A keyword pool with no match in the user's own sources takes
+            // the first subscription that has one ("b"), same as a switch.
+            assert_eq!(ids, ["b", "c"]);
+            assert_eq!(scope.owners.get("b"), Some(&"b".to_string()));
+            assert_eq!(scope.owners.get("c"), Some(&"c".to_string()));
+            assert!(s.subscriptions.iter().all(|sub| sub.enabled == (sub.id == "a")), "the scope enables nothing");
+            assert_eq!(s.enabled_node_ids_sorted(), ["a"]);
+            assert_eq!(s.config_node_ids_sorted(), ["a", "b", "c"]);
+            // A keyword pool that does match the user's own sources stays
+            // inside them: nothing extra is pulled in for it.
+            if let PoolMode::Keyword { .. } = s.pools[0].mode {
+                s.pools[0].mode = PoolMode::Keyword { include: vec!["a".into()], exclude: vec![] };
+                assert_eq!(s.chain_scope().nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["c"]);
+            }
+            s.chains.clear();
+            s.pools.clear();
+        }
+        let pool = crate::domain::NodePool::new("pool", PoolMode::Subscription { subscription_id: "b".into() });
+        s.pools.push(pool.clone());
+        let chain = s.create_chain("test", vec![ChainHop::Pool { pool_id: pool.id.clone() }, ChainHop::Node { node_id: "c".into() }]).unwrap();
+        assert!(!s.chain_scope().nodes.is_empty());
+        s.set_chain_enabled(&chain.id, false).unwrap();
+        assert!(s.chain_scope().nodes.is_empty(), "disabled chains need nothing");
+        s.set_chain_enabled(&chain.id, true).unwrap();
+        s.settings.core_type = "mihomo".into();
+        assert!(s.chain_scope().nodes.is_empty(), "chains exist only in sing-box generated configs");
+        s.settings.core_type = "singbox".into();
+        assert!(!s.chain_scope().nodes.is_empty());
     }
 
     #[test]

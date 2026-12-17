@@ -10,8 +10,9 @@ mod server_dns;
 mod write;
 mod xray;
 
-pub(crate) use builder::{chain_entry_tags, native_chain_node};
+pub(crate) use builder::{chain_entry_tags, chain_shape, chain_switch_reason, native_chain_node};
 pub(crate) use builder::chain_resolves;
+pub use builder::ChainScope;
 pub(crate) use builder::CHAIN_SELECTION_PREFIX;
 pub use builder::{
     build_singbox_config, chain_hop_outbound_tag, generate_api_secret, outbound_tag,

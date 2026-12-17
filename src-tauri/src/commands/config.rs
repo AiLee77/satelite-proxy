@@ -566,7 +566,7 @@ pub fn node_chain_refs(state: State<'_, AppState>) -> Result<std::collections::B
 pub fn delete_node(app: AppHandle, state: State<'_, AppState>, id: String, confirmed_chains: Option<Vec<String>>) -> Result<(), String> {
     let (name, enabled, no_enabled_nodes) = state
         .with_store_mut(|store| {
-            let enabled = store.enabled_nodes().iter().any(|n| n.id == id);
+            let enabled = store.config_nodes().iter().any(|n| n.id == id);
             store.confirm_chain_deletion(&[id.clone()].into(), confirmed_chains.as_deref().unwrap_or_default())?;
             let node = if confirmed_chains.is_some() { store.delete_confirmed_node(&id)? }
                 else { store.delete_node_permanently(&id)? };
@@ -821,7 +821,7 @@ pub fn delete_nodes(
                 if confirmed_chains.is_some() { store.validate_probe_result(id, reason)?; }
                 else { store.validate_probe_deletion(id, reason)?; }
             }
-            let enabled = store.enabled_nodes().iter().any(|n| ids.contains(&n.id));
+            let enabled = store.config_nodes().iter().any(|n| ids.contains(&n.id));
             let mut deleted = 0;
             for id in &ids {
                 store.delete_confirmed_node(id)?;
@@ -937,9 +937,9 @@ pub fn update_node(
                     "该节点为未建模类型（原文透传），暂不支持编辑".into(),
                 ));
             }
-            let ids_before = store.enabled_node_ids_sorted();
+            let ids_before = store.config_node_ids_sorted();
             let node = store.update_node_from_draft(&id, &draft)?;
-            Ok((node, ids_before != store.enabled_node_ids_sorted()))
+            Ok((node, ids_before != store.config_node_ids_sorted()))
         })
         .map_err(|e| e.to_string())?;
     if node_set_changed {
@@ -1292,7 +1292,7 @@ pub async fn generate_singbox_config(
 ) -> Result<GenerateConfigResult, String> {
     let app_data_dir = state.app_data_dir.clone();
 
-    let (nodes, settings, rules, remote_rule_sets, dns, pools, chains, node_subscriptions) = state
+    let (nodes, settings, rules, remote_rule_sets, dns, pools, chains, node_subscriptions, chain_scope) = state
         .with_store(|store| {
             Ok((
                 store.enabled_nodes(),
@@ -1303,6 +1303,7 @@ pub async fn generate_singbox_config(
                 store.config_pools(),
                 store.chains.clone(),
                 store.enabled_node_subscriptions(),
+                store.chain_scope(),
             ))
         })
         .map_err(|e| e.to_string())?;
@@ -1331,6 +1332,7 @@ pub async fn generate_singbox_config(
             rules,
             rule_sets: remote_rule_sets,
             node_subscriptions,
+            chain_scope,
             pools,
             chains,
             tun_enabled: settings.tun_enabled,
@@ -1430,7 +1432,7 @@ pub fn get_active_config_path(state: State<'_, AppState>) -> Result<Option<Strin
 pub async fn preview_singbox_config(
     state: State<'_, AppState>,
 ) -> Result<GenerateConfigResult, String> {
-    let (nodes, settings, rules, remote_rule_sets, dns, pools, chains, node_subscriptions) = state
+    let (nodes, settings, rules, remote_rule_sets, dns, pools, chains, node_subscriptions, chain_scope) = state
         .with_store(|store| {
             Ok((
                 store.enabled_nodes(),
@@ -1441,6 +1443,7 @@ pub async fn preview_singbox_config(
                 store.config_pools(),
                 store.chains.clone(),
                 store.enabled_node_subscriptions(),
+                store.chain_scope(),
             ))
         })
         .map_err(|e| e.to_string())?;
@@ -1470,6 +1473,7 @@ pub async fn preview_singbox_config(
             rules,
             rule_sets: remote_rule_sets,
             node_subscriptions,
+            chain_scope,
             pools,
             chains,
             tun_enabled: settings.tun_enabled,

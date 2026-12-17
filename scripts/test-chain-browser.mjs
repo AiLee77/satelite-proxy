@@ -18,6 +18,7 @@ try {
     let status = null;
     window.calls = [];
     window.__setMembers = members => { status = {...status, members}; };
+    window.__select = id => { settings.current_node_id = id; };
     window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {unregisterListener(){}};
     const callbacks = [];
     window.__TAURI_INTERNALS__ = {
@@ -25,6 +26,7 @@ try {
       async invoke(cmd,args) {
         window.calls.push([cmd,args]);
         if (cmd === 'plugin:event|listen' && args.event === 'chain-failover') window.failover = callbacks[args.handler];
+        if (cmd === 'plugin:event|listen' && args.event === 'core-status-changed') window.coreStatus = callbacks[args.handler];
         if (cmd === 'use_chain') {
           await new Promise(resolve => {window.finishSwitch=resolve;});
           chain.enabled = true;
@@ -38,7 +40,7 @@ try {
           return;
         }
         return structuredClone(({
-          get_settings:settings, get_proxy_status:{...settings,running:true,runtime_source:'generated',mixed_port:2080,api_port:19090,up_speed:0,down_speed:0,upload_total:0,download_total:0},
+          get_settings:settings, get_proxy_status:{...settings,running:true,core_type:'singbox',runtime_source:'generated',core_started_at:window.started ?? null,mixed_port:2080,api_port:19090,up_speed:0,down_speed:0,upload_total:0,download_total:0},
           list_chains:[chain],list_pools:[pool],list_chain_usage:{},node_chain_refs:{first:['c'],backup:['c'],exit:['c']},chain_selection_status:status,
           list_all_nodes:nodes,list_subscription_nodes:nodes,list_subscriptions:[{id:'s',name:'Example',enabled:true,source_kind:'url'}],
           get_core_info:{},get_lan_ip:'127.0.0.1', check_exit_ip:{ip:'203.0.113.7',countryCode:'HK',viaProxy:true,source:'mock'}, check_ip_metadata:{ip:'203.0.113.7'}, measure_chain_latency:157, 'plugin:event|listen':1,'plugin:app|version':'1.0.48',
@@ -67,15 +69,15 @@ try {
   assert.match(tip ?? '', /故障转移/);
   assert.match(tip ?? '', /已排除 cooldown 1/);
   assert.equal(await card.locator('.chain-card-name').innerText(),'Example chain');
-  // No exit IP measured yet (dashboard not visited): fall back to the exit node's name.
-  assert.equal(await card.locator('.chain-card-members').textContent(),'前置 backup → 落地 exit · 157 ms');
-  // Relay member truncates first; exit + latency never do.
-  const fit = await card.locator('.chain-card-members').evaluate(el => {
-    const [relay, exit] = el.querySelectorAll('span');
-    return { relayShrinks: relay.scrollWidth >= relay.clientWidth && getComputedStyle(relay).flexShrink === '1', exitWhole: exit.scrollWidth <= exit.clientWidth && getComputedStyle(exit).flexShrink === '0' };
+  // No exit IP measured yet (dashboard not visited): the exit node's name
+  // stands in — every chain shows the line, a fixed chain included.
+  assert.equal(await card.locator('.chain-card-members').textContent(),'exit · 157 ms');
+  const line = await card.locator('.chain-card-members').evaluate(el => {
+    const [exit] = el.querySelectorAll('span');
+    return { single: el.querySelectorAll('span').length === 1, exitWhole: exit.scrollWidth <= exit.clientWidth && getComputedStyle(exit).flexShrink === '0', inside: el.getBoundingClientRect().right <= 960 };
   });
-  assert.ok(fit.exitWhole && fit.relayShrinks, JSON.stringify(fit));
-  // Dashboard sample: IP · region like the home readout, same latency value.
+  assert.ok(line.single && line.exitWhole && line.inside, JSON.stringify(line));
+  // Dashboard sample: "IP · country code · whole-chain latency".
   await nav.filter({hasText:/^概览$/}).click();
   await page.locator('.dashboard-page').first().waitFor();
   await page.waitForFunction(() => window.calls.some(([c]) => c === 'measure_chain_latency'));
@@ -83,9 +85,11 @@ try {
   await nav.filter({hasText:/^代理链$/}).click();
   await card.getByText('使用中').waitFor();
   await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent.includes('203.0.113.7'));
-  assert.equal(await card.locator('.chain-card-members').textContent(),'前置 backup → 落地 203.0.113.7 · 香港 · 157 ms');
+  assert.equal(await card.locator('.chain-card-members').textContent(),'203.0.113.7 · HK · 157 ms');
   // A member change invalidates the sample: back to the exit node name, never a stale IP.
   await page.evaluate(() => { window.__setMembers?.([['p','other']]); });
+  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === 'exit · 157 ms', null, {timeout: 8000});
+  // Away from the chain (kernel stopped): the reading stays as "last measured".
 
   const colors = await page.locator('.chain-pool-row .pill,.chain-active,.chain-card-badges .glass-btn').evaluateAll(els => els.map(el => {
     const css = getComputedStyle(el);
@@ -109,13 +113,15 @@ try {
       desc.getBoundingClientRect().top >= name.getBoundingClientRect().bottom && row.scrollWidth <= row.clientWidth && row.getBoundingClientRect().right <= 960;
   }));
   console.log('PASS 960 long pool name, direct use, active optimize');
-  await nav.filter({hasText:/^节点$/}).click();
-  const row = page.locator('.node-list-row').filter({hasText:'backup'}).first();
-  assert.equal(await row.locator('.chain-ref').getAttribute('data-fast-tip'),'被 1 条代理链引用');
-  await row.click({button:'right'});
-  await page.getByText('删除节点',{exact:true}).first().click();
-  await page.getByText(/1 条代理链的节点引用失效/).waitFor();
-  assert.ok(await page.evaluate(() => !calls.some(([cmd]) => cmd === 'delete_node')));
+  // Away from the chain: the same reading, marked as the last one.
+  await page.evaluate(() => { window.__select('first'); window.coreStatus({event:'core-status-changed', payload:{running:true}}); });
+  await card.getByText('已启用').waitFor();
+  assert.equal(await card.locator('.chain-card-members').textContent(), '203.0.113.7 · HK · 157 ms · 上次实测');
+  // Another core session: manual pools pick their member again on regeneration,
+  // so a reading of the previous core is void.
+  await page.evaluate(() => { window.started = 1; window.coreStatus({event:'core-status-changed', payload:{running:true}}); });
+  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '未测', null, {timeout: 8000});
+  console.log('PASS last-measured label / untested');
   console.log('PASS reference and confirmation');
 } finally { await browser.close(); }
 

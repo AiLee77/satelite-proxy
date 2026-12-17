@@ -230,6 +230,7 @@ mod tests {
             value: active_before.clone(),
             outbound_tags: Vec::new(),
             selected_tag: "direct".into(),
+            chain_entries: Default::default(),
         };
         write_active_config(&dir, &built).unwrap();
         let user =
