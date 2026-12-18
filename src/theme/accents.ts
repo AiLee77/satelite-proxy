@@ -26,10 +26,6 @@ export const ACCENTS: AccentPreset[] = [
 
 export const DEFAULT_ACCENT = "green";
 
-export function defaultAccent(): string {
-  return DEFAULT_ACCENT;
-}
-
 /** True when `id` is a custom accent stored as a `#rrggbb` hex string. */
 export function isCustomHexAccent(id: string | null | undefined): boolean {
   return !!id && /^#[0-9a-f]{6}$/i.test(id.trim());

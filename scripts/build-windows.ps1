@@ -1,4 +1,5 @@
-# Build the frontend + Tauri app and package it as a Windows installer.
+﻿# Build the frontend + Tauri app and package it as a Windows installer.
+# Keep the UTF-8 BOM so Windows PowerShell 5.1 reads the Chinese README text correctly.
 # Usage:
 #   pwsh scripts/build-windows.ps1                 # NSIS (.exe) setup, all three cores (default)
 #   pwsh scripts/build-windows.ps1 -Bundle msi     # MSI installer

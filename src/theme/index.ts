@@ -11,7 +11,6 @@ export {
 export {
   ACCENTS,
   DEFAULT_ACCENT,
-  defaultAccent,
   resolveAccent,
   isValidAccent,
   applyAccentToDom,

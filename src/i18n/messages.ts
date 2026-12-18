@@ -73,8 +73,6 @@ const en = {
   "dashboard.pickConfig": "Choose config",
   "dashboard.pickConfigDefault": "System default",
   "dashboard.pickCore": "Switch core",
-  "dashboard.customProfileNeedsSingbox":
-    "Custom configs are sing-box only — switch the core back to sing-box to use them",
   "dashboard.errorTitle": "Connection error",
   "dashboard.idle": "Idle",
   "dashboard.nodeCount": "Nodes",
@@ -397,7 +395,7 @@ const en = {
 
   // config / profiles
   "config.title": "Profiles",
-  "config.desc": "Remote subscriptions · local · sing-box",
+  "config.desc": "Subscriptions · Local · Custom (sing-box / mihomo / Xray)",
   "config.mix": "Mix",
   "config.skippedTitle": "{n} nodes were not imported",
   "config.skippedHint":
@@ -411,7 +409,7 @@ const en = {
   "config.add": "Add profile",
   "config.empty": "No profiles yet",
   "config.emptyHint":
-    "Add a subscription, a manual node, parsed links, or a complete sing-box config",
+    "Add a subscription, enter a node, paste links, or import a complete sing-box, mihomo, or Xray config",
   "config.nodes": "{n} nodes",
   "config.autoUpdateBadge": "auto {n}h",
   "config.autoUpdateHint": "Auto-update every {n} h",
@@ -501,8 +499,6 @@ const en = {
   "nodes.sortLatency": "Latency",
   "nodes.testRealLatency": "Real latency",
   "nodes.testRealLatencyHint": "Probe through the core's proxy path — accurate but slower",
-  "nodes.realLatencyXrayUnsupported":
-    "Xray has no delay API, so real-latency tests are unavailable — use the TCP ping test or switch core",
   "nodes.pingTest": "Ping test",
   "nodes.pingTestHint": "Fast direct TCP check, 30 concurrent",
   "nodes.groupTestRealHint": "Test real latency — this group only",
@@ -556,7 +552,7 @@ const en = {
   "nodes.fTransportType": "Type",
   "nodes.testing": "Testing…",
   "nodes.empty": "No nodes. Import a profile first.",
-  "nodes.customReadOnly": "Custom mode · nodes below are extracted read-only from the sing-box config",
+  "nodes.customReadOnly": "Custom config · Extracted nodes are read-only",
   "nodes.customEmpty": "No extractable nodes in this config",
   "nodes.current": "Current",
   "nodes.rename": "Rename",
@@ -612,7 +608,6 @@ const en = {
   "settings.motionReduced": "Reduced",
   "nodes.chainProto": "Chain",
   "dashboard.chainSub": "Proxy chain",
-  "nodes.chainSelectedHint": "The current selection is a proxy chain; its rows sit at the top of the list.",
   "traffic.tabLive": "Active",
   "mihomoGroups.title": "Custom policy groups (mihomo)",
   "mihomoGroups.desc": "Append your own policy groups to the generated mihomo config. The app's groups and all routing rules stay unchanged.",
@@ -1332,7 +1327,7 @@ const en = {
   "chain.strategy": "Member selection",
   "chain.manualPick": "Manual",
   "chain.fastest": "Auto · lowest chain latency",
-  "chain.monitor": "Check every 5 minutes (off = manual optimization only)",
+  "chain.monitor": "Check the chain every 5 minutes (urgent failure checks and checks after switching chains stay on)",
   "chain.exitAuto": "Allow automatic exit selection. Your public IP may change.",
   "chain.cooldown": "Cooldown (minutes, 1–1440)",
   "chain.optimizing": "Testing chain…",
@@ -1352,7 +1347,6 @@ const en = {
   "chain.turnOff": "Disable",
   "chain.clone": "Duplicate chain",
   "chain.fullSub": "Entire subscription",
-  "chain.missing": "Unavailable",
   "chain.needsMix": "Enable the subscriptions for these hops first. Multiple subscriptions require Mix mode.",
   "dashboard.ipFailed": "Lookup failed. Click to retry",
   "dashboard.exitIpProbing": "Measuring…",
@@ -1404,7 +1398,7 @@ const en = {
   "chain.switching": "Switching…",
   "chain.switched": "Chain check failed. Switched to a verified member.",
   "chain.usedByChains": "Used by {n} chains",
-  "chain.confirmDeleteChain": "Delete chain “{name}”? Rules routed through it fall back to PROXY.",
+  "chain.confirmDeleteChain": "Delete chain “{name}”? You can’t delete a chain referenced by a valid rule set.",
 } as const;
 
 export type MessageKey = keyof typeof en;
@@ -1478,8 +1472,6 @@ const zh: Record<MessageKey, string> = {
   "dashboard.pickConfig": "指定配置",
   "dashboard.pickConfigDefault": "系统默认",
   "dashboard.pickCore": "切换内核",
-  "dashboard.customProfileNeedsSingbox":
-    "自写配置仅支持 sing-box 内核，请先在设置中切回 sing-box",
   "dashboard.errorTitle": "连接异常",
   "dashboard.idle": "空闲",
   "dashboard.nodeCount": "节点数",
@@ -1789,7 +1781,7 @@ const zh: Record<MessageKey, string> = {
   "settings.invalidApi": "api 端口无效",
 
   "config.title": "订阅",
-  "config.desc": "远程订阅 · 本地 · sing-box",
+  "config.desc": "远程订阅 · 本地 · 自定义配置（sing-box / mihomo / Xray）",
   "config.mix": "Mix",
   "config.skippedTitle": "{n} 个节点未能导入",
   "config.skippedHint":
@@ -1803,7 +1795,7 @@ const zh: Record<MessageKey, string> = {
   "config.add": "添加配置",
   "config.empty": "还没有配置",
   "config.emptyHint":
-    "添加订阅、手动填写、链接解析，或导入完整 sing-box 配置",
+    "添加订阅、手动填写节点、粘贴链接，或导入完整的 sing-box、mihomo 或 Xray 配置",
   "config.nodes": "{n} 节点",
   "config.autoUpdateBadge": "自动 {n} 小时",
   "config.autoUpdateHint": "每 {n} 小时自动更新一次",
@@ -1891,8 +1883,6 @@ const zh: Record<MessageKey, string> = {
   "nodes.sortLatency": "延迟",
   "nodes.testRealLatency": "测真实延迟",
   "nodes.testRealLatencyHint": "经内核真实代理链路探测——准确但较慢",
-  "nodes.realLatencyXrayUnsupported":
-    "Xray 内核无延迟测试接口，无法测真实延迟——可使用 Ping 测试或切换内核",
   "nodes.pingTest": "Ping 测试",
   "nodes.pingTestHint": "TCP 直连快速探测，并发 30",
   "nodes.groupTestRealHint": "测真实延迟——仅该分组",
@@ -1945,7 +1935,7 @@ const zh: Record<MessageKey, string> = {
   "nodes.fTransportType": "类型",
   "nodes.testing": "测试中…",
   "nodes.empty": "暂无节点，请先导入配置",
-  "nodes.customReadOnly": "自配置模式 · 以下节点从该 sing-box 配置只读提取",
+  "nodes.customReadOnly": "自定义配置 · 从当前配置提取的节点仅供查看",
   "nodes.customEmpty": "该配置中没有可提取的节点",
   "nodes.current": "当前",
   "nodes.rename": "编辑节点名",
@@ -1998,7 +1988,6 @@ const zh: Record<MessageKey, string> = {
   "settings.motionReduced": "减少",
   "nodes.chainProto": "代理链",
   "dashboard.chainSub": "代理链",
-  "nodes.chainSelectedHint": "当前选择的是代理链，位于列表顶部。",
   "traffic.tabLive": "连接中",
   "mihomoGroups.title": "自定义策略组（mihomo）",
   "mihomoGroups.desc": "在生成的 mihomo 配置末尾追加自己的策略组；应用自身的策略组和全部路由规则保持不变。",
@@ -2685,7 +2674,7 @@ const zh: Record<MessageKey, string> = {
   "chain.strategy": "成员选择模式",
   "chain.manualPick": "手动",
   "chain.fastest": "自动最低延迟",
-  "chain.monitor": "每 5 分钟检测整链（关闭后仅手动选优）",
+  "chain.monitor": "每 5 分钟巡检整链（关闭后仍会检测紧急故障并在切链后复验）",
   "chain.exitAuto": "允许自动切换落地跳（出口 IP 会变）",
   "chain.cooldown": "失败冷却（分钟，1–1440）",
   "chain.optimizing": "整链测速中…",
@@ -2705,7 +2694,6 @@ const zh: Record<MessageKey, string> = {
   "chain.turnOff": "停用",
   "chain.clone": "复制链",
   "chain.fullSub": "整个订阅",
-  "chain.missing": "已失效",
   "chain.needsMix": "请先启用跳点所属订阅。跨订阅链需要开启 Mix 模式。",
   "dashboard.ipFailed": "查询失败，点击重试",
   "dashboard.exitIpProbing": "测量中…",
@@ -2756,7 +2744,7 @@ const zh: Record<MessageKey, string> = {
   "chain.switching": "切换中…",
   "chain.switched": "整链验证失败，已自动切换到验证通过的成员",
   "chain.usedByChains": "被 {n} 条代理链引用",
-  "chain.confirmDeleteChain": "删除代理链「{name}」？引用它的规则会回退到 PROXY。",
+  "chain.confirmDeleteChain": "删除代理链「{name}」？如有有效规则集引用此链，将无法删除。",
 };
 
 export const catalogs: Record<Locale, Record<MessageKey, string>> = {

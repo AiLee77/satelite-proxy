@@ -324,7 +324,7 @@ mod kernel_selection_poll_tests {
             let opts = crate::runtime::build_options(s, String::new());
             let built = crate::config::build_singbox_config(&s.generation_ordinary_nodes(), &opts)?;
             let tag = crate::config::outbound_tag(s.find_node("node-a").unwrap());
-            assert_eq!(built.outbound_tags, [tag.clone()]);
+            assert_eq!(built.outbound_tags.as_slice(), std::slice::from_ref(&tag));
             assert!(built.chain_entries.contains_key(&chain.id));
             Ok(tag)
         }).unwrap();
@@ -342,7 +342,7 @@ mod kernel_selection_poll_tests {
         assert!(!settings.mix_mode);
         assert!(selected_live, "the restored node was selected through the selector");
         assert!(!restart_needed);
-        assert_eq!(*puts.lock().unwrap(), [tag.clone()]);
+        assert_eq!(puts.lock().unwrap().as_slice(), std::slice::from_ref(&tag));
         let after = state.with_store(scope).unwrap();
         assert_eq!(after.0, ["node-a"], "the held source set is restored");
         assert_eq!(after.1, in_use.1, "leaving the chain changes nothing the config is built from");

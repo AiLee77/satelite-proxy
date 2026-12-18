@@ -690,14 +690,10 @@ export function DashboardPage({
   );
   const selectedCustomId =
     proxy?.runtime_source === "singbox" ? (proxy.runtime_profile_id ?? null) : null;
-  // Custom profiles launch whichever kernel their config targets (sing-box /
-  // mihomo / Xray), independent of settings.core_type; grey them out while a
-  // foreign generated core is active to keep the picker readable. The
-  // "generated" option stays live — it generates for the active core. While
-  // a custom profile IS running, core_type truthfully reports its kernel, so
-  // switching between profiles / back to generated keeps working.
-  const foreignCore =
-    proxy?.core_type === "xray" || proxy?.core_type === "mihomo";
+  // All custom kinds use the legacy singbox:<id> runtime source. The profile
+  // determines the core even when the generated configuration uses another.
+  const selectedCustom = customProfiles.find((profile) => profile.id === selectedCustomId);
+  const configCoreName = coreDisplayName(selectedCustom?.custom_kind ?? proxy?.core_type);
 
   async function onPickRuntime(source: string) {
     if (busy) return;
@@ -916,7 +912,7 @@ export function DashboardPage({
     ? null // skeleton
     : customRuntime
       ? t("dashboard.customMode", {
-          name: proxy?.runtime_profile_name || t("config.singbox"),
+          name: proxy?.runtime_profile_name || configCoreName,
         })
       : running
         ? (currentChain?.name ?? currentNode?.name ?? t("dashboard.disconnected"))
@@ -1058,14 +1054,6 @@ export function DashboardPage({
   }, [showPreview, previewMatches, previewCurIdx]);
 
   const enabledSubs = useMemo(() => subs.filter((s) => s.enabled), [subs]);
-
-  const selectedCustom = useMemo(
-    () =>
-      customRuntime
-        ? (subs.find((s) => s.id === proxy?.runtime_profile_id) ?? null)
-        : null,
-    [customRuntime, proxy?.runtime_profile_id, subs],
-  );
 
   const activeSub = enabledSubs[0] ?? subs[0] ?? null;
 
@@ -1351,16 +1339,9 @@ export function DashboardPage({
                               type="button"
                               role="menuitemradio"
                               aria-checked={selected}
-                              aria-disabled={foreignCore || undefined}
-                              className={`${
-                                selected ? "is-selected" : ""
-                              }${foreignCore ? " is-disabled" : ""}`}
-                              disabled={busy || foreignCore}
-                              title={
-                                foreignCore
-                                  ? t("dashboard.customProfileNeedsSingbox")
-                                  : profile.name
-                              }
+                              className={selected ? "is-selected" : ""}
+                              disabled={busy}
+                              title={profile.name}
                               onClick={() =>
                                 void onPickRuntime(`singbox:${profile.id}`)
                               }
@@ -1847,7 +1828,7 @@ export function DashboardPage({
             {customRuntime ? (
               <>
                 <div>
-                  <span className="kv-k">{t("config.singbox")}</span>
+                  <span className="kv-k">{configCoreName}</span>
                   <span className="kv-v">{t("config.customReadonly")}</span>
                 </div>
                 <div>
@@ -1935,10 +1916,7 @@ export function DashboardPage({
                   className="muted"
                   style={{ marginLeft: "0.5rem", fontSize: "0.8rem", fontWeight: 400 }}
                 >
-                  ·{" "}
-                  {proxy?.runtime_source === "singbox"
-                    ? "sing-box"
-                    : coreDisplayName(proxy?.core_type ?? "singbox")}
+                  · {configCoreName}
                 </span>
               </h2>
               <button

@@ -95,3 +95,55 @@ for(const theme of ['day','aerospace']) await check(async (page,nav,call)=>{
   await page.locator('.dash-more-menu').waitFor();
   assert.ok(await page.evaluate(()=>calls.filter(([c])=>c==='get_core_info').every(([,a])=>a.kind==='singbox')));
 },{theme});
+
+// A custom profile chooses its own core. The legacy source prefix is shared
+// by all three kinds, including when switching from one custom profile to another.
+await check(async (page, nav) => {
+  await nav('订阅');
+  await page.evaluate(() => {
+    const bridge = window.__TAURI_INTERNALS__;
+    const invoke = bridge.invoke.bind(bridge);
+    const profiles = ['mihomo', 'singbox', 'xray'].map(kind => ({
+      id: `profile-${kind}`, name: `Custom ${kind}`, source_kind: 'custom', custom_kind: kind,
+    }));
+    let selected;
+    bridge.invoke = async (cmd, args) => {
+      const result = await invoke(cmd, args);
+      if (cmd === 'list_subscriptions') return [...result, ...profiles];
+      if (cmd === 'set_runtime_source') {
+        selected = profiles.find(p => args.source === `singbox:${p.id}`);
+        return bridge.invoke('get_settings');
+      }
+      if (cmd === 'get_settings' && selected) result.runtime_source = `singbox:${selected.id}`;
+      if (cmd === 'get_proxy_status' && selected) return {
+        ...result, runtime_source: 'singbox', runtime_profile_id: selected.id,
+        runtime_profile_name: selected.name, core_type: selected.custom_kind,
+      };
+      if (cmd === 'get_subscription') return {content: '{}'};
+      if (cmd === 'list_custom_config_nodes') return [];
+      return result;
+    };
+  });
+  await nav('概览');
+  const picker = async () => {
+    await page.locator('.dash-more-btn').click();
+    await page.locator('.dash-more-menu').getByText('指定配置', {exact:true}).hover();
+    return page.locator('.dash-more-submenu');
+  };
+  for (const [kind, label] of [['mihomo','mihomo'], ['singbox','sing-box'], ['xray','Xray']]) {
+    const menu = await picker();
+    await menu.getByRole('menuitemradio', {name:`Custom ${kind}`}).click();
+    await page.locator('.kv-k').filter({hasText:label}).waitFor();
+  }
+  await page.locator('.dash-more-btn').click();
+  await page.getByText('查看配置', {exact:true}).click();
+  assert.match(await page.locator('#preview-modal-title').innerText(), /Xray/);
+  await page.locator('.preview-modal .modal-header .icon-btn').click();
+  await nav('节点');
+  await page.getByText(/从当前配置提取的节点仅供查看/).waitFor();
+  await nav('概览');
+  await (await picker()).getByRole('menuitemradio', {name:'系统默认'}).click();
+  await page.locator('.dash-hero-sub').waitFor();
+  assert.deepEqual(await page.evaluate(() => window.calls.filter(([cmd]) => cmd === 'set_runtime_source')
+    .map(([,args]) => args.source)), ['singbox:profile-mihomo','singbox:profile-singbox','singbox:profile-xray','generated']);
+}, {core_type:'xray'});

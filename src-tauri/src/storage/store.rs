@@ -5379,8 +5379,10 @@ mod tests {
 
     #[test]
     fn pool_member_keys_follow_membership_across_views() {
-        let mut store = AppStore::default();
-        store.nodes = vec![stored_node("s", "a"), stored_node("s", "b")];
+        let mut store = AppStore {
+            nodes: vec![stored_node("s", "a"), stored_node("s", "b")],
+            ..AppStore::default()
+        };
         let mode = PoolMode::Subscription { subscription_id: "s".into() };
         let key = store.pool_member_key(&mode);
         store.nodes.reverse();

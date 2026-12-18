@@ -975,8 +975,10 @@ mod tests {
             active.fetch_sub(1, SeqCst);
             Ok(Some(40))
         };
-        let mut h = History::default();
-        h.tag = "3".into();
+        let mut h = History {
+            tag: "3".into(),
+            ..History::default()
+        };
         for (mode, expected) in [("use", 1), ("use", 0), ("manual", 10)] {
             let start = Instant::now();
             let c = preferred(&h, &p, "0").unwrap();
