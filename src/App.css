@@ -2089,21 +2089,21 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.instrument.exit-summary .instrument-head small { font-size: 11px; }
-.exit-refresh {
-  flex-shrink: 0;
-  margin-left: auto;
-  padding: 0 .25rem;
-  border: 0;
-  border-radius: .35rem;
-  background: transparent;
-  color: var(--accent-cyan);
-  font: inherit;
-  font-size: .68rem;
-  white-space: nowrap;
-  cursor: pointer;
+.instrument.exit-summary .instrument-head small { margin-left: auto; font-size: 11px; }
+.icon-btn.exit-refresh {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  background: color-mix(in srgb, currentColor 9%, transparent);
 }
-.exit-refresh:hover, .exit-refresh:focus-visible { background: color-mix(in srgb, currentColor 12%, transparent); }
+.icon-btn.exit-refresh:is(:hover, :focus-visible):enabled {
+  color: var(--primary);
+  background: var(--primary-muted);
+}
+.exit-summary[aria-busy="true"] .exit-refresh svg { animation: lat-spin .9s linear infinite; }
 .exit-refresh:disabled { opacity: .55; cursor: wait; }
 
 /* Collapse-all / expand-all pair next to the group seg — always present,

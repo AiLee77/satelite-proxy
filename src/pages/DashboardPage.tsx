@@ -1894,12 +1894,17 @@ export function DashboardPage({
         >
           <header className="instrument-head">
             <span className="instrument-label">{t("dashboard.exitIp")} {exitIp?.countryCode && countryDisplayName(exitIp.countryCode, locale)}{exitIp && !exitIp.viaProxy && ` · ${t("dashboard.exitIpDirect")}`}</span>
-            <button type="button" className="exit-refresh" disabled={waiting}
-              title={t("common.refresh")} aria-label={`${t("common.refresh")} ${t("dashboard.exitIp")}`}
-              onClick={e => { e.stopPropagation(); void onProbeExitIp(); }}>↻ {t("common.refresh")}</button>
             <small className="mono" title={movedMixedPort ? t("dashboard.portMovedHint", { want: movedMixedPort.want, got: movedMixedPort.got }) : extraListenTooltip}>
               :{mixedPort}{movedMixedPort && ` ${t("dashboard.portMoved")}`}
             </small>
+            <button type="button" className="icon-btn exit-refresh" disabled={waiting}
+              title={t("common.refresh")} aria-label={`${t("common.refresh")} ${t("dashboard.exitIp")}`}
+              onClick={e => { e.stopPropagation(); void onProbeExitIp(); }}>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M20 10a8 8 0 1 0 0 4M20 4v6h-6" />
+              </svg>
+            </button>
           </header>
           <div className="instrument-value readout mono" title={exitIp?.ip}>
             {applyFailed ? t("config.applyFailed") : exitIp?.ip ?? (exitIpProbing ? t("dashboard.exitIpProbing") : lookupFailed ? t("dashboard.ipFailed") : t("common.refresh"))}
