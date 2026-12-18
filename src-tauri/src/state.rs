@@ -177,6 +177,221 @@ mod kernel_selection_poll_tests {
         let _ = std::fs::remove_dir_all(test_dir);
     }
 
+    /// A tiny Clash API: accepts `PUT /proxies/proxy` and answers
+    /// `GET /proxies/proxy` with whatever was selected last.
+    fn fake_selector_api(fault: Option<&'static str>) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let puts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = puts.clone();
+        std::thread::spawn(move || {
+            let mut selected = String::from("chain-old-exit");
+            let requests = match fault {
+                Some("selector_put_failed") => 1,
+                Some(_) => 2,
+                None => 4,
+            };
+            for stream in listener.incoming().take(requests) {
+                let Ok(mut stream) = stream else { continue };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                if reader.read_line(&mut line).is_ok_and(|n| n > 0) {
+                    let request = line.trim_end().to_string();
+                    let mut length = 0usize;
+                    loop {
+                        let mut header = String::new();
+                        if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() { break; }
+                        if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                            length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    let mut body = vec![0u8; length];
+                    let _ = reader.read_exact(&mut body);
+                    if (fault == Some("selector_put_failed") && request.starts_with("PUT"))
+                        || (fault == Some("selector_read_failed") && request.starts_with("GET"))
+                    {
+                        write!(stream, "HTTP/1.1 500 Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").unwrap();
+                        continue;
+                    }
+                    if request.starts_with("PUT") {
+                        let requested = serde_json::from_slice::<serde_json::Value>(&body).unwrap()["name"]
+                            .as_str().unwrap().to_owned();
+                        log.lock().unwrap().push(requested.clone());
+                        if fault != Some("selector_mismatch") { selected = requested; }
+                    }
+                    let json = serde_json::json!({"now": selected}).to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{json}", json.len()).unwrap();
+                }
+            }
+        });
+        (port, puts)
+    }
+
+    #[test]
+    fn selector_rejects_unconfirmed_exits() {
+        for fault in ["selector_put_failed", "selector_read_failed", "selector_mismatch"] {
+            let (port, _) = fake_selector_api(Some(fault));
+            let api = crate::api::ClashApi::new("127.0.0.1", port, "test");
+            assert_eq!(api.select_main_confirmed("node-a"), Err(fault));
+        }
+    }
+
+    #[test]
+    fn startup_corrects_a_cached_chain_and_leaves_a_matching_selector_alone() {
+        let (port, puts) = fake_selector_api(None);
+        let api = crate::api::ClashApi::new("127.0.0.1", port, "test");
+        api.restore_main_on_start("node-a").unwrap();
+        api.restore_main_on_start("node-a").unwrap();
+        assert_eq!(*puts.lock().unwrap(), ["node-a"]);
+    }
+
+    fn seed_subscription(store: &mut crate::storage::AppStore, id: &str, enabled: bool, nodes: &[&str]) {
+        let nodes: Vec<_> = nodes.iter().map(|name| crate::domain::ProxyNode {
+            id: (*name).into(),
+            name: (*name).into(),
+            protocol: crate::domain::Protocol::Trojan,
+            server: format!("{name}.example.com"),
+            port: 443,
+            tls: None,
+            transport: None,
+            udp: None,
+            config: crate::domain::ProtocolConfig::Trojan { password: "x".into() },
+            source: None,
+            raw: None,
+            latency_ms: None,
+            latency_at: None,
+            server_dns: None,
+        }).collect();
+        store.upsert_subscription(
+            crate::domain::Subscription {
+                id: id.into(),
+                name: id.into(),
+                source: crate::domain::SubscriptionSource::Url { url: format!("https://example.com/{id}") },
+                last_update: 1,
+                node_count: nodes.len() as u32,
+                enabled,
+                format: None,
+                skipped_count: 0,
+                via_proxy: false,
+                auto_update: false,
+                auto_update_interval_min: 1440,
+                traffic: None,
+                clash_config: None,
+                user_agent: None,
+            },
+            nodes,
+        ).unwrap();
+    }
+
+    #[test]
+    fn leaving_a_chain_selects_the_restored_node_without_a_rebuild() {
+        let test_dir = std::env::temp_dir().join(format!(
+            "satelite-chain-exit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let state = AppState::load(test_dir.clone(), None).expect("load test state");
+        let (before_set, chain) = state
+            .with_store_mut(|store| {
+                seed_subscription(store, "own", true, &["node-a"]);
+                seed_subscription(store, "src", false, &["node-s1", "node-s2"]);
+                store.settings.current_node_id = Some("node-a".into());
+                store.settings.close_connections_on_switch = false;
+                let chain = store.create_chain(
+                    "c",
+                    vec![
+                        crate::domain::ChainHop::Node { node_id: "node-s1".into() },
+                        crate::domain::ChainHop::Node { node_id: "node-s2".into() },
+                    ],
+                ).unwrap();
+                let before = store.config_node_ids_sorted();
+                store.prepare_chain_sources(&chain.id)?;
+                store.settings.current_node_id = Some(format!("chain:{}", chain.id));
+                Ok((before, chain))
+            })
+            .unwrap();
+        // The chain narrowed the enabled flags to its own source…
+        let scope = |store: &AppStore| Ok((store.enabled_node_ids_sorted(), store.config_node_ids_sorted(), store.has_chain_sources()));
+        let in_use = state.with_store(scope).unwrap();
+        assert_eq!(in_use.0, ["node-s1", "node-s2"], "flags follow the chain");
+        assert_eq!(in_use.1, ["node-a", "node-s1", "node-s2"], "the generated set keeps the user's own node");
+        assert_eq!(before_set, in_use.1, "using the chain did not change what the config is built from");
+        assert!(in_use.2);
+
+        let (port, puts) = fake_selector_api(None);
+        let tag = state.with_store(|s| {
+            let opts = crate::runtime::build_options(s, String::new());
+            let built = crate::config::build_singbox_config(&s.generation_ordinary_nodes(), &opts)?;
+            let tag = crate::config::outbound_tag(s.find_node("node-a").unwrap());
+            assert_eq!(built.outbound_tags, [tag.clone()]);
+            assert!(built.chain_entries.contains_key(&chain.id));
+            Ok(tag)
+        }).unwrap();
+        {
+            let mut runtime = state.lock_runtime();
+            runtime.core.force_state_for_tests(CoreState::Running);
+            let mut api = crate::api::ClashApi::new("127.0.0.1", port, "test");
+            api.node_members = Arc::new([tag.clone()].into_iter().collect());
+            runtime.api = Some(api);
+        }
+        let (settings, restart_needed, selected_live) = state
+            .select_current_node_serialized("node-a", true, true)
+            .expect("leave the chain");
+        assert_eq!(settings.current_node_id.as_deref(), Some("node-a"));
+        assert!(!settings.mix_mode);
+        assert!(selected_live, "the restored node was selected through the selector");
+        assert!(!restart_needed);
+        assert_eq!(*puts.lock().unwrap(), [tag.clone()]);
+        let after = state.with_store(scope).unwrap();
+        assert_eq!(after.0, ["node-a"], "the held source set is restored");
+        assert_eq!(after.1, in_use.1, "leaving the chain changes nothing the config is built from");
+        assert!(!after.2);
+
+        let enter = |store: &mut AppStore| {
+            store.prepare_chain_sources(&chain.id)?;
+            store.settings.before_chain_node = Some("node-a".into());
+            store.settings.current_node_id = Some(format!("chain:{}", chain.id));
+            Ok(())
+        };
+        state.with_store_mut(enter).unwrap();
+        state.edit_sources("mix-mode", |s| s.set_mix_mode(false), || panic!("unexpected rebuild")).unwrap();
+        assert_eq!(state.with_store(scope).unwrap(), after);
+        assert_eq!(*puts.lock().unwrap(), [tag.clone(), tag]);
+        assert!(!test_dir.join("config/active.json").exists());
+
+        // A node the running selector does not list cannot be hot-selected.
+        state.with_store_mut(enter).unwrap();
+        let mut runtime = state.lock_runtime();
+        if let Some(api) = runtime.api.as_mut() {
+            api.node_members = std::sync::Arc::default();
+        }
+        drop(runtime);
+        let (_, restart, selected_live) = state.select_current_node_serialized("node-a", true, true).unwrap();
+        assert!(restart && !selected_live);
+        assert_eq!(puts.lock().unwrap().len(), 2, "no PUT for a node outside the selector");
+        // Both sources remain dependencies of enabled chains. A comparison
+        // of generated outbound ids alone cannot detect the ordinary switch.
+        state.with_store_mut(|s| {
+            s.create_chain("other", vec![
+                crate::domain::ChainHop::Node { node_id: "node-a".into() },
+                crate::domain::ChainHop::Node { node_id: "node-s1".into() },
+            ])?;
+            Ok(())
+        }).unwrap();
+        let before = state.with_store(scope).unwrap().1;
+        let mut restart = false;
+        state.edit_sources("activate", |s| s.activate_subscription("src"), || {
+            assert!(state.is_core_transitioning());
+            restart = true;
+        }).unwrap();
+        assert_eq!(before, state.with_store(scope).unwrap().1);
+        assert!(restart, "ordinary members changed even though all outbounds already existed");
+        assert_eq!(state.with_store(scope).unwrap().0, ["node-s1", "node-s2"]);
+
+        let _ = std::fs::remove_dir_all(test_dir);
+    }
+
     #[test]
     fn xray_manual_select_with_running_core_requests_restart() {
         let test_dir = std::env::temp_dir().join(format!(
@@ -984,10 +1199,11 @@ impl AppState {
         // Confirm local selectors before committing. Remote verification runs after commit.
         let result = (|| -> AppResult<()> {
             let api = if !rebuild_reason.is_empty() {
-                runtime_changed = true;
                 self.pre_authorize_setuid_if_needed(resources)?;
-                self.lock_runtime()
-                    .restart_core(&self.app_data_dir, resources, &mut next)?;
+                let restart = self.lock_runtime().restart_for_chain_switch(&self.app_data_dir, resources, &mut next);
+                // A prebuild failure leaves the original session untouched.
+                runtime_changed = !previous.is_active();
+                restart?;
                 self.lock_runtime()
                     .clash_api_clone()
                     .ok_or_else(|| AppError::Core("链路内核未就绪".into()))?
@@ -1059,6 +1275,59 @@ impl AppState {
             format!("path={path} total_ms={}", total.elapsed().as_millis()),
         );
         Ok((mix, names, disabled))
+    }
+
+    /// Caller holds the transition guard. Never hold a runtime lock across HTTP.
+    fn select_restored_node(&self, settings: &crate::domain::AppSettings, tag: &str, close: bool) -> Result<(), &'static str> {
+        if settings.auto_select.is_kernel() { return Err("kernel_mode"); }
+        let api = self.lock_runtime().clash_api_clone()
+            .filter(|api| api.is_active()).ok_or("api_unavailable")?;
+        if !api.node_members.contains(tag) { return Err("missing_member"); }
+        api.select_main_confirmed(tag)?;
+        if close && settings.close_connections_on_switch { let _ = api.close_all_connections(); }
+        Ok(())
+    }
+
+    /// Compare ordinary sources separately. A chain-only outbound can exist
+    /// without being a member of the ordinary selector or a rule pool.
+    pub(crate) fn edit_sources<T>(
+        &self,
+        reason: &str,
+        edit: impl FnOnce(&mut AppStore) -> AppResult<T>,
+        enqueue: impl FnOnce(),
+    ) -> AppResult<T> {
+        let start = Instant::now();
+        let _guard = self.begin_core_transition()?;
+        let running = {
+            let mut runtime = self.lock_runtime();
+            runtime.core.poll();
+            runtime.core.is_running()
+        };
+        let (value, change, exit, settings, tag) = self.with_store_mut(|store| {
+            let sources = |s: &AppStore| s.generation_sources().into_iter().map(str::to_owned).collect::<std::collections::HashSet<_>>();
+            let in_chain = |s: &AppStore| s.settings.current_node_id.as_deref().is_some_and(|id| id.starts_with(crate::config::CHAIN_SELECTION_PREFIX));
+            let before = sources(store);
+            let nodes = store.config_node_ids_sorted();
+            let was_chain = in_chain(store);
+            let result = edit(store)?;
+            let change = if before != sources(store) { Some("ordinary_sources_changed") }
+                else if nodes != store.config_node_ids_sorted() { Some("outbounds_changed") }
+                else { None };
+            let tag = store.settings.current_node_id.as_deref().and_then(|id| store.find_node(id)).map(crate::config::outbound_tag);
+            Ok((result, change, was_chain && !in_chain(store), store.settings.clone(), tag))
+        })?;
+        if !running || settings.runtime_source().is_custom() { return Ok(value); }
+        let rebuild = if exit && change.is_none() {
+            tag.as_deref().ok_or("no_restored_node").and_then(|t| self.select_restored_node(&settings, t, true)).err()
+        } else { change };
+        if exit || rebuild.is_some() {
+            let path = if rebuild.is_some() { "restart" } else { "selector" };
+            app_log::info(if exit { "chain_exit" } else { "subscription" },
+                format!("reason={reason} path={path} rebuild={} total_ms={}", rebuild.unwrap_or(""), start.elapsed().as_millis()));
+        }
+        // Hand off to the queue before status readers can see the new store.
+        if rebuild.is_some() { enqueue(); }
+        Ok(value)
     }
 
     pub fn toggle_chain(&self, id: &str, enabled: bool) -> AppResult<()> {
@@ -1299,7 +1568,10 @@ impl AppState {
                 std::thread::sleep(Duration::from_millis(2000));
                 runtime.restart_core(&self.app_data_dir, resource_dir, &mut store)?
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                self.cache_status(&runtime.status(&store));
+                return Err(e);
+            }
         };
         if runtime.system_proxy_on != want_system {
             status = runtime.set_system_proxy(&store, want_system)?;
@@ -1645,12 +1917,37 @@ impl AppState {
         manual: bool,
         close_if_enabled: bool,
     ) -> AppResult<(crate::domain::AppSettings, bool, bool)> {
-        // Probe liveness BEFORE the transition guard: is_core_running()
-        // deliberately reports false while core_transitioning is set, so the
-        // guard below would mask a running Xray core and restart_needed came
-        // out false — manual Xray picks never restarted the core.
-        let core_running = self.is_core_running();
         let _operation = self.begin_core_transition()?;
+        self.select_node_under_guard(node_id, manual, close_if_enabled)
+    }
+
+    /// Keep the transition visible until the queued restart owns the pending state.
+    pub(crate) fn select_manual_node(
+        &self,
+        app: &tauri::AppHandle,
+        node_id: &str,
+    ) -> AppResult<crate::domain::AppSettings> {
+        let _operation = self.begin_core_transition()?;
+        let (settings, restart, _) = self.select_node_under_guard(node_id, true, true)?;
+        if restart {
+            crate::rule_apply::request_restart(app.clone(), Vec::new());
+        }
+        Ok(settings)
+    }
+
+    fn select_node_under_guard(
+        &self,
+        node_id: &str,
+        manual: bool,
+        close_if_enabled: bool,
+    ) -> AppResult<(crate::domain::AppSettings, bool, bool)> {
+        // is_core_running() deliberately returns false during a transition.
+        // Read the actual runtime after acquiring the guard, before any HTTP.
+        let core_running = {
+            let mut runtime = self.lock_runtime();
+            runtime.core.poll();
+            runtime.core.is_running()
+        };
         let core_kind = {
             let kind = crate::core::CoreKind::parse(
                 self.with_store(|store| Ok(store.settings.core_type.clone()))?
@@ -1660,10 +1957,10 @@ impl AppState {
         };
         if manual
             && !node_id.starts_with(crate::config::CHAIN_SELECTION_PREFIX)
-            && self.with_store(|s| Ok(s.has_chain_sources()))?
+            && self.with_store(|s| Ok(s.has_chain_sources() || s.settings.current_node_id.as_deref()
+                .is_some_and(|id| id.starts_with(crate::config::CHAIN_SELECTION_PREFIX))))?
         {
-            // The running selector still contains the chain-only profiles.
-            // Commit the restored selection before rebuilding that selector.
+            let start = Instant::now();
             let _persistence = self.lock_store_persistence();
             let mut store = self.lock_store();
             if store.settings.runtime_source().is_custom() || store.find_node(node_id).is_none() {
@@ -1676,10 +1973,22 @@ impl AppState {
             let pick = next.settings.current_node_id.clone().ok_or_else(|| {
                 crate::error::AppError::Config("原订阅没有可恢复的普通节点，请检查订阅".into())
             })?;
-            apply_selected_node(&mut next.settings, pick, true);
+            let tag = next.find_node(&pick).map(crate::config::outbound_tag)
+                .ok_or_else(|| crate::error::AppError::Config("该节点已失效，请刷新节点列表".into()))?;
+            let kernel = apply_selected_node(&mut next.settings, pick, true);
             next.save(&self.store_path)?;
+            let settings = next.settings.clone();
             *store = next;
-            return Ok((store.settings.clone(), core_running, false));
+            drop(store);
+            drop(_persistence);
+            if !core_running { return Ok((settings, false, false)); }
+            let rebuild = if kernel { Some("kernel_mode") } else {
+                self.select_restored_node(&settings, &tag, close_if_enabled).err()
+            };
+            let path = if rebuild.is_some() { "restart" } else { "selector" };
+            app_log::info("chain_exit", format!("reason=node path={path} rebuild={} total_ms={}",
+                rebuild.unwrap_or(""), start.elapsed().as_millis()));
+            return Ok((settings, rebuild.is_some(), rebuild.is_none()));
         }
         let (tag, should_close, kernel_auto) = self.with_store(|store| {
             if store.settings.runtime_source().is_custom() {
@@ -1710,14 +2019,14 @@ impl AppState {
                     .find(|c| c.id == chain_id)
                     .cloned()
                     .ok_or_else(|| crate::error::AppError::NotFound(node_id.to_string()))?;
-                let nodes = store.enabled_nodes();
+                let (nodes, owners) = store.chain_resolution();
                 let tags: Vec<String> = nodes.iter().map(crate::config::outbound_tag).collect();
                 let entry = crate::config::chain_entry_tags(
                     std::slice::from_ref(&chain),
                     &store.config_pools(),
                     &nodes,
                     &tags,
-                    &store.enabled_node_subscriptions(),
+                    &owners,
                 )
                 .get(chain_id)
                 .cloned()

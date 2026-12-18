@@ -2081,8 +2081,30 @@ button {
   overflow: hidden;
 }
 .instrument.exit-summary .instrument-value { font-size: 1.05rem; }
-.instrument.exit-summary .instrument-head { justify-content: space-between; }
+.instrument.exit-summary .instrument-head { gap: .3rem; }
+.instrument.exit-summary .instrument-label,
+.instrument.exit-summary .instrument-head small {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .instrument.exit-summary .instrument-head small { font-size: 11px; }
+.exit-refresh {
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 0 .25rem;
+  border: 0;
+  border-radius: .35rem;
+  background: transparent;
+  color: var(--accent-cyan);
+  font: inherit;
+  font-size: .68rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.exit-refresh:hover, .exit-refresh:focus-visible { background: color-mix(in srgb, currentColor 12%, transparent); }
+.exit-refresh:disabled { opacity: .55; cursor: wait; }
 
 /* Collapse-all / expand-all pair next to the group seg — always present,
    dims when grouping is off instead of disappearing (avoids layout shift). */
@@ -9622,9 +9644,9 @@ li.virt-pad {
    colors · a small faded state word last. The row is pinned to one text
    line (`height: 1.5em`): the chip and the bold IP never grow the card. */
 .chain-card-members { display: flex; align-items: center; color: var(--muted); font-size: .75rem; line-height: 1.5; height: 1.5em; margin-top: .18rem; white-space: nowrap; min-width: 0; overflow: hidden; }
-.chain-card-members .chain-exit { display: inline-flex; align-items: center; gap: .12rem; flex: none; min-width: 0; }
+.chain-card-members .chain-exit { display: inline-flex; align-items: center; gap: .12rem; max-width: 100%; min-width: 0; }
 .chain-card-members .chain-exit-main { color: var(--text); font-weight: 650; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.chain-card-members .chain-exit-main.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; letter-spacing: .01em; font-weight: 700; }
+.chain-card-members .chain-exit-main.mono { font-family: ui-monospace, Consolas, Menlo, monospace; font-variant-numeric: tabular-nums; letter-spacing: .01em; font-weight: 700; }
 .chain-card-members .chain-exit-sep { color: var(--muted); opacity: .7; }
 .chain-card-members .chain-exit-region {
   flex: none;
@@ -9637,7 +9659,7 @@ li.virt-pad {
   border: 1px solid color-mix(in srgb, var(--text) 22%, transparent);
 }
 .chain-card-members .chain-exit-ms { flex: none; font-family: var(--mono); font-weight: 600; }
-.chain-card-members .chain-exit-state { flex: none; font-size: .68rem; color: var(--muted); opacity: .72; }
+.chain-card-members .chain-exit-state { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: .68rem; color: var(--muted); opacity: .72; }
 .chain-card-members.stalled .chain-exit-state { color: var(--danger); opacity: .92; }
 .chain-pool-row-kw.pending { font-style: italic; opacity: .8; }
 .chain-card-badges .glass-btn:disabled { opacity: .34; }

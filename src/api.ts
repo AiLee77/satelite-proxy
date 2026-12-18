@@ -315,6 +315,7 @@ function keepSettings(p: Promise<AppSettings>): Promise<AppSettings> {
 
 function keepProxy(p: Promise<ProxyStatus>): Promise<ProxyStatus> {
   return p.then((status) => {
+    publishedRead = ++statusRead;
     proxySnapshot = status;
     notifyProxySnapshot(status);
     return status;
@@ -806,8 +807,19 @@ export function testCustomNodesLatency(
   return invoke<LatencyBatchResult>("test_custom_nodes_latency", args);
 }
 
+let statusRead = 0;
+let publishedRead = 0;
+
 export function getProxyStatus() {
-  return keepProxy(invoke<ProxyStatus>("get_proxy_status"));
+  const read = ++statusRead;
+  return invoke<ProxyStatus>("get_proxy_status").then(status => {
+    // A slow poll must not supersede a newer probe confirmation or lifecycle event.
+    if (read < publishedRead && proxySnapshot) return proxySnapshot;
+    publishedRead = read;
+    proxySnapshot = status;
+    notifyProxySnapshot(status);
+    return status;
+  });
 }
 
 export function startProxy(enableSystemProxy = false) {

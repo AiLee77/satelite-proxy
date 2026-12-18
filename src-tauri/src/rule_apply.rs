@@ -236,6 +236,7 @@ fn spawn_worker(app: AppHandle) {
             emit_config(&app, "restarting", None);
         }
         let resource_dir = app.path().resource_dir().ok();
+        let mut apply_error = None;
         let result = if batch.force_restart {
             state.restart_after_unexpected_exit(resource_dir.as_deref())
         } else {
@@ -263,9 +264,6 @@ fn spawn_worker(app: AppHandle) {
                     .lock_rule_apply_queue()
                     .terminal_subset(&batch.toggles);
                 emit_batch(&app, &terminal, "ready", None);
-                if announce_core_restart {
-                    emit_config(&app, "ready", None);
-                }
             }
             Err(error) if error.to_string().contains("内核正在切换") => {
                 // Close the current busy token before retrying. The next
@@ -293,17 +291,18 @@ fn spawn_worker(app: AppHandle) {
                     "error",
                     Some(format!("已保存，但重启内核失败: {error}")),
                 );
-                if announce_core_restart {
-                    emit_config(
-                        &app,
-                        "error",
-                        Some(format!("配置已保存，但应用到内核失败: {error}")),
-                    );
-                }
+                apply_error = Some(format!("配置已保存，但应用到内核失败: {error}"));
             }
         }
 
-        if state.lock_rule_apply_queue().finish_if_empty() {
+        // A page reading status in response to the terminal event must see
+        // the completed queue state (or a genuinely newer queued change).
+        let finished = state.lock_rule_apply_queue().finish_if_empty();
+        if announce_core_restart {
+            let status = if apply_error.is_some() { "error" } else { "ready" };
+            emit_config(&app, status, apply_error);
+        }
+        if finished {
             break;
         }
     });

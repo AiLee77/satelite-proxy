@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { getVersion } from "@tauri-apps/api/app";
 import {
   checkExitIp,
@@ -42,7 +42,7 @@ import { ErrorModal } from "../components/ErrorModal";
 import { IpDetailModal, QUALITY_KEYS, TYPE_KEYS } from "../components/IpDetailModal";
 import { chainIdOf, isChainId } from "../chainNode";
 import { countryDisplayName } from "../regionName";
-import { chainSampleKeys, rememberChainSample } from "../chainLive";
+import { chainSampleKeys, exitKey, exitScope, rememberChainSample } from "../chainLive";
 import { latencyClass } from "../latencyTone";
 import { GlassButton } from "../components/GlassButton";
 import { GlassSeg } from "../components/GlassSeg";
@@ -187,6 +187,11 @@ function useSingleLineFit<T extends HTMLElement>(text: string) {
   return ref;
 }
 
+/** Display name for a core_type token (menu / version card / preview). */
+function coreDisplayName(kind: string | null | undefined): string {
+  return kind === "xray" ? "Xray" : kind === "mihomo" ? "mihomo" : "sing-box";
+}
+
 export function DashboardPage({
   onGoProfiles,
   onGoNodes,
@@ -198,8 +203,7 @@ export function DashboardPage({
   const [currentNode, setCurrentNode] = useState<ProxyNode | null>(null);
   // The chain in use when the current selection is a chain (`chain:<id>`).
   const [currentChain, setCurrentChain] = useState<ProxyChain | null>(null);
-  /** settings.current_node_id — available before full node list. */
-  const [currentNodeId, setCurrentNodeId] = useState<string | null>(null);
+  const [loadedNodeId, setLoadedNodeId] = useState<string | null>(null);
   const [settingsPorts, setSettingsPorts] = useState({
     mixed: 2080,
     api: 19090,
@@ -217,6 +221,7 @@ export function DashboardPage({
   );
   /** false until status wave lands; details (nodes/subs) may still be loading. */
   const [statusReady, setStatusReady] = useState(false);
+  const currentNodeId = proxy?.current_node_id === undefined ? loadedNodeId : proxy.current_node_id;
   const [detailsReady, setDetailsReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** Retry action for the `error` modal — e.g. re-running a TUN toggle after
@@ -253,18 +258,25 @@ export function DashboardPage({
   // Members of the chain in use (`[pool, member]`), for the shared exit sample.
   const [chainMembers, setChainMembers] = useState<[string, string][]>([]);
   const [chainPools, setChainPools] = useState<NodePool[]>([]);
+  const [nodeDelay, setNodeDelay] = useState<{ key: string; ms: number | null; at: number } | null>(null);
   const delayVersion = useRef(0);
   /** Exit-IP half of the network-probe card. A monotonically increasing
    *  version stamps each probe so a slow stale answer can never overwrite
    *  a newer one (races auto + click triggers). */
-  const [exitIp, setExitIp] = useState<ExitIpInfo | null>(null);
+  const [reading, setExitIp] = useState<ExitIpInfo | null>(null);
   const [meta, setMeta] = useState<Awaited<ReturnType<typeof checkIpMetadata>> | null>(null);
   const [lookupFailed, setLookupFailed] = useState(false);
   const [ipDetail, setIpDetail] = useState<string | null>(null);
-  const [exitIpProbing, setExitIpProbing] = useState(false);
+  const [measuringIp, setExitIpProbing] = useState(false);
   const exitIpVersionRef = useRef(0);
-  /** `running:nodeId` the auto-probe last fired for (dedupes the triggers). */
-  const autoProbeKeyRef = useRef<string | null>(null);
+  const [readingKey, setReadingKey] = useState<string | null>(null);
+  const autoProbeKey = exitKey(proxy);
+  const applyFailed = !!proxy?.config_apply_failed && !proxy.config_pending;
+  const waiting = applyFailed || !statusReady || !proxy || !!proxy.config_pending || proxy?.core_state === "starting" || proxy?.core_state === "stopping";
+  const fresh = !waiting && readingKey === autoProbeKey;
+  const exitIp = fresh ? reading : null;
+  const exitIpProbing = !applyFailed && (!fresh || measuringIp);
+  const detailsVersion = useRef(0);
   const [envCopied, setEnvCopied] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [moreOpen, setMoreOpen] = useState(false);
@@ -306,13 +318,9 @@ export function DashboardPage({
     });
   }, []);
 
-  /** Display name for a core_type token (menu / version card / preview). */
-function coreDisplayName(kind: string | null | undefined): string {
-  return kind === "xray" ? "Xray" : kind === "mihomo" ? "mihomo" : "sing-box";
-}
-
-/** Full reload (actions after start/stop/etc). */
+  /** Full reload (actions after start/stop/etc). */
   const reload = useCallback(async () => {
+    const version = ++detailsVersion.current;
     setError(null);
     try {
       // Kick both waves at once; commit status as soon as wave 1 resolves.
@@ -331,35 +339,31 @@ function coreDisplayName(kind: string | null | undefined): string {
         getLanIp().catch(() => null),
       ]);
 
+      // Attach a rejection handler even if a newer status supersedes this load.
+      void detailP.catch(() => undefined);
       const [settings, status] = await statusP;
+      if (version !== detailsVersion.current) return;
       setPendingCore(settings.core_type ?? null);
       setSettingsPorts({
         mixed: settings.mixed_port,
         api: settings.api_port,
         extras: settings.extra_inbounds ?? [],
       });
-      setCurrentNodeId(settings.current_node_id ?? null);
+      const selected = status?.current_node_id === undefined ? settings.current_node_id ?? null : status.current_node_id;
+      setLoadedNodeId(selected);
       setProxy(status);
       pushSpark(status);
       setStatusReady(true);
 
       const [subList, nodeList, pools, core, lan] = await detailP;
+      const chains = isChainId(selected) ? await listChains().catch(() => [] as ProxyChain[]) : [];
+      if (version !== detailsVersion.current) return;
       setChainPools(pools ?? []);
       setSubs(subList);
       setLanIp(lan ?? null);
       setNodes(nodeList);
-      // A chain selection names no node: show the chain itself instead.
-        const chains = isChainId(settings.current_node_id)
-          ? await listChains().catch(() => [] as ProxyChain[])
-          : [];
-        setCurrentChain(
-          isChainId(settings.current_node_id)
-            ? chains.find((c) => c.id === chainIdOf(settings.current_node_id as string)) ?? null
-            : null,
-        );
-      const cur = isChainId(settings.current_node_id) ? null :
-        nodeList.find((n) => n.id === settings.current_node_id) ?? nodeList[0] ?? null;
-      setCurrentNode(cur);
+      setCurrentChain(selected && isChainId(selected) ? chains.find(c => c.id === chainIdOf(selected)) ?? null : null);
+      setCurrentNode(isChainId(selected) ? null : nodeList.find(n => n.id === selected) ?? (selected ? null : nodeList[0] ?? null));
       if (core?.installed) {
         const ver = (core.version ?? "ok").replace(/^v/, "");
         setCoreVersion(`${core.name} ${ver}`.trim());
@@ -368,6 +372,7 @@ function coreDisplayName(kind: string | null | undefined): string {
       }
       setDetailsReady(true);
     } catch (e) {
+      if (version !== detailsVersion.current) return;
       setError(typeof e === "string" ? e : String(e));
       setStatusReady(true);
       setDetailsReady(true);
@@ -440,63 +445,46 @@ function coreDisplayName(kind: string | null | undefined): string {
   useVisibleInterval(() => {
     // Do not clobber optimistic capture UI while a switch is in flight.
     if (captureBusy) return;
-    return getProxyStatus()
-      .then((s) => {
-        setProxy(s);
-        pushSpark(s);
-        setPendingCore(peekSettings()?.core_type ?? s.core_type ?? null);
-        // Kernel auto-select (any core) and app-side smart picks persist the
-        // current node in the backend; the status carries it — reflect a
-        // change without waiting for a full reload. Only touch the display
-        // node when it's in the loaded list (avoid flashing "disconnected"
-        // mid-subscription-switch) and never clobber optimistic switch UI.
-        const nid = s.current_node_id ?? null;
-        if (
-          !busy &&
-          !customRuntime &&
-          nid !== currentNodeId
-        ) {
-          setCurrentNodeId(nid);
-          // A chain pick names no node: follow the chain instead.
-          setCurrentChain(null);
-          if (isChainId(nid)) {
-            setCurrentNode(null);
-            const wanted = chainIdOf(nid);
-            listChains().then(cs => {
-              if (peekProxyStatus()?.current_node_id === nid) setCurrentChain(cs.find(c => c.id === wanted) ?? null);
-            }).catch(() => undefined);
-            listPools().then(setChainPools).catch(() => undefined);
-          } else {
-            const node = nodes.find(n => n.id === nid);
-            if (node) setCurrentNode(node);
-            else if (nid) void reload();
-          }
-        }
-      })
-      .catch(() => undefined);
+    // getProxyStatus publishes to onProxySnapshot, including background selections.
+    return getProxyStatus().then(() => undefined).catch(() => undefined);
   }, 1000);
 
-  // Status polling may invalidate a snapshot but must never initiate an IP lookup.
-  const autoProbeKey = `${proxy?.running ?? false}:${currentNodeId ?? ""}`;
-  useEffect(() => {
+  const scopeKey = exitScope(proxy);
+  const loadedScope = useRef<string | null>(null);
+  useLayoutEffect(() => {
     if (!statusReady) return;
-    if (autoProbeKeyRef.current === autoProbeKey) return;
-    const initial = autoProbeKeyRef.current === null;
-    autoProbeKeyRef.current = autoProbeKey;
-    if (initial) void onProbeExitIp();
-    else {
-      exitIpVersionRef.current++;
-      setIpDetail(null);
-      setExitIp(null);
-      setMeta(null);
-      setLookupFailed(false);
-      setExitIpProbing(false);
-    }
+    const scopeChanged = loadedScope.current !== null && loadedScope.current !== scopeKey;
+    loadedScope.current = scopeKey;
+    if (!scopeChanged && loadedNodeId === currentNodeId) return;
+    ++detailsVersion.current;
+    setLoadedNodeId(currentNodeId);
+    setCurrentChain(null);
+    const node = nodes.find(n => n.id === currentNodeId) ?? null;
+    setCurrentNode(node);
+    if (scopeChanged || (currentNodeId && !node)) void reload();
+  }, [statusReady, scopeKey, currentNodeId, loadedNodeId]);
+
+  // Invalidate both probes before paint, including the queued-restart window.
+  // The existing status stream only triggers a measurement on a key change.
+  useLayoutEffect(() => {
+    ++exitIpVersionRef.current;
+    setReadingKey(null);
+    setIpDetail(null);
+    setExitIp(null);
+    setMeta(null);
+    setLookupFailed(false);
+    setChainMembers([]);
+    if (!waiting) void onProbeExitIp();
+  }, [autoProbeKey, waiting]);
+
+  const latencyTarget = isChainId(currentNodeId) ? currentNodeId : currentNode?.id === currentNodeId ? currentNodeId : null;
+  useLayoutEffect(() => {
     ++delayVersion.current;
     setChainDelay(null);
+    setNodeDelay(null);
     setLatencyProbing(false);
-    if (proxy?.running) void onProbeLatency(true);
-  }, [autoProbeKey, statusReady]);
+    if (!waiting && proxy?.running && latencyTarget) void onProbeLatency(true);
+  }, [autoProbeKey, waiting, latencyTarget]);
 
   // Live latency for the current node: every accepted probe write (manual
   // batch tests, smart-switch patrol/scan) arrives as a push event — the
@@ -505,24 +493,14 @@ function coreDisplayName(kind: string | null | undefined): string {
   // push never rolls back a fresher local reading.
   useEffect(() => {
     return onNodeLatencyChanged((change) => {
-      setCurrentNode((n) => {
-        if (!n || n.id !== change.id) return n;
-        if (
-          change.latency_at != null &&
-          n.latency_at != null &&
-          change.latency_at < n.latency_at
-        ) {
-          return n;
-        }
-        return {
-          ...n,
-          latency_ms: change.latency_ms,
-          latency_at: change.latency_at ?? n.latency_at,
-          latency_method: change.method,
-        };
-      });
+      // Seed only from this scope's own probe. A late event from an earlier
+      // request for the same node must not resurrect the old latency.
+      if (waiting || change.id !== currentNodeId || change.latency_at == null) return;
+      const at = change.latency_at;
+      setNodeDelay(prev => prev?.key === autoProbeKey && at > prev.at
+        ? { key: autoProbeKey, ms: change.latency_ms, at } : prev);
     });
-  }, []);
+  }, [currentNodeId, autoProbeKey, waiting]);
 
   // Core switch transition: the setting flips instantly but the running core
   // only lands on the new binary after the debounced restart. While the two
@@ -796,7 +774,7 @@ function coreDisplayName(kind: string | null | undefined): string {
   }
 
   async function onProbeLatency(edge = false) {
-    if (!edge && latencyProbing) return;
+    if (waiting || (!edge && latencyProbing)) return;
     const version = ++delayVersion.current;
     if (currentNodeId && isChainId(currentNodeId)) {
       if (!proxy?.running) return;
@@ -804,6 +782,7 @@ function coreDisplayName(kind: string | null | undefined): string {
       try {
         const ms = await measureChainLatency(chainIdOf(currentNodeId));
         const status = await chainSelectionStatus().catch(() => null);
+        if (delayVersion.current !== version) return;
         if (status?.chain_id === chainIdOf(currentNodeId) && status.members.length) setChainMembers(status.members);
         if (delayVersion.current === version) setChainDelay({ id: currentNodeId, ms });
       } catch {
@@ -818,12 +797,9 @@ function coreDisplayName(kind: string | null | undefined): string {
     setError(null);
     try {
       const batch = await testNodesLatency([currentNode.id], 3000);
+      if (delayVersion.current !== version) return;
       const r = batch.results.find((r) => r.id === currentNode.id);
-      if (r) {
-        setCurrentNode((n) =>
-          n?.id === r.id ? { ...n, latency_ms: r.latency_ms ?? null } : n,
-        );
-      }
+      setNodeDelay(r ? { key: autoProbeKey, ms: r.latency_ms ?? null, at: r.tested_at } : null);
     } catch (e) {
       if (delayVersion.current === version) setError(typeof e === "string" ? e : String(e));
     } finally {
@@ -835,7 +811,9 @@ function coreDisplayName(kind: string | null | undefined): string {
    *  (direct when stopped). Failures clear the readout to "—"; a stale
    *  answer from an abandoned probe is dropped via the version stamp. */
   async function onProbeExitIp() {
+    if (waiting) return;
     const version = ++exitIpVersionRef.current;
+    setReadingKey(autoProbeKey);
     setIpDetail(null);
     setExitIpProbing(true);
     setLookupFailed(false);
@@ -845,6 +823,8 @@ function coreDisplayName(kind: string | null | undefined): string {
       const info = await checkExitIp();
       if (version !== exitIpVersionRef.current) return;
       if (!info?.ip) throw new Error();
+      const confirmed = await getProxyStatus();
+      if (version !== exitIpVersionRef.current || exitKey(confirmed) !== autoProbeKey) return;
       setExitIp(info);
       const result = await checkIpMetadata(info.ip);
       if (!result || result.ip !== info.ip) throw new Error();
@@ -946,9 +926,6 @@ function coreDisplayName(kind: string | null | undefined): string {
 
   const chainSelected = isChainId(currentNodeId) && !customRuntime;
   // Share the dashboard's own reading (same IP probe, same chain latency call)
-  // with the Proxy Chain page. Keyed by the live member set: a background
-  // failover changes the exit, so the previous IP must not follow it.
-  // Share the dashboard's own reading (same IP probe, same chain latency call)
   // with the Proxy Chain page, keyed by the chain's definition, the path it
   // was measured on and the core session (`chainSampleKeys`): a failover, an
   // edit or a restart changes a key, so the previous IP is dropped at once
@@ -958,19 +935,17 @@ function coreDisplayName(kind: string | null | undefined): string {
   const coreSession = proxy?.core_started_at ?? null;
   const measuredChain = currentChain && currentNodeId === `chain:${currentChain.id}` ? currentChain : null;
   useEffect(() => {
-    if (!measuredChain) return;
+    if (!measuredChain || !exitIp?.viaProxy || !exitIp.ip || chainDelay?.id !== currentNodeId) return;
     const { defKey, pathKey } = chainSampleKeys(measuredChain, chainMembers, nodes, chainPools);
-    const ms = chainDelay?.id === currentNodeId ? chainDelay.ms : null;
-    const valid = running && exitIp?.viaProxy === true && Boolean(exitIp.ip);
-    rememberChainSample(measuredChain.id, valid
-      ? { defKey, pathKey, exit: { ip: exitIp.ip, countryCode: exitIp.countryCode }, ms, session: coreSession }
-      : null);
+    rememberChainSample(measuredChain.id, { defKey, pathKey, exit: { ip: exitIp.ip, countryCode: exitIp.countryCode }, ms: chainDelay.ms, session: coreSession });
   }, [measuredChain, currentNodeId, running, chainDelay, exitIp, chainMembers, nodes, chainPools, coreSession]);
   // A background failover changed the path under the selection: drop the
   // reading of the old path now and re-measure once (the same two probes the
   // selection edge runs) — event-driven, no polling.
   useEffect(() => onChainFailover((payload) => {
-    if (!payload || !running || !isChainId(currentNodeId)) return;
+    if (!payload || waiting || !running || !isChainId(currentNodeId)) return;
+    rememberChainSample(chainIdOf(currentNodeId), null);
+    setChainDelay(null);
     setChainMembers([]);
     exitIpVersionRef.current++;
     setIpDetail(null);
@@ -980,10 +955,12 @@ function coreDisplayName(kind: string | null | undefined): string {
     setExitIpProbing(false);
     void onProbeExitIp();
     void onProbeLatency(true);
-  }), [running, currentNodeId]);
+  }), [autoProbeKey, waiting]);
   const chainResult = chainDelay?.id === currentNodeId ? chainDelay : null;
-  const chainLatencyText = !running ? "—" : latencyProbing || !chainResult
+  const chainLatencyText = !running || applyFailed ? "—" : latencyProbing || !chainResult
     ? t("nodes.testingAria") : chainResult.ms == null ? t("nodes.probeFailed") : fmtLatency(chainResult.ms);
+  const currentLatency = waiting || latencyProbing ? null : chainSelected ? chainResult?.ms
+    : nodeDelay?.key === autoProbeKey ? nodeDelay.ms : null;
   const heroSub = !detailsReady && running
     ? null
     : customRuntime
@@ -991,7 +968,7 @@ function coreDisplayName(kind: string | null | undefined): string {
       : running && chainSelected
         ? `${t("dashboard.chainSub")} · ${chainLatencyText}`
         : running
-          ? [currentNode?.protocol?.toUpperCase(), fmtLatency(currentNode?.latency_ms)]
+          ? [currentNode?.protocol?.toUpperCase(), fmtLatency(currentLatency)]
               .filter(Boolean)
               .join(" · ")
           : t("dashboard.desc");
@@ -1156,7 +1133,6 @@ function coreDisplayName(kind: string | null | undefined): string {
           ? "warn"
           : "ok";
 
-  const currentLatency = chainSelected ? chainResult?.ms : currentNode?.latency_ms;
   /** Core failure while stopped — surfaced as a modal unless dismissed. */
   const coreErrorText = proxy?.error && !running ? proxy.error : null;
 
@@ -1911,25 +1887,21 @@ function coreDisplayName(kind: string | null | undefined): string {
 
         <article
           className="instrument accent-cyan instrument-click exit-summary"
-          role="button"
-          tabIndex={0}
+          aria-busy={exitIpProbing}
           title={[t("common.refresh"), organization, quality, `${t("dashboard.lanIp")} ${lanIp ?? "—"}`, extraListenTooltip].filter(Boolean).join("\n")}
           onClick={() => void onProbeExitIp()}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              void onProbeExitIp();
-            }
-          }}
         >
           <header className="instrument-head">
             <span className="instrument-label">{t("dashboard.exitIp")} {exitIp?.countryCode && countryDisplayName(exitIp.countryCode, locale)}{exitIp && !exitIp.viaProxy && ` · ${t("dashboard.exitIpDirect")}`}</span>
+            <button type="button" className="exit-refresh" disabled={waiting}
+              title={t("common.refresh")} aria-label={`${t("common.refresh")} ${t("dashboard.exitIp")}`}
+              onClick={e => { e.stopPropagation(); void onProbeExitIp(); }}>↻ {t("common.refresh")}</button>
             <small className="mono" title={movedMixedPort ? t("dashboard.portMovedHint", { want: movedMixedPort.want, got: movedMixedPort.got }) : extraListenTooltip}>
               :{mixedPort}{movedMixedPort && ` ${t("dashboard.portMoved")}`}
             </small>
           </header>
           <div className="instrument-value readout mono" title={exitIp?.ip}>
-            {exitIp?.ip ?? (exitIpProbing ? "…" : lookupFailed ? t("dashboard.ipFailed") : t("common.refresh"))}
+            {applyFailed ? t("config.applyFailed") : exitIp?.ip ?? (exitIpProbing ? t("dashboard.exitIpProbing") : lookupFailed ? t("dashboard.ipFailed") : t("common.refresh"))}
           </div>
           <div className="instrument-kv mono">
             <div><span className="kv-v" title={organization}>{organization || (exitIp && lookupFailed ? t("dashboard.ipFailed") : "—")}</span></div>

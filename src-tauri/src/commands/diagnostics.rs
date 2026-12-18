@@ -47,6 +47,9 @@ pub fn diagnose_network() -> NetworkDiagnosticsResult {
 #[tauri::command]
 pub async fn check_exit_ip(state: State<'_, AppState>) -> Result<ExitIpInfo, String> {
     let status = state.proxy_status().map_err(|e| e.to_string())?;
+    if status.config_apply_failed || state.is_core_transitioning() || crate::rule_apply::is_pending(&state) {
+        return Err("配置尚未生效，暂停出口测量".into());
+    }
     let via_proxy = status.running && status.outbound_mode != "direct";
     probe(status.mixed_port, via_proxy).await
 }

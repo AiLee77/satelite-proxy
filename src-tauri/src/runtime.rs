@@ -38,6 +38,12 @@ pub struct ProxyStatus {
     pub mixed_port: u16,
     pub api_port: u16,
     pub current_node_id: Option<String>,
+    pub mix_mode: bool,
+    pub enabled_subscription_ids: Vec<String>,
+    /// Includes the debounce window before the old core is replaced.
+    pub config_pending: bool,
+    /// A failed prebuild left the previous core serving its old configuration.
+    pub config_apply_failed: bool,
     pub error: Option<String>,
     pub core_path: Option<String>,
     pub config_path: Option<String>,
@@ -233,6 +239,7 @@ pub struct Runtime {
     /// bound. `None` until a generated start planned them; settings keep the
     /// user's preferred values, so the next start returns to them when free.
     live_ports: Option<crate::core::ports::PortPlan>,
+    config_apply_failed: bool,
     /// Cores this instance started and may reclaim after a crash.
     leftovers: crate::core::ports::LeftoverRecord,
     custom_has_clash_api: bool,
@@ -354,6 +361,7 @@ impl Runtime {
             core_started_at: None,
             custom_inbound_port: None,
             live_ports: None,
+            config_apply_failed: false,
             leftovers: crate::core::ports::LeftoverRecord::default(),
             custom_has_clash_api: false,
             custom_has_tun: false,
@@ -449,6 +457,12 @@ impl Runtime {
                 .as_ref()
                 .map_or(store.settings.api_port, |plan| plan.api_port),
             current_node_id: store.settings.current_node_id.clone(),
+            mix_mode: store.settings.mix_mode,
+            enabled_subscription_ids: store.subscriptions.iter()
+                .filter(|s| s.enabled && s.source.contributes_nodes())
+                .map(|s| s.id.clone()).collect(),
+            config_pending: false,
+            config_apply_failed: self.config_apply_failed && self.core.is_running(),
             error: self.core.last_error().map(|s| s.to_string()),
             core_path: self
                 .last_binary_path
@@ -1209,6 +1223,7 @@ impl Runtime {
         if self.core.is_running() {
             return Ok(self.status(store));
         }
+        self.config_apply_failed = false;
         self.live_ports = None;
         let record_path = crate::core::ports::leftover_record_path(app_data_dir);
         self.leftovers = crate::core::ports::LeftoverRecord::load(&record_path);
@@ -1247,11 +1262,23 @@ impl Runtime {
             CoreKind::SingBox => {}
         }
 
-        self.custom_inbound_port = None;
-        self.custom_has_clash_api = false;
-        self.custom_has_tun = false;
+        self.start_generated_singbox(app_data_dir, resource_dir, store, enable_system_proxy, None)
+    }
 
-        let nodes = store.enabled_nodes();
+    /// For an in-place restart, build against the live ports while the old
+    /// core still serves traffic. Only replace it once generation succeeds.
+    fn start_generated_singbox(
+        &mut self,
+        app_data_dir: &Path,
+        resource_dir: Option<&Path>,
+        store: &mut AppStore,
+        enable_system_proxy: bool,
+        replacing: Option<crate::core::ports::PortPlan>,
+    ) -> AppResult<ProxyStatus> {
+        // The user's own nodes (a chain in use narrows the enabled flags, not
+        // this set — see `AppStore::generation_ordinary_nodes`); the
+        // generator adds the chain scope on top.
+        let nodes = store.generation_ordinary_nodes();
         if nodes.is_empty() {
             return Err(AppError::Core(
                 "no nodes; import a subscription first".into(),
@@ -1286,7 +1313,7 @@ impl Runtime {
             }
         }
 
-        let ports = crate::core::ports::plan_ports(&store.settings);
+        let ports = replacing.clone().unwrap_or_else(|| crate::core::ports::plan_ports(&store.settings));
         note_moved_ports(&ports);
 
         let (bin, _src) = resolve_core_bin(app_data_dir, resource_dir, CoreKind::SingBox);
@@ -1316,6 +1343,20 @@ impl Runtime {
         let build_start = Instant::now();
         let built = build_singbox_config(&nodes, &opts)?;
         let generated = Instant::now();
+        if replacing.is_some() {
+            self.stop_core(store)?;
+            self.live_ports = None;
+            self.leftovers.prune(&crate::core::ports::leftover_record_path(app_data_dir));
+            // The old listeners had to be released before probing the new
+            // plan. A port claimed in the gap still gets normal avoidance.
+            if crate::core::ports::plan_ports(&store.settings) != ports {
+                crate::app_log::info("core", "restart: port plan changed, regenerating");
+                return self.start_proxy(app_data_dir, resource_dir, store, enable_system_proxy);
+            }
+        }
+        self.custom_inbound_port = None;
+        self.custom_has_clash_api = false;
+        self.custom_has_tun = false;
         let config_path = write_active_config(app_data_dir, &built)?;
         if store.settings.current_node_id.is_none() {
             if let Some(first) = nodes.first() {
@@ -1359,6 +1400,7 @@ impl Runtime {
             &chain_owners,
         ));
         api.chain_entries = std::sync::Arc::new(opts.chain_entries_issued(&built.chain_entries));
+        api.node_members = std::sync::Arc::new(built.outbound_tags.iter().cloned().collect());
         // TUN start can take a few seconds (utun + routes) — or much longer
         // when the wintun adapter itself is slow to come up. Health uses a
         // short base window (we hold the runtime lock here), extended on
@@ -1401,6 +1443,18 @@ impl Runtime {
             return Err(AppError::Core(
                 crate::core::manager::map_slow_tun_start_hint(&detail),
             ));
+        }
+        // `cache.db` also persists selector picks. A previously selected chain
+        // can still exist after switching subscriptions and override `default`.
+        if !opts.auto_select.is_kernel() && !built.chain_entries.is_empty()
+            && api.node_members.contains(&built.selected_tag)
+        {
+            if let Err(error) = api.restore_main_on_start(&built.selected_tag) {
+                api.deactivate();
+                self.stop_core(store)?;
+                self.live_ports = None;
+                return Err(error);
+            }
         }
         self.api = Some(api);
         self.core_started_at = Some(now_unix_secs());
@@ -2347,6 +2401,7 @@ impl Runtime {
         // draining listener — the new core then fails with "address already
         // in use" even though the old one just stopped cleanly.
         self.core.await_owned_ports_released();
+        self.config_apply_failed = false;
         self.core_started_at = None;
         self.clear_live_connections();
         Ok(())
@@ -2366,6 +2421,37 @@ impl Runtime {
         Ok(self.status(store))
     }
 
+    fn prebuild_ports(&self, store: &AppStore) -> Option<crate::core::ports::PortPlan> {
+        if !store.chain_sources_allowed() || !self.core.is_running()
+            || self.core.kind() != CoreKind::SingBox || store.chains.is_empty()
+            || !self.api.as_ref().is_some_and(|api| api.is_active() && matches!(api.unified, Some(UnifiedDelay::Lane(_))))
+        {
+            return None;
+        }
+        self.live_ports.as_ref().filter(|plan| {
+            plan.moved.is_empty() && plan.mixed_port == store.settings.mixed_port
+                && plan.api_port == store.settings.api_port
+                && plan.extra_ports.iter().copied().eq(store.settings.extra_inbounds.iter().map(|i| i.port))
+        }).cloned()
+    }
+
+    /// A speculative chain switch has not changed the persisted settings yet.
+    /// When prebuilding fails, the existing session still matches those settings.
+    pub(crate) fn restart_for_chain_switch(
+        &mut self,
+        app_data_dir: &Path,
+        resource_dir: Option<&Path>,
+        next: &mut AppStore,
+    ) -> AppResult<ProxyStatus> {
+        let previous = self.api.clone();
+        let failed = self.config_apply_failed;
+        let result = self.restart_core(app_data_dir, resource_dir, next);
+        if result.is_err() && previous.is_some_and(|api| api.is_active()) {
+            self.config_apply_failed = failed;
+        }
+        result
+    }
+
     pub fn restart_core(
         &mut self,
         app_data_dir: &Path,
@@ -2374,6 +2460,14 @@ impl Runtime {
     ) -> AppResult<ProxyStatus> {
         let sys = self.system_proxy_on;
         let start = Instant::now();
+        if let Some(ports) = self.prebuild_ports(store) {
+            let result = self.start_generated_singbox(app_data_dir, resource_dir, store, sys, Some(ports));
+            if result.is_err() && self.core.is_running() {
+                self.config_apply_failed = true;
+            }
+            crate::app_log::info("core", format!("restart prebuilt=true total_ms={} ok={}", start.elapsed().as_millis(), result.is_ok()));
+            return result;
+        }
         self.stop_core(store)?;
         let stopped = Instant::now();
         let result = self.start_proxy(app_data_dir, resource_dir, store, sys);
@@ -2605,7 +2699,7 @@ pub(crate) fn build_options_on_ports(
         log_level: "info".into(),
         rules: store.enabled_rules_sorted(),
         rule_sets: store.enabled_rule_sets(),
-        node_subscriptions: store.enabled_node_subscriptions(),
+        node_subscriptions: store.generation_node_subscriptions(),
         chain_scope: store.chain_scope(),
         pools: store.config_pools(),
         chains: store.chains.clone(),
@@ -3142,6 +3236,49 @@ mod clash_api_secret_tests {
 #[cfg(test)]
 mod probe_port_tests {
     use super::*;
+
+    #[test]
+    fn chain_prebuild_keeps_the_old_session_on_failure_and_requires_stable_ports() {
+        let mut store = AppStore::default();
+        store.chains.push(crate::domain::ProxyChain::new("test", vec![]));
+        let mut runtime = Runtime::new();
+        runtime.core.force_state_for_tests(CoreState::Running);
+        let ports = crate::core::ports::PortPlan {
+            mixed_port: store.settings.mixed_port,
+            api_port: store.settings.api_port,
+            ..Default::default()
+        };
+        runtime.live_ports = Some(ports.clone());
+        let api = ClashApi::new("127.0.0.1", ports.api_port, "test");
+        runtime.api = Some(api.clone());
+        assert!(runtime.prebuild_ports(&store).is_none());
+        runtime.api = Some(api.clone().with_unified_delay(UnifiedDelay::Lane(UnifiedLane {
+            port: 26487, secret: "test".into(),
+        })));
+        store.settings.api_port += 1;
+        assert!(runtime.prebuild_ports(&store).is_none());
+        store.settings.api_port = ports.api_port;
+        runtime.live_ports.as_mut().unwrap().moved.push((1, 2));
+        assert!(runtime.prebuild_ports(&store).is_none());
+        runtime.live_ports = Some(ports.clone());
+        assert_eq!(runtime.prebuild_ports(&store), Some(ports.clone()));
+        // Empty input fails before binary discovery or any process launch.
+        let dir = std::env::temp_dir();
+        let session = runtime.status(&store).core_started_at;
+        assert!(runtime.restart_for_chain_switch(&dir, None, &mut store).is_err());
+        assert!(!runtime.status(&store).config_apply_failed);
+        let error = runtime.restart_core(&dir, None, &mut store).unwrap_err();
+        assert!(error.to_string().contains("no nodes"));
+        let status = runtime.status(&store);
+        assert!(status.running && status.config_apply_failed);
+        assert!(api.is_active() && runtime.api.as_ref().unwrap().same_session(&api));
+        assert_eq!(runtime.live_ports, Some(ports));
+        assert_eq!(status.core_started_at, session);
+        assert!(runtime.status(&store).config_apply_failed);
+        runtime.stop_core(&store).unwrap();
+        assert!(!runtime.status(&store).config_apply_failed);
+        assert!(!api.is_active());
+    }
 
     // The lane's port must not be one this start configures elsewhere. The
     // mixed port in particular is free at pick time — the previous core is

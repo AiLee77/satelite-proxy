@@ -664,13 +664,11 @@ pub fn remove_subscription(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
-    let before = enabled_flags(&state);
-    state
-        .with_store_mut(|store| store.remove_subscription(&id))
+    state.edit_sources("remove", |store| store.remove_subscription(&id),
+        || crate::rule_apply::request_restart(app, vec![]))
         .map_err(|e| e.to_string())?;
     crate::config::remove_custom_config(&state.app_data_dir, &id);
     crate::config::remove_raw_subscription(&state.app_data_dir, &id);
-    queue_rebuild_if_enabled_set_changed(&app, &state, &before, "remove");
     Ok(())
 }
 
@@ -934,42 +932,6 @@ pub async fn set_runtime_source(
         .map_err(|e| e.to_string())
 }
 
-/// Queue a debounced core rebuild when a mutation changed the enabled
-/// subscription set and the core is running. Without this, switching
-/// subscriptions keeps the OLD node set live in the kernel while the UI
-/// shows the new one — and through-kernel latency probes then fail
-/// instantly for every node missing from the stale config.
-fn queue_rebuild_if_enabled_set_changed(
-    app: &tauri::AppHandle,
-    state: &AppState,
-    before: &[bool],
-    reason: &str,
-) {
-    let changed = state
-        .with_store(|store| {
-            Ok(store
-                .subscriptions
-                .iter()
-                .map(|s| s.enabled)
-                .zip(before.iter().copied())
-                .any(|(now, was)| now != was))
-        })
-        .unwrap_or(true);
-    if changed && state.is_core_running() {
-        crate::app_log::info(
-            "subscription",
-            format!("{reason}: enabled node set changed; queued core rebuild"),
-        );
-        crate::rule_apply::request_restart(app.clone(), Vec::new());
-    }
-}
-
-fn enabled_flags(state: &AppState) -> Vec<bool> {
-    state
-        .with_store(|store| Ok(store.subscriptions.iter().map(|s| s.enabled).collect()))
-        .unwrap_or_default()
-}
-
 /// Click a config card: exclusive enable (default) or Mix toggle.
 #[tauri::command(async)]
 pub fn activate_subscription(
@@ -977,15 +939,11 @@ pub fn activate_subscription(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Vec<SubscriptionView>, String> {
-    let before = enabled_flags(&state);
-    let views = state
-        .with_store_mut(|store| {
-            store.activate_subscription(&id)?;
-            Ok(store.subscriptions.iter().map(|s| s.to_view()).collect())
-        })
-        .map_err(|e| e.to_string())?;
-    queue_rebuild_if_enabled_set_changed(&app, &state, &before, &id);
-    Ok(views)
+    state.edit_sources("activate", |store| {
+        store.activate_subscription(&id)?;
+        Ok(store.subscriptions.iter().map(|s| s.to_view()).collect())
+    }, || crate::rule_apply::request_restart(app, vec![]))
+    .map_err(|e| e.to_string())
 }
 
 /// Toggle Mix mode (multi-subscription enable). Turning off keeps first enabled only.
@@ -995,15 +953,11 @@ pub fn set_mix_mode(
     state: State<'_, AppState>,
     mix: bool,
 ) -> Result<crate::domain::AppSettings, String> {
-    let before = enabled_flags(&state);
-    let settings = state
-        .with_store_mut(|store| {
-            store.set_mix_mode(mix)?;
-            Ok(store.settings.clone())
-        })
-        .map_err(|e| e.to_string())?;
-    queue_rebuild_if_enabled_set_changed(&app, &state, &before, "mix-mode");
-    Ok(settings)
+    state.edit_sources("mix-mode", |store| {
+        store.set_mix_mode(mix)?;
+        Ok(store.settings.clone())
+    }, || crate::rule_apply::request_restart(app, vec![]))
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

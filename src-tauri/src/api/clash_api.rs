@@ -90,6 +90,9 @@ pub struct ClashApi {
     /// hash of the definition each was generated from. A switch that finds
     /// its chain here with an unchanged hash only moves the `proxy` selector.
     pub(crate) chain_entries: Arc<std::collections::HashMap<String, u64>>,
+    /// Node tags listed in the running config's `proxy` group — what a
+    /// selector switch can reach without a rebuild.
+    pub(crate) node_members: Arc<std::collections::HashSet<String>>,
     pub(crate) chain_failures: Arc<std::sync::Mutex<crate::chain_selection::DialFailures>>,
     active: Arc<AtomicBool>,
 }
@@ -126,6 +129,7 @@ impl ClashApi {
             unified: None,
             chain_plans: Arc::default(),
             chain_entries: Arc::default(),
+            node_members: Arc::default(),
             chain_failures: Arc::default(),
             active: Arc::new(AtomicBool::new(true)),
         }
@@ -196,6 +200,27 @@ impl ClashApi {
                 "clash_api select status {}",
                 resp.status()
             )));
+        }
+        Ok(())
+    }
+
+    /// Confirm a manual pick even when sing-box restored an older selector from cache.db.
+    pub(crate) fn select_main_confirmed(&self, tag: &str) -> Result<(), &'static str> {
+        self.select_proxy("proxy", tag).map_err(|_| "selector_put_failed")?;
+        let now = self.proxy_group_now_with_timeout("proxy", Duration::from_secs(2))
+            .map_err(|_| "selector_read_failed")?;
+        if now.as_deref() != Some(tag) {
+            return Err("selector_mismatch");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn restore_main_on_start(&self, tag: &str) -> AppResult<()> {
+        if self.proxy_group_now_with_timeout("proxy", Duration::from_secs(2))?.as_deref() != Some(tag) {
+            self.select_main_confirmed(tag).map_err(|reason| {
+                AppError::Core(format!("启动后无法确认主选择器（{reason}）"))
+            })?;
+            crate::app_log::info("core", "startup selector corrected to generated selection");
         }
         Ok(())
     }

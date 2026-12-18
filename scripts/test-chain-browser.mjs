@@ -43,9 +43,9 @@ try {
           return;
         }
         return structuredClone(({
-          get_settings:settings, get_proxy_status:{...settings,running:true,core_type:'singbox',runtime_source:'generated',core_started_at:window.started ?? null,mixed_port:2080,api_port:19090,up_speed:0,down_speed:0,upload_total:0,download_total:0},
+          get_settings:settings, get_proxy_status:{...settings,config_apply_failed:!!window.failed,running:true,core_type:'singbox',runtime_source:'generated',core_started_at:window.started ?? null,mixed_port:2080,api_port:19090,up_speed:0,down_speed:0,upload_total:0,download_total:0},
           list_chains:[chain],list_pools:[pool],list_chain_usage:{},node_chain_refs:{first:['c'],backup:['c'],exit:['c']},chain_selection_status:status,
-          list_all_nodes:nodes,list_subscription_nodes:nodes,list_subscriptions:[{id:'s',name:'Example',enabled:true,source_kind:'url'}],
+          list_all_nodes:nodes,list_deleted_nodes:[],list_subscription_nodes:nodes,list_subscriptions:[{id:'s',name:'Example',enabled:true,source_kind:'url'}],
           get_core_info:{},get_lan_ip:'127.0.0.1', check_exit_ip:window.__exitIp ?? null, check_ip_metadata:{ip:'203.0.113.7'}, measure_chain_latency:157, diagnose_chain:{hops:[{kind:'pool',label:'flow',stale:false,soloMs:40,chainedMs:null},{kind:'node',label:'exit',stale:false,soloMs:90,chainedMs:210}],exit:{geo:{ip:'198.51.100.9',countryCode:'US'}}}, 'plugin:event|listen':1,'plugin:app|version':'1.0.48',
         })[cmd] ?? null);
       },
@@ -84,13 +84,11 @@ try {
   const style = await members.evaluate(el => {
     const css = (sel) => getComputedStyle(el.querySelector(sel));
     const probe = document.createElement('span'); probe.className = 'lat-good'; document.body.append(probe);
-    const probeMono = document.createElement('span'); probeMono.className = 'mono'; document.body.append(probeMono);
-    const good = getComputedStyle(probe).color; const monoFamily = getComputedStyle(probeMono).fontFamily; probe.remove(); probeMono.remove();
+    const good = getComputedStyle(probe).color; probe.remove();
     const r = el.getBoundingClientRect();
     return {
       height: r.height, inside: r.right <= 960, oneLine: el.scrollWidth <= el.clientWidth && Math.round(r.height) <= 20,
-      // `--mono` resolves to the app font where no mono face is installed: compare with the app's own `.mono` rule.
-      ipMono: (css('.chain-exit-main').fontFamily === monoFamily && css('.chain-exit-main').fontVariantNumeric.includes('tabular-nums')), ipWeight: Number(css('.chain-exit-main').fontWeight),
+      ipMono: (css('.chain-exit-main').fontFamily.includes('monospace') && css('.chain-exit-main').fontVariantNumeric.includes('tabular-nums')), ipWeight: Number(css('.chain-exit-main').fontWeight),
       ipBright: css('.chain-exit-main').color,
       regionPill: css('.chain-exit-region').borderRadius === '999px' && css('.chain-exit-region').backgroundColor !== 'rgba(0, 0, 0, 0)' && parseFloat(css('.chain-exit-region').fontSize) < parseFloat(css('.chain-exit').fontSize),
       msColor: css('.chain-exit-ms').color, good,
@@ -147,7 +145,16 @@ try {
   await page.evaluate(() => window.failover({payload:false}));
   await page.getByText('整链检测未通过，候选已冷却；代理链页卡片显示原因和重试时间').waitFor();
   assert.ok(await page.evaluate(() => !document.querySelector('.modal-backdrop')));
-  await page.evaluate(() => window.__stall(null));
+  await page.evaluate(() => {
+    window.__exitIp.ip = '2001:0db8:1111:2222:3333:4444:5555:6666';
+    window.__stall({cause:'cooling',cooling:2,total:2,retry_at:Math.floor(Date.now()/1000)+719});
+    window.failover({payload:true});
+  });
+  await page.waitForFunction(() => /2001:0db8:.*冷却/.test(document.querySelector('.chain-card-members')?.textContent ?? ''));
+  assert.equal((await card.boundingBox()).height, height0);
+  assert.ok(await members.evaluate(el => el.scrollWidth <= el.clientWidth &&
+    el.querySelector('.chain-exit-state').getBoundingClientRect().right <= el.getBoundingClientRect().right + 1));
+  await page.evaluate(() => { window.__exitIp.ip = '203.0.113.7'; window.__stall(null); window.failover({payload:true}); });
   await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '203.0.113.7 · HK · 157 ms · 当前出口', null, {timeout: 8000});
   // 「检测」: the diagnosis's real exit and whole-chain latency fill the line.
   await card.locator('.chain-test').click();
@@ -165,7 +172,35 @@ try {
   await page.evaluate(() => { window.started = 1; window.coreStatus({event:'core-status-changed', payload:{running:true}}); });
   await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '未测', null, {timeout: 8000});
   assert.equal((await card.boundingBox()).height, height0);
-  console.log('PASS exit line: entry/diag fill, styled segments, stall tail, last measured, untested');
+  const probes = () => page.evaluate(() => calls.filter(([c]) => c === 'check_exit_ip').length);
+  const beforeFailure = await probes();
+  await page.evaluate(async () => {
+    window.__select('chain:c');
+    window.failed = true;
+    await (await import('/src/api.ts')).getProxyStatus();
+    window.failover({payload:true});
+  });
+  await card.getByText('已启用').waitFor();
+  assert.equal(await probes(),beforeFailure);
+  await page.evaluate(async () => {
+    window.failed = false;
+    await (await import('/src/api.ts')).getProxyStatus();
+  });
+  await members.getByText('203.0.113.7').waitFor();
+  assert.equal(await probes(),beforeFailure+1);
+  console.log('PASS exit line: entry/diag fill, styled segments, stall tail, last measured, untested, apply recovery');
+  await nav.filter({hasText:/^节点$/}).click();
+  const row = page.locator('[data-node-id="backup"]');
+  await row.locator('.chain-ref').getByText('引用1').or(row.locator('.chain-ref').filter({hasText:'引用1'})).first().waitFor();
+  await row.click({button:'right'});
+  await page.locator('[role="menuitem"].danger').click();
+  const confirm = page.getByRole('alertdialog');
+  assert.match(await confirm.innerText(),/1 条代理链/);
+  await confirm.getByRole('button',{name:'删除',exact:true}).click();
+  await page.waitForFunction(()=>window.calls.some(([cmd])=>cmd==='delete_node'));
+  const deletion = await page.evaluate(()=>window.calls.find(([cmd])=>cmd==='delete_node')[1]);
+  assert.equal(deletion.id,'backup');
+  assert.deepEqual(deletion.confirmedChains,['c']);
   console.log('PASS reference and confirmation');
 } finally { await browser.close(); }
 

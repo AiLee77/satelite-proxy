@@ -5,7 +5,9 @@ use tauri::{AppHandle, Manager, State};
 
 #[tauri::command(async)]
 pub fn get_proxy_status(app: AppHandle, state: State<'_, AppState>) -> Result<ProxyStatus, String> {
-    let status = state.proxy_status().map_err(|e| e.to_string())?;
+    let pending = state.is_core_transitioning() || crate::rule_apply::is_pending(&state);
+    let mut status = state.proxy_status().map_err(|e| e.to_string())?;
+    status.config_pending = pending || state.is_core_transitioning() || crate::rule_apply::is_pending(&state);
     AppState::schedule_kernel_selection_sync(app);
     Ok(status)
 }
@@ -189,13 +191,8 @@ pub async fn set_current_node_live(app: AppHandle, node_id: String) -> Result<Pr
         let state = worker_app
             .try_state::<AppState>()
             .ok_or_else(|| "app state unavailable".to_string())?;
-        let (_, restart_needed, _) = state
-            .select_current_node_serialized(&node_id, true, true)
-            .map_err(|e| e.to_string())?;
-        if restart_needed {
-            crate::rule_apply::request_restart(worker_app.clone(), Vec::new());
-        }
-        state.proxy_status().map_err(|e| e.to_string())
+        state.select_manual_node(&worker_app, &node_id).map_err(|e| e.to_string())?;
+        get_proxy_status(worker_app.clone(), state)
     })
     .await
     .map_err(|e| format!("live node selection task: {e}"))?

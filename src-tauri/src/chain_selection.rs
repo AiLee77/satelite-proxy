@@ -261,9 +261,11 @@ impl History {
             retry_at,
         }
     }
-    /// User-facing explanation of a stalled chain, for manual actions.
-    pub(super) fn stall_text(&self, p: &Plan, cause: &'static str) -> String {
-        stall_message(&self.stall(p, cause))
+    fn record_stall(&mut self, p: &Plan, rejected: bool) -> String {
+        let stall = self.stall(p, if rejected { "failed" } else { "cooling" });
+        let text = stall_message(&stall);
+        self.status.stall = Some(stall);
+        text
     }
     fn degraded(&mut self, ms: u32) -> bool {
         let base = *self.baseline.get_or_insert(ms);
@@ -328,8 +330,7 @@ pub(super) fn stall_message(stall: &Stall) -> String {
     }
 }
 
-/// Every "candidates all failed" message starts with this; `run` tells stall
-/// results apart from other errors by it.
+/// Display text only. Round completion uses the structured stall state.
 const STALL_PREFIX: &str = "整链双目标检测未通过";
 
 /// What one probing round did, for the application log (`chain_selection`).
@@ -499,40 +500,32 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
     let old_tag = h.tag.clone();
     let was_stalled = h.status.stall.is_some();
     let trace = std::sync::Mutex::new(RoundTrace::default());
+    h.status.stall = None;
     let result = round(
         &state, &api, p, &url, &mut h, force, initial, urgent, verify, &engine, generation,
         &trace,
     );
     let mut e = engine.lock().unwrap();
     e.busy = false;
-    if generation != e.generation {
+    if generation != e.generation || !api.is_active() {
         WAKE.notify_one();
         return Err("链已切换".into());
     }
-    let stalled = matches!(&result, Err(err) if err.starts_with(STALL_PREFIX));
+    let stalled = h.status.stall.is_some();
     if verify && result.is_err() && !stalled {
         e.verify = true;
     }
     h.status.busy = false;
-    // Recomputed after every round from the cooldown table, so it clears by
-    // itself once the first cooldown expires or a candidate passes.
-    h.status.stall = stalled.then(|| {
-        let cause = if trace.lock().unwrap().rejected.is_empty() { "cooling" } else { "failed" };
-        h.stall(p, cause)
-    });
     if let Err(err) = &result {
         h.status.error = Some(err.clone());
     }
-    drop(e);
     let trace = trace.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
-    log_round(&state, p, &h, &trace, &result, was_stalled);
-    let mut e = engine.lock().unwrap();
     let restart = matches!(result, Ok(true));
     if restart {
         e.pending = Some(id.clone());
     }
     if valid(&state, &api, &id) {
-        if matches!(&result, Err(err) if err.starts_with(STALL_PREFIX)) {
+        if stalled {
             // One notification per stall: entering the state is news, the
             // rounds that merely confirm it are not.
             if !was_stalled {
@@ -546,12 +539,14 @@ fn run(app: &AppHandle, manual: Option<&str>) -> Result<(), String> {
             let _ = app.emit("chain-failover", true);
         }
     }
-    if result.is_err() && initial && h.status.members.is_empty() {
+    if result.is_err() && !stalled && initial && h.status.members.is_empty() {
         e.active.clear();
     }
+    let completed = h.clone();
     e.history.insert(id, h);
     e.persist(&state);
     drop(e);
+    log_round(&state, p, &completed, &trace, &result, was_stalled);
     if restart {
         crate::rule_apply::request_restart(app.clone(), vec![]);
     }
@@ -573,7 +568,7 @@ fn log_round(
     was_stalled: bool,
 ) {
     let outcome = match result {
-        Err(err) if err.starts_with(STALL_PREFIX) => "exhausted",
+        Err(_) if h.status.stall.is_some() => "exhausted",
         Err(_) => "error",
         Ok(true) => "rebuild_requested",
         Ok(false) if trace.probed == 0 => return,
@@ -634,7 +629,7 @@ fn log_round(
         }
     }
     if let Err(err) = result {
-        if !err.starts_with(STALL_PREFIX) {
+        if h.status.stall.is_none() {
             line.push_str(&format!(" error={err}"));
         }
     }
@@ -687,7 +682,8 @@ fn round(
     } else {
         let s = state.try_lock_store().ok_or("配置忙")?;
         let missing: HashSet<_> = p.missing.iter().collect();
-        s.enabled_nodes()
+        s.chain_resolution()
+            .0
             .into_iter()
             .filter(|n| {
                 missing.contains(&n.id)
@@ -719,13 +715,9 @@ fn round(
     } else {
         let s = state.try_lock_store().ok_or("配置忙")?;
         let c = s.chains.iter().find(|c| c.id == p.id).ok_or("链已删除")?;
-        plan(
-            c,
-            &s.config_pools(),
-            &s.enabled_nodes(),
-            &s.enabled_node_subscriptions(),
-        )
-        .ok_or("选优已关闭")?
+        // The same nodes and owners the running config was generated from.
+        let (nodes, owners) = s.chain_resolution();
+        plan(c, &s.config_pools(), &nodes, &owners).ok_or("选优已关闭")?
     };
     h.status.excluded = fresh
         .excluded
@@ -805,8 +797,7 @@ fn round(
         }
         let Some((candidate, mut ms)) = winner else {
             h.status.ms = None;
-            let cause = if trace.lock().unwrap().rejected.is_empty() { "cooling" } else { "failed" };
-            return Err(h.stall_text(ranked, cause));
+            return Err(h.record_stall(ranked, !trace.lock().unwrap().rejected.is_empty()));
         };
         if candidate.tag != selected {
             let _guard = state.begin_core_transition().map_err(|e| e.to_string())?;
@@ -1069,6 +1060,12 @@ mod tests {
             .unwrap()
             .0
             .is_none());
+        h.record_stall(&p, true);
+        assert_eq!(h.status.stall.as_ref().unwrap().cause, "failed");
+        assert!(h.record_stall(&p, false).starts_with("候选冷却中"));
+        let stall = h.status.stall.unwrap();
+        assert_eq!(stall.cause, "cooling");
+        assert_eq!(stall.cooling, p.candidates.len());
     }
     fn read_mock_request(socket: &std::net::TcpStream) -> String {
         use std::io::{BufRead, BufReader, Read};

@@ -159,6 +159,7 @@ function AppShell() {
       error?: string | null;
     }>("config-apply-status", (event) => {
       const status = event.payload.status;
+      void refreshProxyStatus();
       if (status === "restarting") {
         if (!endBusy) endBusy = beginCoreBusy();
       } else {

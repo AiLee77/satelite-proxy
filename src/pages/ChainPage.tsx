@@ -29,7 +29,7 @@ import {
   checkExitIp,
   measureChainLatency,
   onChainFailover,
-  getProxyStatus, onProxySnapshot,
+  getProxyStatus, onProxySnapshot, peekProxyStatus,
   listSubscriptionNodes,
   diagnoseChain,
   listAllNodes,
@@ -49,7 +49,7 @@ import { SolidSelect } from "../components/SolidSelect";
 import { ErrorModal } from "../components/ErrorModal";
 import { ChainRefs, ChainRefBadge } from "../components/ChainRefBadge";
 import { useI18n } from "../i18n";
-import { chainSampleKeys, onChainSample, poolKeywordMatch, readChainSample, rememberChainSample } from "../chainLive";
+import { chainSampleKeys, exitKey, onChainSample, poolKeywordMatch, readChainSample, rememberChainSample } from "../chainLive";
 import { latencyClass } from "../latencyTone";
 import type {
   ChainDiagnosis,
@@ -134,7 +134,7 @@ function chainExitLine(
   const liveExit = lastHop.kind === "pool" ? live?.members.find(([pool]) => pool === lastHop.pool_id)?.[1] : undefined;
   const liveName = liveExit ? nodeById.get(liveExit)?.name.replace(stripProtocol, "") ?? "" : "";
   const exitName = liveName || hopName(lastHop);
-  const ip = inUse ? last?.exit?.ip : last?.exit?.ip;
+  const ip = last?.exit?.ip;
   const ms = last?.ms ?? live?.ms ?? null;
   const measuring = Boolean(live?.busy) || optimizing;
   const msText = measuring ? t("chain.optimizing") : ms == null ? null : `${ms} ms`;
@@ -1434,7 +1434,7 @@ function ChainDiagModal({ chain, onClose, onMeasured }: {
     } finally {
       setBusy(false);
     }
-  }, [chain.id]);
+  }, [chain, onMeasured]);
 
   // No auto-run: probing switches a selector and spends real round-trips,
   // so it starts on an explicit click (the footer's primary button).
@@ -1687,8 +1687,16 @@ export function ChainPage() {
   const [pools, setPools] = useState<NodePool[]>([]);
   const [chains, setChains] = useState<ProxyChain[]>([]);
   const [current, setCurrent] = useState<string | null>(null);
+  const [session, setSession] = useState<number | null>(null);
+  const [route, setRoute] = useState("");
+  const [pending, setPending] = useState(true);
+  const measurement = useRef(0);
   const followSession = useCallback((status: Awaited<ReturnType<typeof getProxyStatus>>) => {
-    setCurrent(status.running && status.core_type === "singbox" && status.runtime_source === "generated"
+    setRoute(exitKey(status));
+    setSession(status.core_started_at ?? null);
+    const blocked = !!status.config_pending || !!status.config_apply_failed;
+    setPending(blocked);
+    setCurrent(!blocked && status.running && status.core_type === "singbox" && status.runtime_source === "generated"
       ? status.current_node_id ?? null : null);
   }, []);
   useEffect(() => onProxySnapshot(followSession), [followSession]);
@@ -1755,10 +1763,7 @@ export function ChainPage() {
   /** The home page's exit readings, re-read whenever one arrives. */
   const [, setSampleTick] = useState(0);
   useEffect(() => onChainSample(() => setSampleTick(n => n + 1)), []);
-  /** Core session the readings must belong to (`core_started_at`); follows
-   *  lifecycle pushes, no polling. */
-  const [session, setSession] = useState<number | null>(null);
-  useEffect(() => onProxySnapshot(s => setSession(s.core_started_at ?? null)), []);
+  useEffect(() => () => { ++measurement.current; }, [route]);
   /** Latest lists/samples for callbacks that outlive a render. */
   const latest = useRef({ nodes, pools, selection, current, session });
   latest.current = { nodes, pools, selection, current, session };
@@ -1767,24 +1772,30 @@ export function ChainPage() {
    *  on entering the page — no polling. Only a reading taken while the
    *  chain is still the selection is stored, and only when it has an IP
    *  (a failed probe never erases an earlier valid reading). */
-  const measured = useRef(new Set<string>());
+  const measured = useRef("");
   async function measureExit(chain: ProxyChain) {
     const pick = `chain:${chain.id}`;
-    if (latest.current.current !== pick) return;
-    const key = `${chain.id}|${latest.current.session ?? ""}`;
-    if (measured.current.has(key)) return;
-    measured.current.add(key);
-    const [info, latency, status] = await Promise.all([
+    if (pending || latest.current.current !== pick || measured.current === route) return;
+    measured.current = route;
+    const version = ++measurement.current;
+    const initial = latest.current.selection;
+    const members = initial?.chain_id === chain.id ? initial.members : [];
+    const keys = chainSampleKeys(chain, members, latest.current.nodes, latest.current.pools);
+    const [info, latency] = await Promise.all([
       checkExitIp().catch(() => null),
       measureChainLatency(chain.id).catch(() => null),
+    ]);
+    const [after, status] = await Promise.all([
+      getProxyStatus().catch(() => null),
       chainSelectionStatus().catch(() => null),
     ]);
-    const after = await getProxyStatus().catch(() => null);
-    if (after?.current_node_id !== pick || !after.running) return;
+    if (!after?.running || after.config_pending || after.config_apply_failed || version !== measurement.current || exitKey(after) !== route) return;
     if (!info?.viaProxy || !info.ip) return;
-    const { nodes: ns, pools: ps } = latest.current;
-    const members = status?.chain_id === chain.id ? status.members : [];
-    const { defKey, pathKey } = chainSampleKeys(chain, members, ns, ps);
+    const { nodes: ns, pools: ps, selection: observed } = latest.current;
+    const finalMembers = status?.chain_id === chain.id ? status.members : [];
+    const { defKey, pathKey } = chainSampleKeys(chain, finalMembers, ns, ps);
+    if (defKey !== keys.defKey || pathKey !== keys.pathKey ||
+        (observed?.chain_id === chain.id && chainSampleKeys(chain, observed.members, ns, ps).pathKey !== pathKey)) return;
     rememberChainSample(chain.id, {
       defKey, pathKey,
       exit: { ip: info.ip, countryCode: info.countryCode },
@@ -1795,21 +1806,32 @@ export function ChainPage() {
   useEffect(() => {
     const chain = chains.find(c => c.enabled !== false && `chain:${c.id}` === current);
     if (chain) void measureExit(chain);
-  }, [current, chains, session]);
+    else measured.current = "";
+  }, [current, chains, route, pending]);
   useEffect(() => onChainFailover(payload => {
     if (!payload) return;
     const chain = chains.find(c => c.enabled !== false && `chain:${c.id}` === current);
     if (!chain) return;
-    measured.current.delete(`${chain.id}|${session ?? ""}`);
-    void measureExit(chain);
-  }), [chains, current, session]);
+    measured.current = "";
+    rememberChainSample(chain.id, null);
+    const version = ++measurement.current;
+    void chainSelectionStatus().then(status => {
+      if (version !== measurement.current || exitKey(peekProxyStatus()) !== route) return;
+      setSelection(status);
+      latest.current.selection = status;
+      void measureExit(chain);
+    }).catch(() => undefined);
+  }), [chains, current, route, pending]);
   /** 「检测」measures the chain's real exit and whole-chain latency through
    *  the diagnostics inbound — valid whether or not the chain is in use. */
   function fillFromDiag(chain: ProxyChain, diag: ChainDiagnosis) {
     const geo = diag.exit?.geo;
-    if (!geo?.ip) return;
+    if (pending || !geo?.ip || exitKey(peekProxyStatus()) !== route) return;
     const { nodes: ns, pools: ps, selection: live, session: core } = latest.current;
     const members = live?.chain_id === chain.id ? live.members : [];
+    const started = selection?.chain_id === chain.id ? selection.members : [];
+    if (JSON.stringify(started) !== JSON.stringify(members)) return;
+    if (current === `chain:${chain.id}`) ++measurement.current;
     const { defKey, pathKey } = chainSampleKeys(chain, members, ns, ps);
     rememberChainSample(chain.id, {
       defKey, pathKey,
@@ -1924,8 +1946,7 @@ export function ChainPage() {
       const sources = profiles.filter(s => !s.custom_kind && s.source_kind !== "custom");
       const entries = await Promise.all(sources.map(async s =>
         (await listSubscriptionNodes(s.id) ?? []).map(n => ({ ...n, subscription_id: s.id, subscription_name: s.name }))));
-      followSession(runtime);
-      setSession(runtime.core_started_at ?? null);
+      followSession(peekProxyStatus() ?? runtime);
       setDisabledSubs(new Set(sources.filter(s => !s.enabled).map(s => s.id)));
       const n = Array.from(new Map([...entries.flat(), ...active].map(node => [node.id, node])).values());
       setPools(p);

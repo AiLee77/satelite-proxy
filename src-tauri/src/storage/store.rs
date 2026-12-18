@@ -1186,6 +1186,7 @@ impl AppStore {
         if !contributes {
             return Ok(());
         }
+        self.leave_chain_sources();
         if self.settings.mix_mode {
             let currently = self
                 .subscriptions
@@ -1219,6 +1220,7 @@ impl AppStore {
     }
 
     pub fn set_mix_mode(&mut self, mix: bool) -> AppResult<()> {
+        self.leave_chain_sources();
         self.settings.mix_mode = mix;
         self.ensure_subscription_enable_policy();
         Ok(())
@@ -2614,8 +2616,29 @@ impl AppStore {
         Ok(required)
     }
 
-    /// Nodes that belong to no enabled subscription but that some enabled
-    /// chain needs for one of its hops, with their subscription owners. The
+    /// A chain temporarily narrows the UI's enabled flags. Keep the original
+    /// ordinary selector and rule pools available through a core restart.
+    pub(crate) fn generation_sources(&self) -> std::collections::HashSet<&str> {
+        let sources = || self.subscriptions.iter().filter(|s| s.source.contributes_nodes());
+        if let Some(snapshot) = self.before_chain_sources.as_ref().filter(|_| self.chain_sources_allowed()) {
+            let held: std::collections::HashSet<_> = sources()
+                .filter(|s| snapshot.enabled.contains(&s.id))
+                .map(|s| s.id.as_str()).collect();
+            if self.nodes.iter().any(|n| held.contains(n.subscription_id.as_str())) {
+                return held;
+            }
+        }
+        sources().filter(|s| s.enabled).map(|s| s.id.as_str()).collect()
+    }
+
+    pub(crate) fn generation_ordinary_nodes(&self) -> Vec<ProxyNode> {
+        let own = self.generation_sources();
+        self.nodes.iter().filter(|n| own.contains(n.subscription_id.as_str()))
+            .map(|n| n.node.clone()).collect()
+    }
+
+    /// Nodes that belong to no subscription of the user's own source set but
+    /// that an enabled chain depends on, with their subscription owners. The
     /// sing-box generator emits them (and only them — never as main-selector
     /// or rule-pool members) so every enabled chain is already routable when
     /// the config starts; switching chains then only moves the selector.
@@ -2625,12 +2648,7 @@ impl AppStore {
         if !self.chain_sources_allowed() {
             return scope;
         }
-        let enabled: std::collections::HashSet<&str> = self
-            .subscriptions
-            .iter()
-            .filter(|s| s.enabled && s.source.contributes_nodes())
-            .map(|s| s.id.as_str())
-            .collect();
+        let own = self.generation_sources();
         let mut sources = std::collections::HashSet::new();
         for chain in self.chains.iter().filter(|c| c.enabled) {
             if let Ok(required) = self.chain_required_sources(chain) {
@@ -2638,7 +2656,7 @@ impl AppStore {
             }
         }
         for stored in &self.nodes {
-            if enabled.contains(stored.subscription_id.as_str())
+            if own.contains(stored.subscription_id.as_str())
                 || !sources.contains(&stored.subscription_id)
                 || !crate::config::native_chain_node(&stored.node)
             {
@@ -2655,23 +2673,63 @@ impl AppStore {
         self.settings.core_type == "singbox" && !self.settings.runtime_source().is_custom()
     }
 
-    /// Every node the generated sing-box config carries: the enabled
-    /// subscriptions' nodes plus the chain scope. Rebuild decisions compare
-    /// this set, so retiring a node some chain still dials regenerates too.
+    /// Every node the generated sing-box config carries: the user's own
+    /// nodes plus the chain scope. Rebuild decisions compare this set, so
+    /// retiring a node some chain still dials regenerates too — and a change
+    /// that only moves between "chain in use" and "not" (which flips the
+    /// enabled flags but not this set) does not.
     pub(crate) fn config_nodes(&self) -> Vec<ProxyNode> {
-        let mut nodes = self.enabled_nodes();
+        let mut nodes = self.generation_ordinary_nodes();
         let scope = self.chain_scope();
         let present: std::collections::HashSet<String> = nodes.iter().map(|n| n.id.clone()).collect();
         nodes.extend(scope.nodes.into_iter().filter(|extra| !present.contains(&extra.id)));
         nodes
     }
 
-    /// Sorted ids of [`Self::config_nodes`] — the comparison twin of
-    /// [`Self::enabled_node_ids_sorted`].
+    /// Sorted ids of [`Self::config_nodes`] — what rebuild decisions compare.
     pub(crate) fn config_node_ids_sorted(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.config_nodes().into_iter().map(|n| n.id).collect();
         ids.sort();
         ids
+    }
+
+    /// Node id → owning subscription id over the user's own nodes (same set
+    /// as [`Self::generation_ordinary_nodes`]).
+    pub(crate) fn generation_node_subscriptions(&self) -> std::collections::HashMap<String, String> {
+        let own = self.generation_sources();
+        self.nodes
+            .iter()
+            .filter(|n| own.contains(n.subscription_id.as_str()))
+            .map(|n| (n.node.id.clone(), n.subscription_id.clone()))
+            .collect()
+    }
+
+    /// The nodes and subscription owners the sing-box generator resolves
+    /// chains against — exactly what it builds into the running config. The
+    /// selection engine and the switch paths read chains through this pair so
+    /// they can never disagree with the generated outbounds.
+    pub(crate) fn chain_resolution(
+        &self,
+    ) -> (Vec<ProxyNode>, std::collections::HashMap<String, String>) {
+        let scope = self.chain_scope();
+        let mut nodes = self.generation_ordinary_nodes();
+        nodes.extend(scope.nodes);
+        let mut owners = self.generation_node_subscriptions();
+        owners.extend(scope.owners);
+        (nodes, owners)
+    }
+
+    /// A manual change of the subscription scope or Mix mode ends the chain
+    /// hold first: the user is editing their own source set, which the chain
+    /// had set aside. Restores the held subscriptions and Mix state and drops
+    /// the selection back to a normal node (see `restore_chain_sources`).
+    /// A chain using exactly the user's own sources has no snapshot, but
+    /// still has a previous ordinary node to restore.
+    fn leave_chain_sources(&mut self) {
+        if self.has_chain_sources() || self.settings.current_node_id.as_deref()
+            .is_some_and(|id| id.starts_with(crate::config::CHAIN_SELECTION_PREFIX)) {
+            self.restore_chain_sources(None);
+        }
     }
 
     /// Resolve first, then replace the active source set as one operation.
@@ -6630,6 +6688,68 @@ mod tests {
         assert!(s.chain_scope().nodes.is_empty(), "chains exist only in sing-box generated configs");
         s.settings.core_type = "singbox".into();
         assert!(!s.chain_scope().nodes.is_empty());
+    }
+
+    #[test]
+    fn generated_node_set_ignores_the_chain_narrowing_and_scope_changes_leave_the_chain() {
+        let mut s = AppStore::default();
+        for (id, active) in [("own", true), ("src", false), ("more", false)] {
+            let mut sub = sample_url_sub(id);
+            sub.id = id.into();
+            sub.enabled = active;
+            s.subscriptions.push(sub);
+            let mut n = mk_stored_node(id, id);
+            n.subscription_id = id.into();
+            s.nodes.push(n);
+        }
+        s.settings.current_node_id = Some("own".into());
+        let chain = s.create_chain("test", vec![ChainHop::Node { node_id: "src".into() }, ChainHop::Node { node_id: "own".into() }]).unwrap();
+        let before = s.config_node_ids_sorted();
+        s.prepare_chain_sources(&chain.id).unwrap();
+        s.settings.current_node_id = Some(format!("chain:{}", chain.id));
+        // Flags narrowed to the chain's sources; the generated set did not move.
+        assert_eq!(s.enabled_node_ids_sorted(), ["own", "src"]);
+        assert_eq!(s.config_node_ids_sorted(), before);
+        assert_eq!(s.generation_ordinary_nodes().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["own"]);
+        assert_eq!(s.chain_scope().nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["src"]);
+        s.subscriptions[0].enabled = false; // what a switch to a chain using only "src" leaves behind
+        assert_eq!(s.generation_ordinary_nodes().iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["own"], "the held set, not the flags");
+        assert_eq!(s.config_node_ids_sorted(), before);
+        // The node set the engine resolves chains against covers both.
+        let (nodes, owners) = s.chain_resolution();
+        let mut ids: Vec<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["own", "src"]);
+        assert_eq!(owners, [("own".to_string(), "own".to_string()), ("src".to_string(), "src".to_string())].into_iter().collect());
+        // Leaving by hand: flags restored, generated set unchanged, hold gone.
+        s.restore_chain_sources(Some("own"));
+        assert_eq!(s.enabled_node_ids_sorted(), ["own"]);
+        assert_eq!(s.config_node_ids_sorted(), before);
+        assert!(!s.has_chain_sources());
+        assert_eq!(s.settings.current_node_id.as_deref(), Some("own"));
+
+        // Mix off while the chain is in use: the hold is dropped first, then
+        // the user's Mix choice applies to their own source set.
+        s.prepare_chain_sources(&chain.id).unwrap();
+        s.settings.current_node_id = Some(format!("chain:{}", chain.id));
+        s.set_mix_mode(false).unwrap();
+        assert!(!s.has_chain_sources());
+        assert!(!s.settings.mix_mode);
+        assert_eq!(s.enabled_node_ids_sorted(), ["own"]);
+        assert_eq!(s.settings.current_node_id.as_deref(), Some("own"));
+        // Clicking a subscription (exclusive) while in use: same, then the click.
+        s.prepare_chain_sources(&chain.id).unwrap();
+        s.settings.current_node_id = Some(format!("chain:{}", chain.id));
+        s.activate_subscription("more").unwrap();
+        assert!(!s.has_chain_sources());
+        assert_eq!(s.enabled_node_ids_sorted(), ["more"]);
+        assert_eq!(s.settings.current_node_id.as_deref(), Some("more"));
+        // A held set whose subscriptions are all gone falls back to the flags.
+        s.prepare_chain_sources(&chain.id).unwrap();
+        s.subscriptions.retain(|sub| sub.id != "more");
+        assert_eq!(s.generation_sources(), ["own", "src"].into_iter().collect());
+        assert!(s.chain_scope().nodes.is_empty());
+        assert_eq!(s.generation_node_subscriptions().len(), 2);
     }
 
     #[test]

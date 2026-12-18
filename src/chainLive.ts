@@ -1,9 +1,17 @@
-import type { ChainHop, NodePool, ProxyChain, ProxyNode } from "./types";
+import type { ChainHop, NodePool, ProxyChain, ProxyNode, ProxyStatus } from "./types";
 
-/** One whole-chain reading of the home page ("网络探测" card): the exit IP
- *  seen through the chain and the chain's latency, taken while that chain was
- *  the current selection. Other pages never probe on their own — they read
- *  what the home page measured. */
+export function exitScope(status: ProxyStatus | null) {
+  return JSON.stringify([status?.mix_mode, [...(status?.enabled_subscription_ids ?? [])].sort()]);
+}
+
+/** Traffic counters change on every snapshot. Only routing changes invalidate an exit probe. */
+export function exitKey(status: ProxyStatus | null) {
+  return JSON.stringify([status?.running, status?.current_node_id, exitScope(status), status?.core_started_at,
+    status?.runtime_source, status?.runtime_profile_id, status?.core_type, status?.outbound_mode,
+    status?.mixed_port, !!status?.config_pending, !!status?.config_apply_failed]);
+}
+
+/** Whole-chain reading from the dashboard, chain page or diagnostics. */
 export interface ChainSample {
   /** Chain definition + member sets the reading belongs to. */
   defKey: string;

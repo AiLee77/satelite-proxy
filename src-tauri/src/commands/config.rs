@@ -503,15 +503,7 @@ pub async fn set_current_node(app: AppHandle, node_id: String) -> Result<AppSett
             state.use_chain(&worker_app, id).map_err(|e| e.to_string())?;
             return state.with_store(|s| Ok(s.settings.clone())).map_err(|e| e.to_string());
         }
-        let (settings, restart_needed, _) = state
-            .select_current_node_serialized(&node_id, true, true)
-            .map_err(|e| e.to_string())?;
-        // Kernel mode rebuilds the group; Xray has no live selection API —
-        // both land here as restart_needed while the core is running.
-        if restart_needed {
-            crate::rule_apply::request_restart(worker_app.clone(), Vec::new());
-        }
-        Ok(settings)
+        state.select_manual_node(&worker_app, &node_id).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| format!("select node task: {e}"))?
@@ -1295,14 +1287,14 @@ pub async fn generate_singbox_config(
     let (nodes, settings, rules, remote_rule_sets, dns, pools, chains, node_subscriptions, chain_scope) = state
         .with_store(|store| {
             Ok((
-                store.enabled_nodes(),
+                store.generation_ordinary_nodes(),
                 store.settings.clone(),
                 store.enabled_rules_sorted(),
                 store.enabled_rule_sets(),
                 store.dns.clone(),
                 store.config_pools(),
                 store.chains.clone(),
-                store.enabled_node_subscriptions(),
+                store.generation_node_subscriptions(),
                 store.chain_scope(),
             ))
         })
@@ -1435,14 +1427,14 @@ pub async fn preview_singbox_config(
     let (nodes, settings, rules, remote_rule_sets, dns, pools, chains, node_subscriptions, chain_scope) = state
         .with_store(|store| {
             Ok((
-                store.enabled_nodes(),
+                store.generation_ordinary_nodes(),
                 store.settings.clone(),
                 store.enabled_rules_sorted(),
                 store.enabled_rule_sets(),
                 store.dns.clone(),
                 store.config_pools(),
                 store.chains.clone(),
-                store.enabled_node_subscriptions(),
+                store.generation_node_subscriptions(),
                 store.chain_scope(),
             ))
         })

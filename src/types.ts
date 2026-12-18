@@ -803,6 +803,10 @@ export interface ProxyStatus {
   mixed_port: number;
   api_port: number;
   current_node_id?: string | null;
+  mix_mode?: boolean;
+  enabled_subscription_ids?: string[];
+  config_pending?: boolean;
+  config_apply_failed?: boolean;
   error?: string | null;
   core_path?: string | null;
   config_path?: string | null;
