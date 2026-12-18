@@ -193,6 +193,7 @@ export function applyAccentToDom(
   const hv = mix(0.12);
 
   const root = document.documentElement.style;
+  root.setProperty("--sky-blue", resolveAccent("blue")[theme]);
   root.setProperty("--primary", rgbToHex(r, g, b));
   root.setProperty("--primary-hover", `rgb(${hv.r}, ${hv.g}, ${hv.b})`);
   root.setProperty("--primary-muted", rgb(0.14));

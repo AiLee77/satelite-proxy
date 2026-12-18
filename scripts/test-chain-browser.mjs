@@ -14,9 +14,11 @@ try {
     const nodes = ['first','backup','exit'].map(id => ({id, name:id === 'backup' ? 'backup | AnyTLS' : id, subscription_id:'s', subscription_name:'Example', server:'edge.node', protocol:'vless', port:443, tls:{enabled:false}, transport:{type:'tcp'}}));
     const settings = {ui_mode:'pro',locale:'zh',core_type:'singbox',theme:'day',extra_inbounds:[],hero_style:'classic',current_node_id:'first'};
     const chain = {id:'c',name:'Example chain',enabled:false,hops:[{kind:'pool',pool_id:'p'},{kind:'node',node_id:'exit'}]};
-    const pool = {id:'p',name:'flow-' + 'very-long-name-'.repeat(10),selection:{automatic:true,monitor:true},mode:{mode:'subscription',subscription_id:'s'}};
+    const pool = {id:'p',member_key:'all-s-members',name:'flow-' + 'very-long-name-'.repeat(10),selection:{automatic:true,monitor:true},mode:{mode:'subscription',subscription_id:'s'}};
+    window.fixedChain = () => { chain.hops[0] = {kind:'node',node_id:'first'}; status = null; };
     let status = null;
     window.calls = [];
+    window.__exitIp = {ip:'203.0.113.6',countryCode:'HK',viaProxy:true,source:'mock'};
     window.__setMembers = members => { status = {...status, members}; };
     window.__stall = stall => { status = {...status, stall}; };
     window.failover = e => ((window.handlers ??= {})['chain-failover'] ??=[]).forEach(f => f(e));
@@ -34,8 +36,19 @@ try {
           await new Promise(resolve => {window.finishSwitch=resolve;});
           chain.enabled = true;
           settings.current_node_id = 'chain:c';
-          status = {chain_id:'c',members:[['p','backup']],ms:157,reason:'failed',busy:false,excluded:{cooldown:1}};
+          status = {chain_id:'c',members:[],ms:null,reason:'initial',busy:true,excluded:{cooldown:1}};
+          window.publishMember = () => { status = {...status,members:[['p','backup']],ms:157,reason:'failed',busy:false}; };
           return [false,[],[]];
+        }
+        if (cmd === 'check_exit_ip' && window.holdIp) {
+          window.holdIp = false;
+          const answer = structuredClone(window.__exitIp);
+          await new Promise(resolve => { window.releaseIp = resolve; });
+          return answer;
+        }
+        if (cmd === 'check_exit_ip' && window.missOnce) {
+          window.missOnce = false;
+          return null;
         }
         if (cmd === 'optimize_chain') {
           if (args.id !== 'c' || settings.current_node_id !== 'chain:c') throw Error('inactive');
@@ -45,7 +58,7 @@ try {
         return structuredClone(({
           get_settings:settings, get_proxy_status:{...settings,config_apply_failed:!!window.failed,running:true,core_type:'singbox',runtime_source:'generated',core_started_at:window.started ?? null,mixed_port:2080,api_port:19090,up_speed:0,down_speed:0,upload_total:0,download_total:0},
           list_chains:[chain],list_pools:[pool],list_chain_usage:{},node_chain_refs:{first:['c'],backup:['c'],exit:['c']},chain_selection_status:status,
-          list_all_nodes:nodes,list_deleted_nodes:[],list_subscription_nodes:nodes,list_subscriptions:[{id:'s',name:'Example',enabled:true,source_kind:'url'}],
+          list_all_nodes:nodes,list_deleted_nodes:[],list_subscription_nodes:[...nodes,{...nodes[0],id:'filtered',protocol:'unknown'}],list_subscriptions:[{id:'s',name:'Example',enabled:true,source_kind:'url'}],
           get_core_info:{},get_lan_ip:'127.0.0.1', check_exit_ip:window.__exitIp ?? null, check_ip_metadata:{ip:'203.0.113.7'}, measure_chain_latency:157, diagnose_chain:{hops:[{kind:'pool',label:'flow',stale:false,soloMs:40,chainedMs:null},{kind:'node',label:'exit',stale:false,soloMs:90,chainedMs:210}],exit:{geo:{ip:'198.51.100.9',countryCode:'US'}}}, 'plugin:event|listen':1,'plugin:app|version':'1.0.48',
         })[cmd] ?? null);
       },
@@ -56,14 +69,23 @@ try {
   await nav.filter({hasText:/^代理链$/}).click();
   const card = page.locator('.chain-card');
   const pool = page.locator('.chain-pool-row');
+  const height0 = (await card.boundingBox()).height;
+  const probes = () => page.evaluate(() => calls.filter(([c]) => c === 'check_exit_ip').length);
+  const line = text => page.waitForFunction(text => document.querySelector('.chain-card-members')?.textContent.trim() === text, text);
+  const liveLine = ip => line(`落地IP: ${ip} HK 157 ms · 当前出口`);
   await card.getByText('使用此链').click();
   await card.getByText('切换中…').waitFor();
   assert.ok(await card.getByRole('button',{name:'切换中…'}).isDisabled());
   await page.evaluate(()=>window.finishSwitch());
   await card.getByText('使用中').waitFor();
   await card.getByText('使用此链').waitFor();
-  await page.evaluate(()=>window.failover({payload:true}));
-  await page.getByText(/已自动切换到验证通过的成员/).first().waitFor();
+  const members = card.locator('.chain-card-members');
+  await members.getByText('整链测速中…').waitFor();
+  const beforeReady = await probes();
+  await page.evaluate(()=>window.publishMember());
+  await pool.getByText(/backup · 157 ms/).waitFor();
+  await liveLine('203.0.113.6');
+  assert.equal(await probes(), beforeReady+1, 'measure once when the initial member arrives');
   // Pool row: hop role · member · whole-chain latency; no subscription name, reason/exclusions hover-only.
   const rowText = pool.locator('.chain-pool-row-kw');
   assert.equal((await rowText.innerText()).trim(), '第 1 跳前置 · backup · 157 ms');
@@ -72,15 +94,26 @@ try {
   assert.match(tip ?? '', /故障转移/);
   assert.match(tip ?? '', /已排除 cooldown 1/);
   assert.equal(await card.locator('.chain-card-name').innerText(),'Example chain');
-  // The page measured the chain's exit on entry, but the probe returned no
-  // IP: the exit node's name stands in — every chain shows the line, a fixed
-  // chain included. Same layout in and out of use; only the last word differs.
-  const members = card.locator('.chain-card-members');
-  assert.equal(await members.textContent(),'exit · 157 ms · 当前出口');
-  const height0 = (await card.boundingBox()).height;
-  // A failover re-measures once (event-driven): the IP arrives without the home page.
-  await page.evaluate(() => { window.__exitIp = {ip:'203.0.113.7',countryCode:'HK',viaProxy:true,source:'mock'}; window.failover({payload:true}); });
-  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '203.0.113.7 · HK · 157 ms · 当前出口', null, {timeout: 8000});
+  // A change with no event must trigger an independent reading while staying on this page.
+  await page.evaluate(() => { window.__setMembers([['p','first']]); window.__exitIp.ip = '203.0.113.8'; window.missOnce = true; });
+  await liveLine('203.0.113.8');
+  assert.equal(await probes(), beforeReady+3, 'one bounded retry after the first IP lookup missed');
+  // The next path changes while the first request is still in flight.
+  await page.evaluate(() => {
+    window.__exitIp.ip = '203.0.113.9'; window.holdIp = true;
+    window.__setMembers([['p','backup']]); window.failover({payload:true});
+  });
+  await page.waitForFunction(() => !!window.releaseIp);
+  await page.getByText(/已自动切换到验证通过的成员/).first().waitFor();
+  assert.doesNotMatch(await members.textContent(),/203\.0\.113\.8/);
+  await page.evaluate(() => {
+    window.__exitIp.ip = '203.0.113.7'; window.__setMembers([['p','first']]); window.releaseIp();
+  });
+  await liveLine('203.0.113.7');
+  const stable = await probes();
+  await page.waitForTimeout(3200);
+  assert.equal(await probes(), stable, 'unchanged member heartbeat must not remeasure');
+  console.log('PASS chain-only initial member, silent switch, retry, mid-probe switch and stable polling');
   const style = await members.evaluate(el => {
     const css = (sel) => getComputedStyle(el.querySelector(sel));
     const probe = document.createElement('span'); probe.className = 'lat-good'; document.body.append(probe);
@@ -90,7 +123,8 @@ try {
       height: r.height, inside: r.right <= 960, oneLine: el.scrollWidth <= el.clientWidth && Math.round(r.height) <= 20,
       ipMono: (css('.chain-exit-main').fontFamily.includes('monospace') && css('.chain-exit-main').fontVariantNumeric.includes('tabular-nums')), ipWeight: Number(css('.chain-exit-main').fontWeight),
       ipBright: css('.chain-exit-main').color,
-      regionPill: css('.chain-exit-region').borderRadius === '999px' && css('.chain-exit-region').backgroundColor !== 'rgba(0, 0, 0, 0)' && parseFloat(css('.chain-exit-region').fontSize) < parseFloat(css('.chain-exit').fontSize),
+      label: css('.chain-exit-label').color === getComputedStyle(el).color && parseFloat(css('.chain-exit-label').fontSize) < parseFloat(css('.chain-exit').fontSize),
+      regionPill: css('.chain-exit-region').borderRadius === '999px' && css('.chain-exit-region').color === 'rgb(46, 134, 200)' && /0\.15\)/.test(css('.chain-exit-region').backgroundColor) && parseFloat(css('.chain-exit-region').fontSize) < parseFloat(css('.chain-exit').fontSize),
       msColor: css('.chain-exit-ms').color, good,
       stateSmall: parseFloat(css('.chain-exit-state').fontSize) < parseFloat(css('.chain-exit').fontSize) && Number(css('.chain-exit-state').opacity) < 1,
       muted: getComputedStyle(el).color,
@@ -98,19 +132,34 @@ try {
   });
   assert.ok(style.inside && style.oneLine, JSON.stringify(style));
   assert.ok(style.ipMono && style.ipWeight >= 600 && style.ipBright !== style.muted, JSON.stringify(style));
-  assert.ok(style.regionPill && style.msColor === style.good && style.stateSmall, JSON.stringify(style));
+  assert.ok(style.label && style.regionPill && style.msColor === style.good && style.stateSmall, JSON.stringify(style));
   assert.equal((await card.boundingBox()).height, height0, 'the styled line keeps the card height');
-  // A member change invalidates the sample: back to the exit node name, never a stale IP.
-  await page.evaluate(() => { window.__setMembers?.([['p','other']]); });
-  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === 'exit · 157 ms · 当前出口', null, {timeout: 8000});
-  // The home page measures the new path; the card follows.
+  await page.locator('.topnav-theme-btn').last().click();
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('.chain-exit-region')).color === 'rgb(107, 182, 232)');
+  assert.equal((await card.boundingBox()).height,height0);
+  await page.locator('.topnav-theme-btn').first().click();
+  const repeated = await page.evaluate(async () => {
+    const {chainSampleKeys} = await import('/src/chainLive.ts');
+    const chain = {id:'twice', hops:[{kind:'pool',pool_id:'p'},{kind:'pool',pool_id:'p'},{kind:'node',node_id:'exit'}]};
+    const pool = {id:'p',member_key:'set',selection:{automatic:true}};
+    const keys = ids => chainSampleKeys(chain,ids.map(id=>['p',id]),[],[pool]);
+    return [keys(['a']), keys(['a','b']), keys(['a','c'])];
+  });
+  assert.ok(!repeated[0].ready && repeated[1].ready && repeated[2].ready);
+  assert.notEqual(repeated[1].pathKey,repeated[2].pathKey);
+  console.log('PASS sky-blue pill in both themes and repeated pool hops');
+  // Dashboard sees fewer nodes than the editor. Hold the page's own new probe
+  // to prove the dashboard reading is reusable before that probe completes.
+  await page.evaluate(() => { window.__exitIp.ip = '203.0.113.10'; });
   await nav.filter({hasText:/^概览$/}).click();
-  await page.locator('.dashboard-page').first().waitFor();
-  await page.waitForFunction(() => window.calls.filter(([c]) => c === 'check_exit_ip').length >= 3);
-  await page.waitForTimeout(400);
+  await page.locator('.exit-summary').getByText('203.0.113.10').waitFor();
+  await page.evaluate(() => { window.__exitIp.ip = '203.0.113.7'; window.holdIp = true; delete window.releaseIp; });
   await nav.filter({hasText:/^代理链$/}).click();
-  await card.getByText('使用中').waitFor();
-  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '203.0.113.7 · HK · 157 ms · 当前出口', null, {timeout: 8000});
+  await page.waitForFunction(() => !!window.releaseIp);
+  await liveLine('203.0.113.10');
+  await page.evaluate(()=>window.releaseIp());
+  await liveLine('203.0.113.7');
+  console.log('PASS shared pool keys with filtered nodes and independent page entry probe');
   const colors = await page.locator('.chain-pool-row .pill,.chain-active,.chain-card-badges .glass-btn').evaluateAll(els => els.map(el => {
     const css = getComputedStyle(el);
     return [css.backgroundColor, css.color, css.borderRadius, css.opacity];
@@ -137,7 +186,7 @@ try {
   // why and when it retries, in place of the state word — no modal, same height.
   await page.evaluate(() => window.__stall({cause:'failed',cooling:2,total:2,retry_at:Math.floor(Date.now()/1000) + 719}));
   await page.waitForFunction(() => /候选 2 条全部检测失败 · 约 12 分钟后重试$/.test(document.querySelector('.chain-card-members')?.textContent ?? ''), null, {timeout: 8000});
-  assert.match(await members.textContent(), /^203\.0\.113\.7 · HK · 157 ms · /);
+  assert.match(await members.textContent(), /^落地IP: 203\.0\.113\.7 HK 157 ms · /);
   assert.equal((await card.boundingBox()).height, height0);
   assert.ok(await page.evaluate(() => !document.querySelector('.modal-backdrop')), 'a stall never opens a modal');
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.chain-card-members .chain-exit-state')).color), await page.evaluate(() => { const p = document.createElement('span'); p.style.color = 'var(--danger)'; document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; }));
@@ -155,24 +204,23 @@ try {
   assert.ok(await members.evaluate(el => el.scrollWidth <= el.clientWidth &&
     el.querySelector('.chain-exit-state').getBoundingClientRect().right <= el.getBoundingClientRect().right + 1));
   await page.evaluate(() => { window.__exitIp.ip = '203.0.113.7'; window.__stall(null); window.failover({payload:true}); });
-  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '203.0.113.7 · HK · 157 ms · 当前出口', null, {timeout: 8000});
+  await liveLine('203.0.113.7');
   // 「检测」: the diagnosis's real exit and whole-chain latency fill the line.
   await card.locator('.chain-test').click();
   await page.locator('.chain-diag-modal').getByRole('button',{name:'开始诊断'}).click();
-  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '198.51.100.9 · US · 210 ms · 当前出口', null, {timeout: 8000});
+  await line('落地IP: 198.51.100.9 US 210 ms · 当前出口');
   assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector('.chain-card-members .chain-exit-ms')).color), await page.evaluate(() => { const p = document.createElement('span'); p.className = 'lat-ok'; document.body.append(p); const c = getComputedStyle(p).color; p.remove(); return c; }), '210 ms takes the node latency "ok" color');
   await page.locator('.chain-diag-modal .icon-btn').click();
   // Away from the chain: the same reading, marked as the last one.
   await page.evaluate(() => { window.__select('first'); window.coreStatus({event:'core-status-changed', payload:{running:true}}); });
   await card.getByText('已启用').waitFor();
-  await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '198.51.100.9 · US · 210 ms · 上次实测', null, {timeout: 8000});
+  await line('落地IP: 198.51.100.9 US 210 ms · 上次实测');
   assert.equal((await card.boundingBox()).height, height0);
   // Another core session: manual pools pick their member again on regeneration,
   // so a reading of the previous core is void.
   await page.evaluate(() => { window.started = 1; window.coreStatus({event:'core-status-changed', payload:{running:true}}); });
   await page.waitForFunction(() => document.querySelector('.chain-card-members')?.textContent === '未测', null, {timeout: 8000});
   assert.equal((await card.boundingBox()).height, height0);
-  const probes = () => page.evaluate(() => calls.filter(([c]) => c === 'check_exit_ip').length);
   const beforeFailure = await probes();
   await page.evaluate(async () => {
     window.__select('chain:c');
@@ -202,6 +250,11 @@ try {
   assert.equal(deletion.id,'backup');
   assert.deepEqual(deletion.confirmedChains,['c']);
   console.log('PASS reference and confirmation');
+  await page.evaluate(() => { window.fixedChain(); window.__exitIp.ip = '203.0.113.11'; });
+  await nav.filter({hasText:/^代理链$/}).click();
+  await liveLine('203.0.113.11');
+  assert.equal((await card.boundingBox()).height, height0);
+  console.log('PASS fixed chain on entry, card height',height0);
 } finally { await browser.close(); }
 
 // Only the chain mock module. Never launch the desktop binary or a proxy core.

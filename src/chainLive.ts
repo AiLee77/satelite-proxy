@@ -1,4 +1,4 @@
-import type { ChainHop, NodePool, ProxyChain, ProxyNode, ProxyStatus } from "./types";
+import type { NodePool, ProxyChain, ProxyNode, ProxyStatus } from "./types";
 
 export function exitScope(status: ProxyStatus | null) {
   return JSON.stringify([status?.mix_mode, [...(status?.enabled_subscription_ids ?? [])].sort()]);
@@ -50,24 +50,36 @@ export function poolMemberIds(pool: Pick<NodePool, "mode">, nodes: readonly Prox
  *    membership change yields a new key, so the old IP is dropped at once.
  *  - `pathKey`: the concrete path — fixed nodes, plus the member each pool
  *    actually uses right now (`members` = `[pool, node]` pairs of the live
- *    selection; a pool without a live member falls back to its member set,
- *    which is exact for manual pools). A failover changes it, so a reading
- *    never follows a member it was not measured on. */
+ *    selection). Manual pools use their member set. An automatic hop without
+ *    its member is not ready for a live reading. */
 export function chainSampleKeys(
   chain: Pick<ProxyChain, "id" | "hops">,
   members: readonly (readonly [string, string])[],
   nodes: readonly ProxyNode[],
-  pools: readonly Pick<NodePool, "id" | "mode">[],
-): { defKey: string; pathKey: string } {
-  const set = (poolId: string) => {
-    const pool = pools.find(p => p.id === poolId);
-    return pool ? poolMemberIds(pool, nodes).join(",") : "";
-  };
-  const path = (hop: ChainHop) => hop.kind === "node"
-    ? `n:${hop.node_id}`
-    : `m:${members.find(([pool]) => pool === hop.pool_id)?.[1] ?? set(hop.pool_id)}`;
-  const hops = chain.hops.map(hop => hop.kind === "node" ? `n:${hop.node_id}` : `p:${hop.pool_id}:${set(hop.pool_id)}`);
-  return { defKey: hops.join("|"), pathKey: chain.hops.map(path).join("|") };
+  pools: readonly NodePool[],
+): { defKey: string; pathKey: string; ready: boolean } {
+  const path: string[] = [];
+  // The engine returns one pair per automatic hop, in hop order. A pool
+  // used twice can select two different nodes on the same chain.
+  const remaining = [...members];
+  let ready = true;
+  const hops = chain.hops.map((hop, index) => {
+    if (hop.kind === "node") {
+      path.push(`n:${hop.node_id}`);
+      return `n:${hop.node_id}`;
+    }
+    const pool = pools.find(p => p.id === hop.pool_id);
+    // list_all_nodes is filtered on the dashboard. The full membership digest
+    // is identical on both pages, including disabled and unsupported nodes.
+    const set = pool?.member_key ?? (pool ? poolMemberIds(pool, nodes).join(",") : "");
+    const automatic = !!pool?.selection?.automatic && (index < chain.hops.length - 1 || !!pool.selection.allow_exit);
+    const position = automatic ? remaining.findIndex(([id]) => id === hop.pool_id) : -1;
+    const member = position < 0 ? undefined : remaining.splice(position, 1)[0][1];
+    if (!pool || (automatic && !member)) ready = false;
+    path.push(automatic ? `m:${member ?? ""}` : `s:${set}`);
+    return `p:${hop.pool_id}:${automatic}:${set}`;
+  });
+  return { defKey: hops.join("|"), pathKey: path.join("|"), ready };
 }
 
 /** Last reading per chain id. One entry per chain: a chain has at most one

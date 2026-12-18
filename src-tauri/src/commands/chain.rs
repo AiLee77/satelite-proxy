@@ -13,10 +13,22 @@ fn apply_running(app: &AppHandle) {
     crate::rule_apply::request_restart(app.clone(), Vec::new());
 }
 
+#[derive(serde::Serialize)]
+pub struct ListedPool {
+    #[serde(flatten)]
+    pool: NodePool,
+    member_key: String,
+}
+
 #[tauri::command(async)]
-pub fn list_pools(state: State<'_, AppState>) -> Result<Vec<NodePool>, String> {
+pub fn list_pools(state: State<'_, AppState>) -> Result<Vec<ListedPool>, String> {
     state
-        .with_store(|store| Ok(store.pools.clone()))
+        .with_store(|store| {
+            Ok(store.pools.iter().map(|pool| ListedPool {
+                pool: pool.clone(),
+                member_key: store.pool_member_key(&pool.mode),
+            }).collect())
+        })
         .map_err(|e| e.to_string())
 }
 

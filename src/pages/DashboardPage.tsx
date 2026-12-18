@@ -783,7 +783,7 @@ export function DashboardPage({
         const ms = await measureChainLatency(chainIdOf(currentNodeId));
         const status = await chainSelectionStatus().catch(() => null);
         if (delayVersion.current !== version) return;
-        if (status?.chain_id === chainIdOf(currentNodeId) && status.members.length) setChainMembers(status.members);
+        setChainMembers(status?.chain_id === chainIdOf(currentNodeId) ? status.members : []);
         if (delayVersion.current === version) setChainDelay({ id: currentNodeId, ms });
       } catch {
         if (delayVersion.current === version) setChainDelay({ id: currentNodeId, ms: null });
@@ -936,7 +936,8 @@ export function DashboardPage({
   const measuredChain = currentChain && currentNodeId === `chain:${currentChain.id}` ? currentChain : null;
   useEffect(() => {
     if (!measuredChain || !exitIp?.viaProxy || !exitIp.ip || chainDelay?.id !== currentNodeId) return;
-    const { defKey, pathKey } = chainSampleKeys(measuredChain, chainMembers, nodes, chainPools);
+    const { defKey, pathKey, ready } = chainSampleKeys(measuredChain, chainMembers, nodes, chainPools);
+    if (!ready) return;
     rememberChainSample(measuredChain.id, { defKey, pathKey, exit: { ip: exitIp.ip, countryCode: exitIp.countryCode }, ms: chainDelay.ms, session: coreSession });
   }, [measuredChain, currentNodeId, running, chainDelay, exitIp, chainMembers, nodes, chainPools, coreSession]);
   // A background failover changed the path under the selection: drop the

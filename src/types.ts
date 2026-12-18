@@ -1025,6 +1025,8 @@ export interface ChainStall {
   retry_at?: number | null;
 }
 export interface NodePool {
+  /** Stable digest of the full member set, supplied by list_pools. */
+  member_key?: string;
   selection?: PoolSelection;
   id: string;
   name: string;

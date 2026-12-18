@@ -1445,6 +1445,29 @@ impl AppStore {
         self.selected_nodes_by_subscription.remove(subscription_id);
     }
 
+    fn pool_member_ids<'a>(&'a self, mode: &'a PoolMode) -> impl Iterator<Item = &'a str> {
+        self.nodes.iter().filter(move |n| match mode {
+            PoolMode::Explicit { node_ids } => node_ids.contains(&n.node.id),
+            PoolMode::Subscription { subscription_id } => n.subscription_id == *subscription_id,
+            PoolMode::Keyword { include, exclude } => {
+                crate::domain::name_matches_keywords(&n.node.name, include, exclude)
+            }
+        }).map(|n| n.node.id.as_str())
+    }
+
+    /// Both pages need the same membership even when their node lists are filtered differently.
+    pub(crate) fn pool_member_key(&self, mode: &PoolMode) -> String {
+        use sha2::{Digest, Sha256};
+        let mut ids: Vec<_> = self.pool_member_ids(mode).collect();
+        ids.sort_unstable();
+        let mut hash = Sha256::new();
+        for id in ids {
+            hash.update((id.len() as u64).to_be_bytes());
+            hash.update(id.as_bytes());
+        }
+        hex::encode(hash.finalize())
+    }
+
     pub fn node_chain_refs(&self) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
         let mut refs = std::collections::BTreeMap::<String, std::collections::BTreeSet<String>>::new();
         for chain in &self.chains {
@@ -1453,13 +1476,8 @@ impl AppStore {
                     ChainHop::Node { node_id } => { refs.entry(node_id.clone()).or_default().insert(chain.id.clone()); }
                     ChainHop::Pool { pool_id } => {
                         let Some(pool) = self.pools.iter().find(|p| p.id == *pool_id) else { continue };
-                        for n in &self.nodes {
-                            let matches = match &pool.mode {
-                                PoolMode::Explicit { node_ids } => node_ids.contains(&n.node.id),
-                                PoolMode::Subscription { subscription_id } => n.subscription_id == *subscription_id,
-                                PoolMode::Keyword { include, exclude } => crate::domain::name_matches_keywords(&n.node.name, include, exclude),
-                            };
-                            if matches { refs.entry(n.node.id.clone()).or_default().insert(chain.id.clone()); }
+                        for id in self.pool_member_ids(&pool.mode) {
+                            refs.entry(id.to_owned()).or_default().insert(chain.id.clone());
                         }
                     }
                 }
@@ -5357,6 +5375,25 @@ mod tests {
             latency_method: None,
             latency_error: None,
         }
+    }
+
+    #[test]
+    fn pool_member_keys_follow_membership_across_views() {
+        let mut store = AppStore::default();
+        store.nodes = vec![stored_node("s", "a"), stored_node("s", "b")];
+        let mode = PoolMode::Subscription { subscription_id: "s".into() };
+        let key = store.pool_member_key(&mode);
+        store.nodes.reverse();
+        store.nodes[0].node.latency_ms = Some(90);
+        store.nodes.push(stored_node("other", "c"));
+        assert_eq!(store.pool_member_key(&mode), key);
+        store.nodes[0].node.id = "replacement".into();
+        assert_ne!(store.pool_member_key(&mode), key);
+        let keyword = PoolMode::Keyword { include: vec!["c".into()], exclude: vec![] };
+        let explicit = PoolMode::Explicit { node_ids: vec!["c".into()] };
+        assert_eq!(store.pool_member_key(&keyword), store.pool_member_key(&explicit));
+        store.nodes[2].node.name = "renamed".into();
+        assert_ne!(store.pool_member_key(&keyword), store.pool_member_key(&explicit));
     }
 
     #[test]
