@@ -35,6 +35,9 @@ const MAIN_GROUP: &str = "proxy";
 /// mihomo url-test probe defaults.
 const PROBE_INTERVAL_SECS: u64 = 60;
 const PROBE_TOLERANCE_MS: u32 = 50;
+const WARP_AUTO_GROUP: &str = "⚡ 自动选择";
+const WARP_AUTO_INTERVAL_SECS: u64 = 300;
+const DEFAULT_PROBE_URL: &str = "https://www.gstatic.com/generate_204";
 
 #[derive(Debug)]
 pub struct BuiltMihomoConfig {
@@ -60,13 +63,24 @@ fn warp_member(node: &ProxyNode, map: &Mapping) -> bool {
                 && map.get("amnezia-wg-option").is_some_and(Yaml::is_mapping)))
 }
 
+/// Keep private sidecar dependencies and refresh comparisons on the same
+/// eligibility and raw mapping path as the emitted groups.
+pub(crate) fn warp_member_mapping(node: &ProxyNode) -> Option<Mapping> {
+    if !matches!(node.protocol, Protocol::WireGuard | Protocol::Masque) {
+        return None;
+    }
+    let map = mihomo_proxy_mapping(node).ok()?;
+    warp_member(node, &map).then_some(map)
+}
+
 /// Resolve references in the actual emission set, not the global node list.
 /// A group belongs to one subscription even in Mix; neither a same-named
 /// proxy nor a user template group may hijack the VPN Gate dialer.
 fn resolve_dialers(
     entries: &mut Vec<(&ProxyNode, Mapping)>,
     owners: &HashMap<String, String>,
-    mut taken: HashSet<String>,
+    taken: HashSet<String>,
+    probe_url: &str,
     skipped: &mut Vec<String>,
 ) -> Vec<Mapping> {
     if !entries.iter().any(|(_, m)| m.contains_key("dialer-proxy")) {
@@ -88,7 +102,17 @@ fn resolve_dialers(
     let tags: Vec<_> = entries.iter().map(|(n, _)| outbound_tag(n)).collect();
     let mut groups = Vec::new();
     let mut group_names = HashMap::new();
-    let mut suffix = 1;
+    // Allocate the pair together, skipping suffixes reserved by templates.
+    let mut suffix = 0;
+    let mut next_pair = || loop {
+        suffix += 1;
+        let tail = if suffix == 1 { String::new() } else { format!(" #{suffix}") };
+        let select = format!("{WARP_GROUP}{tail}");
+        let auto = format!("{WARP_AUTO_GROUP}{tail}");
+        if !taken.contains(&select) && !taken.contains(&auto) {
+            break (select, auto);
+        }
+    };
     let mut ready = Vec::new();
     let mut dependents = vec![Vec::new(); entries.len()];
     for (i, (node, map)) in entries.iter_mut().enumerate() {
@@ -101,12 +125,12 @@ fn resolve_dialers(
             let Some(sub) = owner(node) else { continue };
             let Some(pool) = members.get(sub) else { continue };
             let name = group_names.entry(sub).or_insert_with(|| {
-                let mut name = WARP_GROUP.to_string();
-                while !taken.insert(name.clone()) {
-                    suffix += 1;
-                    name = format!("{WARP_GROUP} #{suffix}");
-                }
-                groups.push(select_group(&name, pool.clone(), None));
+                let (name, auto_name) = next_pair();
+                let mut auto = url_test_group(&auto_name, pool.clone(), probe_url);
+                auto.insert(str_yaml("interval"), num_yaml(WARP_AUTO_INTERVAL_SECS));
+                auto.insert(str_yaml("lazy"), Yaml::Bool(false));
+                groups.push(auto);
+                groups.push(select_group(&name, pool.clone(), Some(&auto_name)));
                 name
             });
             map.insert(str_yaml("dialer-proxy"), str_yaml(name));
@@ -194,8 +218,14 @@ pub fn build_mihomo_config(
         .flatten()
         .map(|g| g.name.clone())
         .collect();
-    let dialer_groups =
-        resolve_dialers(&mut entries, &opts.node_subscriptions, reserved, &mut skipped);
+    let probe_url = probe_url_or_default(&opts.probe_url);
+    let dialer_groups = resolve_dialers(
+        &mut entries,
+        &opts.node_subscriptions,
+        reserved,
+        probe_url,
+        &mut skipped,
+    );
     let (emitted, proxies): (Vec<_>, Vec<_>) = entries
         .into_iter()
         .map(|(node, map)| (node.clone(), map))
@@ -222,9 +252,8 @@ pub fn build_mihomo_config(
     // kernel mode). Otherwise a select group ordered with the current node
     // first so mihomo's initial `now` matches our persisted selection.
     let mut groups: Vec<Mapping> = Vec::new();
-    let probe_url = probe_url_or_default(opts);
     if opts.auto_select.is_kernel() {
-        groups.push(url_test_group(MAIN_GROUP, tags.clone(), &probe_url));
+        groups.push(url_test_group(MAIN_GROUP, tags.clone(), probe_url));
     } else {
         groups.push(select_group(MAIN_GROUP, tags.clone(), Some(&selected_tag)));
     }
@@ -409,6 +438,7 @@ pub fn build_mihomo_sidecar_config(
     entries: &[(ProxyNode, u16)],
     ordinary: &[ProxyNode],
     owners: &HashMap<String, String>,
+    probe_url: &str,
 ) -> AppResult<BuiltMihomoConfig> {
     if entries.is_empty() {
         return Err(AppError::Config(
@@ -443,20 +473,24 @@ pub fn build_mihomo_sidecar_config(
     if !needed.is_empty() {
         let delegated: HashSet<_> = entries.iter().map(|(n, _)| &n.id).collect();
         for n in ordinary {
-            if matches!(n.protocol, Protocol::WireGuard | Protocol::Masque)
-                && !delegated.contains(&n.id)
-                && owners.get(&n.id).is_some_and(|s| needed.contains(s))
-            {
-                if let Ok(map) = mihomo_proxy_mapping(n) {
-                    if warp_member(n, &map) {
-                        mapped.push((n, map));
-                    }
+            if !delegated.contains(&n.id) && owners.get(&n.id).is_some_and(|s| needed.contains(s)) {
+                if let Some(map) = warp_member_mapping(n) {
+                    mapped.push((n, map));
                 }
             }
         }
+        // A delegated MASQUE must not jump ahead of a private AmneziaWG.
+        let order: HashMap<_, _> = ordinary.iter().enumerate().map(|(i, n)| (&n.id, i)).collect();
+        mapped.sort_by_key(|(n, _)| order.get(&n.id).copied().unwrap_or(usize::MAX));
     }
     let has_dialer = mapped.iter().any(|(_, m)| m.contains_key("dialer-proxy"));
-    let groups = resolve_dialers(&mut mapped, owners, HashSet::new(), &mut skipped);
+    let groups = resolve_dialers(
+        &mut mapped,
+        owners,
+        HashSet::new(),
+        probe_url_or_default(probe_url),
+        &mut skipped,
+    );
     let emitted: HashSet<_> = mapped.iter().map(|(n, _)| &n.id).collect();
     for (node, port) in entries {
         let tag = outbound_tag(node);
@@ -660,13 +694,9 @@ fn num_yaml(n: u64) -> Yaml {
     Yaml::Number(n.into())
 }
 
-fn probe_url_or_default(opts: &BuildOptions) -> String {
-    let url = opts.probe_url.trim();
-    if url.is_empty() {
-        "https://www.gstatic.com/generate_204".to_string()
-    } else {
-        url.to_string()
-    }
+fn probe_url_or_default(url: &str) -> &str {
+    let url = url.trim();
+    if url.is_empty() { DEFAULT_PROBE_URL } else { url }
 }
 
 fn select_group(name: &str, mut members: Vec<String>, default_first: Option<&str>) -> Mapping {
@@ -2355,7 +2385,7 @@ dialer-proxy: 不存在的节点
     }
 
     fn bare_sidecar(entries: &[(ProxyNode, u16)]) -> AppResult<BuiltMihomoConfig> {
-        build_mihomo_sidecar_config(entries, &[], &HashMap::new())
+        build_mihomo_sidecar_config(entries, &[], &HashMap::new(), "")
     }
 
     #[test]
@@ -2418,11 +2448,20 @@ dialer-proxy: 不存在的节点
         imported.nodes
     }
 
-    fn assert_warp_group(doc: &Yaml, nodes: &[ProxyNode], name: &str) {
+    fn assert_warp_group(doc: &Yaml, nodes: &[ProxyNode], name: &str, auto_name: &str) {
         let group = pool_group(doc, name);
         assert_eq!(group["type"], "select");
         let members = group["proxies"].as_sequence().unwrap();
-        assert_eq!(members.len(), 2);
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0], str_yaml(auto_name), "select defaults to the auto group");
+        let auto = pool_group(doc, auto_name);
+        assert_eq!(auto["type"], "url-test");
+        assert_eq!(auto["interval"], 300);
+        assert_eq!(auto["tolerance"], 50);
+        assert_eq!(auto["lazy"], false);
+        let auto_members = auto["proxies"].as_sequence().unwrap();
+        assert_eq!(auto_members, &members[1..]);
+        assert_eq!(auto_members, &[str_yaml(&outbound_tag(&nodes[1])), str_yaml(&outbound_tag(&nodes[2]))]);
         let original: Yaml = serde_yaml::from_str(WARP_MOCK).unwrap();
         for (i, node) in nodes[..3].iter().enumerate() {
             let tag = outbound_tag(node);
@@ -2433,6 +2472,9 @@ dialer-proxy: 不存在的节点
             let mut expected = original["proxies"][i].clone();
             expected["name"] = str_yaml(&tag);
             if i == 0 {
+                for field in ["ping", "handshake-timeout", "comp-lzo", "data-ciphers"] {
+                    assert!(matching[0].get(field).is_some(), "missing OpenVPN {field}");
+                }
                 expected["dialer-proxy"] = str_yaml(name);
             }
             assert_eq!(matching[0], &expected);
@@ -2453,23 +2495,80 @@ dialer-proxy: 不存在的节点
             opts.node_subscriptions.insert(n.id.clone(), owner.into());
         }
         let main = parse(&build_mihomo_config(&nodes, &opts).unwrap());
-        assert_warp_group(&main, &a, WARP_GROUP);
-        assert_warp_group(&main, &b, "🚀 节点选择 #2");
+        assert_warp_group(&main, &a, WARP_GROUP, WARP_AUTO_GROUP);
+        assert_warp_group(&main, &b, "🚀 节点选择 #2", "⚡ 自动选择 #2");
         let mut delegated = vec![(a[0].clone(), 20890)];
         let side = parse(&build_mihomo_sidecar_config(
-            &delegated, &nodes, &opts.node_subscriptions,
+            &delegated, &nodes, &opts.node_subscriptions, &opts.probe_url,
         ).unwrap());
-        assert_warp_group(&side, &a, WARP_GROUP);
+        assert_warp_group(&side, &a, WARP_GROUP, WARP_AUTO_GROUP);
         assert_eq!(proxies_of(&side).len(), 3);
         assert_eq!(side["listeners"].as_sequence().unwrap().len(), 1);
         assert_eq!(side["listeners"][0]["proxy"], outbound_tag(&a[0]));
         delegated.extend([(b[0].clone(), 20891), (b[2].clone(), 20892)]);
         let side = parse(&build_mihomo_sidecar_config(
-            &delegated, &nodes, &opts.node_subscriptions,
+            &delegated, &nodes, &opts.node_subscriptions, &opts.probe_url,
         ).unwrap());
-        assert_warp_group(&side, &a, WARP_GROUP);
-        assert_warp_group(&side, &b, "🚀 节点选择 #2");
+        assert_warp_group(&side, &a, WARP_GROUP, WARP_AUTO_GROUP);
+        assert_warp_group(&side, &b, "🚀 节点选择 #2", "⚡ 自动选择 #2");
         assert_eq!(proxies_of(&side).len(), 6);
+    }
+
+    #[test]
+    fn warp_mock_first_front_failure_refresh_and_delete() {
+        // Model only the selector default and URL-test health input. No core or network.
+        fn mock_pick(doc: &Yaml, delays: &HashMap<String, u32>) -> Option<String> {
+            let exit = doc["proxies"].as_sequence()?.iter().find(|p| p["type"] == "openvpn")?;
+            let select = pool_group(doc, exit["dialer-proxy"].as_str()?);
+            let auto = pool_group(doc, select["proxies"][0].as_str()?);
+            assert_eq!(auto["type"], "url-test");
+            assert_eq!(auto["lazy"], false);
+            auto["proxies"].as_sequence()?.iter().filter_map(Yaml::as_str)
+                .filter_map(|tag| delays.get(tag).map(|ms| (*ms, tag)))
+                .min().map(|(_, tag)| tag.to_owned())
+        }
+        let mut store = crate::storage::AppStore::default();
+        let refresh = |store: &mut crate::storage::AppStore, body: &str| {
+            let import = crate::services::import::import_from_text(None, body.into(), Some("warp".into())).unwrap();
+            store.upsert_subscription(import.subscription, import.nodes).unwrap();
+        };
+        let docs = |store: &crate::storage::AppStore| {
+            let nodes = store.generation_ordinary_nodes();
+            let mut opts = default_opts();
+            opts.node_subscriptions = store.generation_node_subscriptions();
+            opts.probe_url = "https://probe.invalid/204".into();
+            let main = build_mihomo_config(&nodes, &opts).unwrap();
+            let side = build_mihomo_sidecar_config(
+                &[(nodes[0].clone(), 20890)], &nodes, &opts.node_subscriptions, &opts.probe_url,
+            ).unwrap();
+            [parse(&main), parse(&side)]
+        };
+        refresh(&mut store, WARP_MOCK);
+        let nodes = store.generation_ordinary_nodes();
+        let first = outbound_tag(&nodes[1]);
+        let backup = outbound_tag(&nodes[2]);
+        for doc in docs(&store) {
+            assert_eq!(pool_group(&doc, WARP_AUTO_GROUP)["url"], "https://probe.invalid/204");
+            let mut delays = HashMap::from([(first.clone(), 30), (backup.clone(), 100)]);
+            assert_eq!(mock_pick(&doc, &delays), Some(first.clone()));
+            delays.remove(&first);
+            assert_eq!(mock_pick(&doc, &delays), Some(backup.clone()));
+        }
+        let rotated = WARP_MOCK.replace("masque.example.test", "new.example.test");
+        refresh(&mut store, &rotated);
+        let new_tag = outbound_tag(&store.generation_ordinary_nodes()[2]);
+        assert_ne!(new_tag, backup);
+        for doc in docs(&store) {
+            assert_eq!(pool_group(&doc, WARP_AUTO_GROUP)["proxies"], dns_seq(&[first.clone(), new_tag.clone()]));
+            assert!(!proxies_of(&doc).iter().any(|p| p["name"] == backup));
+        }
+        store.delete_node_permanently(&nodes[1].id).unwrap();
+        refresh(&mut store, &rotated);
+        for doc in docs(&store) {
+            assert_eq!(pool_group(&doc, WARP_AUTO_GROUP)["proxies"], dns_seq(std::slice::from_ref(&new_tag)));
+            assert_eq!(pool_group(&doc, WARP_GROUP)["proxies"], dns_seq(&[WARP_AUTO_GROUP.into(), new_tag.clone()]));
+            assert!(!proxies_of(&doc).iter().any(|p| p["name"] == first));
+        }
     }
 
     #[test]
@@ -2485,7 +2584,7 @@ dialer-proxy: 不存在的节点
         assert_eq!(proxies_of(&main).len(), 1);
         assert_eq!(main["proxies"][0]["name"], outbound_tag(&other));
         let side = parse(&build_mihomo_sidecar_config(
-            &[(exit.clone(), 20890)], &ordinary, &opts.node_subscriptions,
+            &[(exit.clone(), 20890)], &ordinary, &opts.node_subscriptions, &opts.probe_url,
         ).unwrap());
         assert!(proxies_of(&side).is_empty());
         assert!(side.get("proxy-groups").is_none());

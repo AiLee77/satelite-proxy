@@ -1529,7 +1529,12 @@ impl Runtime {
                 write_xray_sidecar_config(app_data_dir, &built)?
             }
             CoreKind::Mihomo => {
-                let built = build_mihomo_sidecar_config(&entries, nodes, &opts.node_subscriptions)?;
+                let built = build_mihomo_sidecar_config(
+                    &entries,
+                    nodes,
+                    &opts.node_subscriptions,
+                    &opts.probe_url,
+                )?;
                 write_mihomo_sidecar_config(app_data_dir, &built.yaml)?
             }
             CoreKind::SingBox => {

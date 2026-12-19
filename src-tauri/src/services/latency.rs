@@ -37,6 +37,10 @@ use tokio::time::timeout;
 const DEFAULT_TIMEOUT_MS: u64 = 5000;
 const DEFAULT_CONCURRENCY: usize = 30;
 const GLOBAL_CONCURRENCY: usize = 30;
+/// OpenVPN needs a full outer-tunnel + control-channel handshake before a
+/// request can run. Ordinary nodes keep the caller's 3s UI budget.
+const OPENVPN_PROBE_TIMEOUT_MS: u64 = 15_000;
+const OPENVPN_MAX_TUNNELS: usize = 5;
 /// Shared probe-result TTL (successes; failures use [`FAILURE_CACHE_TTL`]).
 /// This is also what smart_switch's background ranking/health probes read —
 /// kept short (30s) so a "cached" number never lingers long.
@@ -47,6 +51,38 @@ const CACHE_TRIM_TO: usize = 3072;
 
 static GLOBAL_SEMAPHORE: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(GLOBAL_CONCURRENCY)));
+static OPENVPN_SEMAPHORE: LazyLock<Arc<Semaphore>> =
+    LazyLock::new(|| Arc::new(Semaphore::new(OPENVPN_MAX_TUNNELS)));
+
+async fn openvpn_probe_permit() -> tokio::sync::OwnedSemaphorePermit {
+    Arc::clone(&OPENVPN_SEMAPHORE)
+        .acquire_owned()
+        .await
+        .expect("openvpn probe semaphore")
+}
+
+fn is_openvpn_node(node: &ProxyNode) -> bool {
+    node.protocol == crate::domain::Protocol::Unknown
+        && node
+            .source
+            .as_deref()
+            .is_some_and(|source| source.eq_ignore_ascii_case("openvpn"))
+}
+
+/// OpenVPN rescued from Clash raw passthrough can be UDP or TCP. UDP has no
+/// TCP handshake to ping, so a direct-connect ping would be a false timeout.
+fn openvpn_over_udp(node: &ProxyNode) -> bool {
+    if !is_openvpn_node(node) {
+        return false;
+    }
+    // `udp: true` advertises relay capability, not the tunnel transport.
+    let Some(raw) = node.raw.as_deref() else { return false };
+    let Ok(map) = serde_yaml::from_str::<serde_yaml::Mapping>(raw) else { return false };
+    map.get("protocol")
+        .and_then(serde_yaml::Value::as_str)
+        .is_some_and(|p| matches!(p.trim().to_ascii_lowercase().as_str(), "udp" | "udp4" | "udp6"))
+}
+
 struct ProbeCache {
     entries: HashMap<String, (Instant, LatencyResult)>,
     last_prune: Instant,
@@ -201,7 +237,7 @@ pub async fn ping_nodes_streaming(
     )
     .await?;
     for r in &mut results {
-        if r.method == "unsupported" {
+        if r.method == "unsupported" && r.error.as_deref().is_some_and(|e| e.starts_with("core not running")) {
             r.error =
                 Some("QUIC-only protocol: no TCP port to ping — use the real-latency test with the core running".into());
         }
@@ -230,7 +266,7 @@ pub async fn probe_nodes_ranked(
     let mut tcp_nodes = Vec::new();
     let mut udp_nodes = Vec::new();
     for node in nodes {
-        if node.protocol.is_udp_only() {
+        if node.protocol.is_udp_only() || openvpn_over_udp(node) {
             udp_nodes.push(node.clone());
         } else {
             tcp_nodes.push(node.clone());
@@ -300,19 +336,30 @@ fn spawn_probe_task(
         // mode). UDP-only protocols cannot fall back at all — report that
         // explicitly instead of a TCP probe that can only ever time out.
         let use_clash = clash.is_some();
-        if node.protocol.is_udp_only() && clash.is_none() {
+        let openvpn = is_openvpn_node(&node);
+        if !use_clash && (node.protocol.is_udp_only() || openvpn_over_udp(&node)) {
+            let note = if openvpn {
+                "OpenVPN over UDP: TCP ping not applicable — use real latency with the core running"
+            } else {
+                "core not running: start the proxy to test this protocol"
+            };
             return (
                 index,
                 LatencyResult {
                     id,
                     name,
                     latency_ms: None,
-                    error: Some("core not running: start the proxy to test this protocol".into()),
+                    error: Some(note.into()),
                     tested_at: now_secs(),
                     method: "unsupported".into(),
                 },
             );
         }
+        let timeout_ms = if use_clash && openvpn {
+            OPENVPN_PROBE_TIMEOUT_MS
+        } else {
+            timeout_ms
+        };
         let key = if use_clash {
             let api = clash.as_ref().expect("checked by use_clash");
             format!(
@@ -321,6 +368,11 @@ fn spawn_probe_task(
             )
         } else {
             format!("tcp|{id}|{server}|{port}|{timeout_ms}")
+        };
+        let _openvpn_permit = if use_clash && openvpn {
+            Some(openvpn_probe_permit().await)
+        } else {
+            None
         };
         let result = probe_coalesced(key, use_cache, move || async move {
             if use_clash {
@@ -481,8 +533,6 @@ async fn probe_clash(
         })
         .await
         .unwrap_or_else(|e| Err(format!("join: {e}"))),
-        // Custom profile — whether the core reports unified delay is not
-        // known: two URL tests, the second preferred, as before.
         None => tokio::task::spawn_blocking(move || {
             let first = api.delay(&tag, &probe_url, timeout_ms);
             let second = api.delay(&tag, &probe_url, timeout_ms);
@@ -1300,6 +1350,130 @@ mod tests {
             measured.len(),
             "one connection per node — a second one means the warm request was measured cold"
         );
+    }
+
+    fn openvpn_probe_node(protocol: &str) -> ProxyNode {
+        let mut node = crate::subscription::parse_clash_yaml(include_str!(
+            "../../tests/fixtures/warp_mock.yaml"
+        )).unwrap().nodes.remove(0);
+        node.id = unique_key("openvpn");
+        node.server = "127.0.0.1".into();
+        node.port = 1;
+        node.raw = node.raw.map(|s| s.replace("protocol: udp", &format!("protocol: {protocol}")));
+        node
+    }
+
+    fn fake_delay_server(
+        requests: usize,
+        hold: Duration,
+    ) -> (
+        u16,
+        Arc<Mutex<Vec<u64>>>,
+        Arc<AtomicUsize>,
+    ) {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let timeouts = Arc::new(Mutex::new(Vec::new()));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let (seen, current, high) = (
+            Arc::clone(&timeouts),
+            Arc::clone(&active),
+            Arc::clone(&peak),
+        );
+        std::thread::spawn(move || {
+            for _ in 0..requests {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let (seen, current, high) = (seen.clone(), current.clone(), high.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(&stream);
+                    let mut request = String::new();
+                    reader.read_line(&mut request).unwrap();
+                    for header in reader.lines() {
+                        if header.unwrap().is_empty() { break; }
+                    }
+                    if let Some(timeout) = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split("timeout=").nth(1))
+                        .and_then(|rest| rest.split([' ', '&']).next())
+                        .and_then(|value| value.parse::<u64>().ok())
+                    {
+                        seen.lock().unwrap().push(timeout);
+                    }
+                    let now = current.fetch_add(1, Ordering::SeqCst) + 1;
+                    high.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(hold);
+                    current.fetch_sub(1, Ordering::SeqCst);
+                    let body = r#"{"delay":42}"#;
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                });
+            }
+        });
+        (port, timeouts, peak)
+    }
+
+    #[tokio::test]
+    async fn openvpn_probe_budget_is_fifteen_seconds_and_ordinary_stays_three() {
+        use crate::api::UnifiedDelay;
+        let (port, timeouts, _) = fake_delay_server(2, Duration::ZERO);
+        let api = ClashApi::new("127.0.0.1", port, "secret")
+            .with_unified_delay(UnifiedDelay::Core);
+        let mut ordinary = node(crate::domain::Protocol::Shadowsocks);
+        ordinary.id = unique_key("ordinary");
+        let results = probe_nodes(
+            &[openvpn_probe_node("udp"), ordinary],
+            Some(3000),
+            Some(1),
+            Some(api),
+            "http://probe.invalid/generate_204".into(),
+        )
+        .await
+        .unwrap();
+        assert!(results.iter().all(|r| r.latency_ms == Some(42)));
+        assert_eq!(*timeouts.lock().unwrap(), vec![15000, 3000]);
+    }
+
+    #[tokio::test]
+    async fn openvpn_tunnel_probes_are_limited_to_five_concurrent_tunnels() {
+        use crate::api::UnifiedDelay;
+        let (port, _, peak) = fake_delay_server(12, Duration::from_millis(120));
+        let api = ClashApi::new("127.0.0.1", port, "secret")
+            .with_unified_delay(UnifiedDelay::Core);
+        let nodes: Vec<_> = (0..12).map(|_| openvpn_probe_node("udp")).collect();
+        let batch = |slice, api| probe_nodes(
+            slice, Some(3000), Some(12), Some(api), "http://probe.invalid/generate_204".into(),
+        );
+        let (a, b) = tokio::join!(batch(&nodes[..6], api.clone()), batch(&nodes[6..], api));
+        for results in [a.unwrap(), b.unwrap()] {
+            assert_eq!(results.len(), 6);
+            assert!(results.iter().all(|r| r.latency_ms == Some(42)));
+        }
+        let peak = peak.load(Ordering::SeqCst);
+        assert!((2..=5).contains(&peak), "openvpn concurrent tunnels: {peak}");
+    }
+
+    #[tokio::test]
+    async fn ping_marks_openvpn_udp_unsupported_without_a_tcp_probe() {
+        let results = ping_nodes(
+            &[openvpn_probe_node("udp"), openvpn_probe_node("tcp")],
+            Some(200),
+            Some(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(results[0].method, "unsupported");
+        let error = results[0].error.as_deref().unwrap_or_default();
+        assert!(error.contains("OpenVPN") && error.to_lowercase().contains("udp"), "{error}");
+        assert_eq!(results[1].method, "tcp");
     }
 
     fn tail(text: &str) -> &str {

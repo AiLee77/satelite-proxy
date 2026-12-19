@@ -5,11 +5,15 @@ proxies:
     server: vpn.example.test
     port: 1194
     protocol: udp
+    udp: true
+    ping: true
+    handshake-timeout: 15
+    comp-lzo: adaptive
+    data-ciphers: [AES-256-GCM, AES-128-GCM]
     cipher: AES-256-GCM
     username: fixture
     password: mock
     dialer-proxy: 🚀 节点选择
-    udp: true
     ca: |
       mock CA
     tls-auth: |-

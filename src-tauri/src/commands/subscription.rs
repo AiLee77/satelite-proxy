@@ -837,6 +837,7 @@ fn persist_import_replacing(
         .with_store_mut(|store| {
             let mut outcome = outcome;
             let node_ids_before = store.config_node_ids_sorted();
+            let warp_before = store.warp_members_for_refresh(&sub_id);
             if let Some(remove_id) = remove_id.filter(|remove_id| *remove_id != sub_id) {
                 store
                     .subscriptions
@@ -858,7 +859,11 @@ fn persist_import_replacing(
                 .get_subscription(&sub_id)
                 .map(|s| s.to_view())
                 .ok_or_else(|| crate::error::AppError::NotFound(sub_id.clone()))?;
-            Ok((view, node_ids_before != node_ids_after))
+            Ok((
+                view,
+                node_ids_before != node_ids_after
+                    || warp_before != store.warp_members_for_refresh(&sub_id),
+            ))
         })
         .map_err(|e| e.to_string())?;
     if let Some(body) = raw_body {

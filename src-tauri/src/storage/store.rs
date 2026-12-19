@@ -2704,6 +2704,21 @@ impl AppStore {
         nodes
     }
 
+    /// Compare only the refreshed subscription, in member order. Upsert moves
+    /// its rows behind other subscriptions even on an unchanged Mix refresh.
+    /// Emitted mappings include peers and WG options absent from scoped ids;
+    /// neither measured latency nor unrelated nodes affect the comparison.
+    pub(crate) fn warp_members_for_refresh(&self, sub: &str) -> Vec<serde_yaml::Mapping> {
+        if !self.generation_sources().contains(sub) {
+            return Vec::new();
+        }
+        self.nodes
+            .iter()
+            .filter(|row| row.subscription_id == sub)
+            .filter_map(|row| crate::config::warp_member_mapping(&row.node))
+            .collect()
+    }
+
     /// Sorted ids of [`Self::config_nodes`] — what rebuild decisions compare.
     pub(crate) fn config_node_ids_sorted(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.config_nodes().into_iter().map(|n| n.id).collect();
@@ -4166,6 +4181,44 @@ mod tests {
         ));
         assert!(s.delete_node_permanently(&n2.id).is_err());
         assert!(s.nodes.iter().any(|n| n.node.id == n2.id));
+    }
+
+    #[test]
+    fn warp_refresh_tracks_same_id_options_and_local_order_only() {
+        use crate::services::import::import_from_text;
+        let body = include_str!("../../tests/fixtures/warp_mock.yaml");
+        let mut store = AppStore::default();
+        let sub = "warp-refresh";
+        let refresh = |store: &mut AppStore, id: &str, text: &str, reorder: bool| {
+            let mut imported = import_from_text(None, text.into(), Some(id.into())).unwrap();
+            if reorder {
+                imported.nodes.swap(1, 2);
+            }
+            store.upsert_subscription(imported.subscription, imported.nodes).unwrap();
+        };
+        refresh(&mut store, sub, body, false);
+        refresh(&mut store, "other", body, false);
+        let ids = store.config_node_ids_sorted();
+        let before = store.warp_members_for_refresh(sub);
+        assert_eq!(before.len(), 2);
+        refresh(&mut store, sub, body, false);
+        assert!(store.warp_members_for_refresh(sub) == before, "Mix row movement");
+        refresh(&mut store, sub, body, true);
+        assert_eq!(store.config_node_ids_sorted(), ids);
+        assert!(store.warp_members_for_refresh(sub) != before, "member order");
+        for (old, new) in [
+            ("mtu: 1280", "mtu: 1420"),
+            ("jc: 4", "jc: 5"),
+            ("reserved: [1, 2, 3]", "reserved: [3, 2, 1]"),
+            ("0.0.0.0/0", "192.0.2.0/24"),
+            ("another-public", "another-peer-key"),
+            ("port: 4500", "port: 4501"),
+            ("amnezia-wg-option:", "inactive-option:"),
+        ] {
+            refresh(&mut store, sub, &body.replace(old, new), false);
+            assert_eq!(store.config_node_ids_sorted(), ids);
+            assert!(store.warp_members_for_refresh(sub) != before, "{old}");
+        }
     }
 
     #[test]

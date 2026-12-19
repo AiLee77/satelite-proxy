@@ -37,6 +37,10 @@ await check(async (page,nav,call)=>{
   const raw=await page.locator('.raw-config-pre').innerText();
   assert.match(raw,/amnezia-wg-option:/);
   assert.match(raw,/dialer-proxy: 🚀 节点选择/);
+  assert.match(raw,/ping: true/);
+  assert.match(raw,/handshake-timeout: 15/);
+  assert.match(raw,/comp-lzo: adaptive/);
+  assert.match(raw,/data-ciphers:/);
   await page.locator('.raw-config-modal .icon-btn').click();
   await cards.first().locator('.sub-menu-trigger').click();
   await page.getByRole('menuitem',{name:'更新',exact:true}).click();

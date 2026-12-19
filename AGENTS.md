@@ -2,7 +2,7 @@
 
 ## v1.0.48 返修补充（下文同名旧说明以此为准）
 
-- §5.4、§5.6、§8 Warp 订阅（2026-12-19）。`subscription/clash.rs` 从 WireGuard 的 `peers` 或 `endpoint(s)` 提取地址、端口及同一端点的公钥，保留 AmneziaWG 原文选项，跳过原因分类。`config/mihomo.rs::resolve_dialers` 在主核与副核生成时按订阅隔离「🚀 节点选择」select，成员仅为无前置的 AmneziaWG 与 MASQUE，重名时同步改写引用；不剥离 OpenVPN 的 `dialer-proxy`。`runtime.rs` 传递普通节点与订阅归属，副核补入未委托的前置但不给它们开监听；前置不存在时不发悬空出站，对应副核监听指向 REJECT。离线回归：`src-tauri/tests/fixtures/warp_mock.yaml`、Rust `warp_mock_*` 与 `scripts/test-config-activation-browser.mjs`。
+- §5.4、§5.6、§8 Warp 订阅（2026-12-19）。`subscription/clash.rs` 从 WireGuard 的 `peers` 或 `endpoint(s)` 提取地址、端口及同一端点的公钥，保留 AmneziaWG 原文选项，跳过原因分类。`config/mihomo.rs::resolve_dialers` 在主核与副核生成时按订阅隔离「🚀 节点选择」select，并为每个订阅生成同组成员的「⚡ 自动选择」url-test（interval 300、tolerance 50、lazy false），select 默认指向自动组；成员仅为无前置的 AmneziaWG 与 MASQUE，重名时同步改写引用；不剥离 OpenVPN 的 `dialer-proxy`。`services/latency.rs` 对原文透传 OpenVPN 真实测速使用 15 秒预算、全局最多 5 条并行隧道，Ping 对 OpenVPN/UDP 标记不适用；订阅刷新比较 WARP 原文成员映射及顺序以触发重建。`runtime.rs` 传递普通节点与订阅归属，副核补入未委托的前置但不给它们开监听；前置不存在时不发悬空出站，对应副核监听指向 REJECT。离线回归：`src-tauri/tests/fixtures/warp_mock.yaml`、Rust `warp_mock_*` 与 `scripts/test-config-activation-browser.mjs`。
 
 - §5.2、§5.8、§6.2、§6.3、§8 订阅池链出口回填（第四轮返修，2026-12-18）。`list_pools` 通过 `ListedPool` 附带 `member_key`，来自 `AppStore::pool_member_key` 对完整池成员 ID 排序后计算的摘要，仅供显示，不改存储和选优。首页与链页共用 `chainLive.ts::chainSampleKeys`，自动跳按顺序匹配实际成员，手动跳使用成员集合。`ChainPage` 在进入、使用、成员就绪或变更、故障转移后测量，复用原有成员状态查询，路径未变时不定时探测出口。写入前复核路由、会话和成员，跨路径结果丢弃。短暂查询失败最多补测两次，拿不到 IP 时不以节点名代替。链卡单行显示「落地IP: 地址 地区胶囊 延迟 · 状态」，地区使用深浅主题天蓝预设。回归见 `pool_member_keys_follow_membership_across_views` 和 `scripts/test-chain-browser.mjs`。
 
