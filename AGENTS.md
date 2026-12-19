@@ -2,6 +2,8 @@
 
 ## v1.0.48 返修补充（下文同名旧说明以此为准）
 
+- §5.4、§5.6、§8 Warp 订阅（2026-12-19）。`subscription/clash.rs` 从 WireGuard 的 `peers` 或 `endpoint(s)` 提取地址、端口及同一端点的公钥，保留 AmneziaWG 原文选项，跳过原因分类。`config/mihomo.rs::resolve_dialers` 在主核与副核生成时按订阅隔离「🚀 节点选择」select，成员仅为无前置的 AmneziaWG 与 MASQUE，重名时同步改写引用；不剥离 OpenVPN 的 `dialer-proxy`。`runtime.rs` 传递普通节点与订阅归属，副核补入未委托的前置但不给它们开监听；前置不存在时不发悬空出站，对应副核监听指向 REJECT。离线回归：`src-tauri/tests/fixtures/warp_mock.yaml`、Rust `warp_mock_*` 与 `scripts/test-config-activation-browser.mjs`。
+
 - §5.2、§5.8、§6.2、§6.3、§8 订阅池链出口回填（第四轮返修，2026-12-18）。`list_pools` 通过 `ListedPool` 附带 `member_key`，来自 `AppStore::pool_member_key` 对完整池成员 ID 排序后计算的摘要，仅供显示，不改存储和选优。首页与链页共用 `chainLive.ts::chainSampleKeys`，自动跳按顺序匹配实际成员，手动跳使用成员集合。`ChainPage` 在进入、使用、成员就绪或变更、故障转移后测量，复用原有成员状态查询，路径未变时不定时探测出口。写入前复核路由、会话和成员，跨路径结果丢弃。短暂查询失败最多补测两次，拿不到 IP 时不以节点名代替。链卡单行显示「落地IP: 地址 地区胶囊 延迟 · 状态」，地区使用深浅主题天蓝预设。回归见 `pool_member_keys_follow_membership_across_views` 和 `scripts/test-chain-browser.mjs`。
 
 - §5.2、§5.4、§5.6、§5.8 退出链（第三轮返修，2026-12-18）。`generation_sources()` 优先取链前快照仍有节点的订阅范围。启动、预览、手动生成和选优按此保留普通节点与规则池，另加 `chain_scope()`。手动切回普通节点、切换 Mix 或激活普通订阅先恢复快照。`state.rs` 的 `edit_sources` 和 `select_manual_node` 在同一切换保护期内确认 selector 或排队重建。`chain_exit` 记录 `reason/path/rebuild/total_ms`。普通订阅范围、出站集合变化或 selector 无法确认时仍需重建。端口稳定的 sing-box 生成配置含链时，`restart_core` 先构建再停核，端口变化重新规划。启动后有链入口且选择普通节点的手动组通过 `restore_main_on_start` 核实缓存选择。未提交的切链副本预生成失败不影响原配置。

@@ -1465,10 +1465,9 @@ impl Runtime {
         // outbounds already point at the sidecar ports, so leaving it
         // running would black-hole delegated nodes.
         if let Some(plan) = &sidecar_plan {
-            let tls_fragment = store.settings.tls_fragment_xray;
             for kind in plan.used_kinds() {
                 if let Err(e) =
-                    self.start_sidecar(kind, app_data_dir, resource_dir, &nodes, plan, tls_fragment)
+                    self.start_sidecar(kind, app_data_dir, resource_dir, &nodes, plan, &opts)
                 {
                     // Roll back the sidecars already started this round and
                     // the main core itself.
@@ -1511,7 +1510,7 @@ impl Runtime {
         resource_dir: Option<&Path>,
         nodes: &[ProxyNode],
         plan: &SidecarPlan,
-        tls_fragment: bool,
+        opts: &BuildOptions,
     ) -> AppResult<()> {
         let entries: Vec<(ProxyNode, u16)> = plan
             .entries_for(kind)
@@ -1526,11 +1525,11 @@ impl Runtime {
         let ports = entries.iter().map(|(_, p)| *p).collect::<Vec<u16>>();
         let config_path = match kind {
             CoreKind::Xray => {
-                let built = build_xray_sidecar_config(&entries, tls_fragment)?;
+                let built = build_xray_sidecar_config(&entries, opts.tls_fragment_xray)?;
                 write_xray_sidecar_config(app_data_dir, &built)?
             }
             CoreKind::Mihomo => {
-                let built = build_mihomo_sidecar_config(&entries)?;
+                let built = build_mihomo_sidecar_config(&entries, nodes, &opts.node_subscriptions)?;
                 write_mihomo_sidecar_config(app_data_dir, &built.yaml)?
             }
             CoreKind::SingBox => {

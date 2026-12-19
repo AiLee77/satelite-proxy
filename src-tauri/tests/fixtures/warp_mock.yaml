@@ -1,0 +1,52 @@
+# Synthetic import fixture. No live endpoints or credentials.
+proxies:
+  - name: VPN Gate
+    type: openvpn
+    server: vpn.example.test
+    port: 1194
+    protocol: udp
+    cipher: AES-256-GCM
+    username: fixture
+    password: mock
+    dialer-proxy: 🚀 节点选择
+    udp: true
+    ca: |
+      mock CA
+    tls-auth: |-
+      mock auth
+    key-direction: 1
+    peer-info: {IV_GUI_VER: test}
+    cert: |
+      mock certificate
+  - name: WARP AmneziaWG
+    type: wireguard
+    private-key: mock-private
+    ip: 192.0.2.3
+    ipv6: '2001:db8::3'
+    mtu: 1280
+    amnezia-wg-option: {jc: 4, jmin: 40, jmax: 70, h1: 123456}
+    peers:
+      - server: edge.example.test
+        port: 2408
+        public-key: mock-public
+        pre-shared-key: mock-psk
+        reserved: [1, 2, 3]
+        allowed-ips: ['0.0.0.0/0']
+      - server: '2001:db8::4'
+        port: 4500
+        public-key: another-public
+        allowed-ips: ['::/0']
+  - name: WARP MASQUE
+    type: masque
+    server: masque.example.test
+    port: 443
+    private-key: mock-private
+    public-key: mock-public
+  - {name: Ordinary WG, type: wireguard, server: ordinary.example.test, port: 1234, ip: 192.0.2.1, private-key: mock-private, public-key: mock-public}
+  - {name: 🚀 节点选择, type: socks5, server: unrelated.example.test, port: 1080}
+  - {name: Bad type, type: unsupported-fixture}
+  - {name: Missing endpoint, type: wireguard, peers: [{public-key: mock-public}], ip: 192.0.2.9, private-key: mock-private}
+proxy-groups:
+  - name: 🚀 节点选择
+    type: select
+    proxies: [DIRECT, VPN Gate, Ordinary WG, WARP AmneziaWG, WARP MASQUE]

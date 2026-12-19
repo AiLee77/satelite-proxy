@@ -52,7 +52,7 @@ pub fn parse_clash_yaml(content: &str) -> AppResult<ParseResult> {
     let mut nodes = Vec::new();
     let mut skipped = Vec::new();
 
-    for (idx, item) in proxies.iter().enumerate() {
+    for (idx, item) in proxies.iter_mut().enumerate() {
         match parse_proxy_entry(item) {
             Ok(mut node) => {
                 // Verbatim body for lossless mihomo generation (the model is
@@ -79,6 +79,16 @@ pub fn parse_clash_yaml(content: &str) -> AppResult<ParseResult> {
                     let name = as_mapping(item)
                         .and_then(|m| get_str(m, &["name"]))
                         .or_else(|| Some(format!("index-{idx}")));
+                    let reason = match reason.as_str() {
+                        r if r.starts_with("unsupported type:") => format!("协议不支持：{r}"),
+                        r if r.starts_with("unsupported transport:") => format!("传输方式不支持：{r}"),
+                        r if r.contains("missing ") => {
+                            let kind = item.get("type").and_then(Value::as_str).unwrap_or("proxy");
+                            let field = r.split_once("missing ").unwrap().1;
+                            format!("字段缺失或无效（{kind}）：{field}")
+                        }
+                        _ => reason,
+                    };
                     skipped.push(SkippedProxy { name, reason });
                 }
             },
@@ -86,7 +96,13 @@ pub fn parse_clash_yaml(content: &str) -> AppResult<ParseResult> {
     }
 
     if nodes.is_empty() {
-        return Err(AppError::NoProxies);
+        let first = &skipped[0];
+        return Err(AppError::SubscriptionParse(format!(
+            "全部 {} 个节点无法导入，首项「{}」：{}",
+            skipped.len(),
+            first.name.as_deref().unwrap_or_default(),
+            first.reason
+        )));
     }
 
     server_dns.apply(nodes.iter_mut());
@@ -313,8 +329,16 @@ pub const MIHOMO_UNMODELED_TYPES: &[&str] = &["ssr", "mieru", "openvpn"];
 /// Compact YAML serialization of one proxy entry, for verbatim re-emit.
 fn raw_entry_body(item: &Value) -> Option<String> {
     let body = serde_yaml::to_string(item).ok()?;
+    // A trailing YAML literal (e.g. an OpenVPN certificate) may contain
+    // significant final newlines. Keep the legacy ID input when lossless.
     let trimmed = body.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+    if trimmed.is_empty() {
+        return None;
+    }
+    if item.as_mapping()?.values().last()?.as_str().is_some_and(|s| s.ends_with('\n')) {
+        return Some(body);
+    }
+    Some(trimmed.to_string())
 }
 
 /// Best-effort node for a Clash type this app doesn't model but mihomo
@@ -356,22 +380,35 @@ fn extract_proxies_seq(root: &Value) -> Option<&Vec<Value>> {
     }
 }
 
-fn parse_proxy_entry(value: &Value) -> Result<ProxyNode, String> {
-    let map = as_mapping(value).ok_or_else(|| "proxy entry is not a map".to_string())?;
+fn parse_proxy_entry(value: &mut Value) -> Result<ProxyNode, String> {
+    let map = value
+        .as_mapping_mut()
+        .ok_or_else(|| "proxy entry is not a map".to_string())?;
 
     let name = get_str(map, &["name"]).unwrap_or_else(|| "unnamed".into());
     let type_str = get_str(map, &["type"]).ok_or_else(|| "missing type".to_string())?;
     let protocol = Protocol::from_clash_type(&type_str)
         .ok_or_else(|| format!("unsupported type: {type_str}"))?;
+    // Native peers stay intact in raw. Project a single peer for node identity,
+    // ping and the normalized model; never mix credentials across peers.
+    let target = if protocol == Protocol::WireGuard {
+        normalize_wireguard(map)?;
+        map.get("peers")
+            .and_then(|peers| peers.get(0))
+            .and_then(Value::as_mapping)
+            .unwrap_or(map)
+    } else {
+        &*map
+    };
     let server = if matches!(protocol, Protocol::Tor) {
         get_str(map, &["server"]).unwrap_or_else(|| "localhost".into())
     } else {
-        get_str(map, &["server"]).ok_or_else(|| "missing server".to_string())?
+        get_str(target, &["server"]).ok_or_else(|| "missing server".to_string())?
     };
     let port = if matches!(protocol, Protocol::Tor) {
         get_u16(map, &["port"]).unwrap_or(0)
     } else {
-        get_u16(map, &["port"]).ok_or_else(|| "missing or invalid port".to_string())?
+        get_u16(target, &["port"]).ok_or_else(|| "missing or invalid port".to_string())?
     };
 
     let udp = get_bool(map, &["udp"]);
@@ -394,7 +431,7 @@ fn parse_proxy_entry(value: &Value) -> Result<ProxyNode, String> {
         Protocol::Ssh => parse_ssh(map)?,
         Protocol::Naive => parse_naive(map)?,
         Protocol::Tor => parse_tor(map)?,
-        Protocol::WireGuard => parse_wireguard(map)?,
+        Protocol::WireGuard => parse_wireguard(map, target)?,
         Protocol::AnyTls => parse_anytls(map)?,
         Protocol::Snell => parse_snell(map)?,
         Protocol::Masque => parse_masque(map)?,
@@ -1065,14 +1102,91 @@ fn normalize_cidr(addr: String) -> String {
     }
 }
 
+const WG_PUBLIC_KEYS: &[&str] = &["public-key", "peer-public-key", "peer_public_key"];
+
+fn wg_socket(value: &Value) -> Option<(String, u16)> {
+    if let Some(map) = value.as_mapping() {
+        if let (Some(host), Some(port)) = (
+            get_str(map, &["server", "address", "host"]),
+            get_u16(map, &["port", "server-port", "server_port"]).filter(|p| *p != 0),
+        ) {
+            return Some((host, port));
+        }
+    }
+    let addr = value.as_str().or_else(|| value.get("endpoint")?.as_str())?;
+    let (host, port) = addr.trim().rsplit_once(':')?;
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if host.is_empty() || (host.contains(':') && host.parse::<std::net::Ipv6Addr>().is_err()) {
+        return None;
+    }
+    Some((host.into(), port.parse::<u16>().ok().filter(|p| *p != 0)?))
+}
+
+/// Mihomo accepts server/port at the top level or on each peer. Some
+/// providers use endpoint(s) instead; add native keys without rebuilding
+/// the entry (amnezia-wg-option, allowed-ips, reserved, etc. must survive).
+fn normalize_wg_socket(map: &mut serde_yaml::Mapping) -> bool {
+    if let (Some(host), Some(port)) = (
+        get_str(map, &["server", "address", "host"]),
+        get_u16(map, &["port", "server-port", "server_port"]).filter(|p| *p != 0),
+    ) {
+        map.entry(Value::from("server")).or_insert(Value::from(host));
+        map.entry(Value::from("port")).or_insert(Value::from(port));
+        return true;
+    }
+    for key in ["endpoint", "endpoints"] {
+        let Some(value) = map.get(key) else { continue };
+        let values = value
+            .as_sequence()
+            .map(Vec::as_slice)
+            .unwrap_or(std::slice::from_ref(value));
+        if let Some(((host, port), entry)) = values.iter().find_map(|v| Some((wg_socket(v)?, v.clone()))) {
+            if let Some(endpoint) = entry.as_mapping() {
+                for key in ["public-key", "pre-shared-key", "reserved", "allowed-ips"] {
+                    if let Some(v) = endpoint.get(key) {
+                        map.entry(Value::from(key)).or_insert_with(|| v.clone());
+                    }
+                }
+            }
+            map.insert(Value::from("server"), Value::from(host));
+            map.insert(Value::from("port"), Value::from(port));
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_wireguard(map: &mut serde_yaml::Mapping) -> Result<(), String> {
+    if let Some(peers) = map.get_mut("peers").and_then(Value::as_sequence_mut) {
+        if !peers.is_empty() {
+            for (i, peer) in peers.iter_mut().enumerate() {
+                if !peer.as_mapping_mut().is_some_and(normalize_wg_socket) {
+                    return Err(format!("missing peers[{i}] 的 server/port 或 endpoint"));
+                }
+            }
+            return Ok(());
+        }
+    }
+    if normalize_wg_socket(map) {
+        return Ok(());
+    }
+    Err("missing server/port（也未找到有效的 peers、endpoint 或 endpoints）".into())
+}
+
 fn parse_wireguard(
     map: &serde_yaml::Mapping,
+    peer: &serde_yaml::Mapping,
 ) -> Result<(Option<TlsConfig>, Option<Transport>, ProtocolConfig), String> {
     let private_key = get_str(map, &["private-key", "private_key"])
         .ok_or_else(|| "wireguard: missing private key".to_string())?;
-    let peer_public_key = get_str(map, &["public-key", "peer-public-key", "peer_public_key"])
+    let peer_public_key = get_str(peer, WG_PUBLIC_KEYS)
+        .or_else(|| get_str(map, WG_PUBLIC_KEYS))
         .ok_or_else(|| "wireguard: missing peer public key".to_string())?;
-    let pre_shared_key = get_str(map, &["pre-shared-key", "pre_shared_key"]);
+    let psk = &["pre-shared-key", "pre_shared_key"];
+    let pre_shared_key = get_str(peer, psk).or_else(|| get_str(map, psk));
     let local_address: Vec<String> = map
         .get(Value::String("ip".into()))
         .or_else(|| map.get(Value::String("local-address".into())))
@@ -1089,8 +1203,9 @@ fn parse_wireguard(
     if local_address.is_empty() {
         return Err("wireguard: missing local address".into());
     }
-    let reserved = map
-        .get(Value::String("reserved".into()))
+    let reserved = peer
+        .get("reserved")
+        .or_else(|| map.get("reserved"))
         .and_then(Value::as_sequence)
         .map(|v| {
             v.iter()
@@ -2130,6 +2245,34 @@ proxies:
 
     // sing-box's wireguard `address` entries are netip.Prefix and require a
     // CIDR suffix; Clash's `ip:` is normally a bare address.
+    #[test]
+    fn warp_mock_imports_43_endpoints_and_reports_invalid_fields() {
+        let mut yaml = String::from("proxies:\n");
+        for i in 1..=43 {
+            let socket = match i % 4 {
+                0 => format!("peers: [{{server: edge.node, port: {i}, public-key: pub}}]"),
+                1 => format!("endpoints: [{{address: edge.node, port: {i}, public-key: pub}}]"),
+                2 => format!("public-key: pub, endpoints: ['[2001:db8::8]:{i}']"),
+                _ => format!("peers: [{{endpoint: 'edge.node:{i}', public-key: pub}}]"),
+            };
+            yaml.push_str(&format!("  - {{name: AWG-{i}, type: wireguard, private-key: mock, ip: 192.0.2.1, amnezia-wg-option: {{jc: 3}}, {socket}}}\n"));
+        }
+        yaml.push_str("  - {name: bad, type: wireguard, endpoints: ['edge.node:0']}\n");
+        let parsed = parse_clash_yaml(&yaml).unwrap();
+        assert_eq!(parsed.nodes.len(), 43);
+        for (i, node) in parsed.nodes.iter().enumerate() {
+            assert_eq!(node.port as usize, i + 1);
+            assert_eq!(node.server, if node.port % 4 == 2 { "2001:db8::8" } else { "edge.node" });
+            let raw: Value = serde_yaml::from_str(node.raw.as_deref().unwrap()).unwrap();
+            assert_eq!(raw["amnezia-wg-option"]["jc"], 3);
+            let peer = raw["peers"].get(0).unwrap_or(&raw);
+            assert_eq!(peer["server"], node.server);
+            assert_eq!(peer["port"].as_u64(), Some(node.port.into()));
+        }
+        assert_eq!(parsed.skipped.len(), 1);
+        assert!(parsed.skipped[0].reason.contains("字段缺失或无效"));
+    }
+
     #[test]
     fn normalizes_wireguard_address_to_cidr() {
         let yaml = r#"

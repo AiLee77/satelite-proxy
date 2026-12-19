@@ -27,6 +27,7 @@ use crate::domain::{
 };
 use crate::error::{AppError, AppResult};
 use serde_yaml::{Mapping, Value as Yaml};
+use std::collections::{HashMap, HashSet};
 
 /// Main group tag — must match the sing-box contract (`state.rs` selects
 /// this group over the Clash API and the kernel-selection sync reads `now`).
@@ -43,6 +44,97 @@ pub struct BuiltMihomoConfig {
     pub outbound_tags: Vec<String>,
     /// Tag of the node the main group selects by default.
     pub selected_tag: String,
+}
+
+const WARP_GROUP: &str = "🚀 节点选择";
+
+fn dialer(map: &Mapping) -> Option<&str> {
+    map.get("dialer-proxy").and_then(Yaml::as_str)
+}
+
+fn warp_member(node: &ProxyNode, map: &Mapping) -> bool {
+    !node.id.starts_with(crate::config::CHAIN_SELECTION_PREFIX)
+        && !map.contains_key("dialer-proxy")
+        && (node.protocol == Protocol::Masque
+            || (node.protocol == Protocol::WireGuard
+                && map.get("amnezia-wg-option").is_some_and(Yaml::is_mapping)))
+}
+
+/// Resolve references in the actual emission set, not the global node list.
+/// A group belongs to one subscription even in Mix; neither a same-named
+/// proxy nor a user template group may hijack the VPN Gate dialer.
+fn resolve_dialers(
+    entries: &mut Vec<(&ProxyNode, Mapping)>,
+    owners: &HashMap<String, String>,
+    mut taken: HashSet<String>,
+    skipped: &mut Vec<String>,
+) -> Vec<Mapping> {
+    if !entries.iter().any(|(_, m)| m.contains_key("dialer-proxy")) {
+        return Vec::new();
+    }
+    let owner = |n: &ProxyNode| {
+        owners.get(&n.id).map(String::as_str).filter(|s| !s.is_empty())
+    };
+    let mut names = HashMap::new();
+    let mut members: HashMap<&str, Vec<String>> = HashMap::new();
+    for (i, (node, map)) in entries.iter().enumerate() {
+        names.insert((owner(node), node.name.as_str()), i);
+        if let Some(sub) = owner(node) {
+            if warp_member(node, map) {
+                members.entry(sub).or_default().push(outbound_tag(node));
+            }
+        }
+    }
+    let tags: Vec<_> = entries.iter().map(|(n, _)| outbound_tag(n)).collect();
+    let mut groups = Vec::new();
+    let mut group_names = HashMap::new();
+    let mut suffix = 1;
+    let mut ready = Vec::new();
+    let mut dependents = vec![Vec::new(); entries.len()];
+    for (i, (node, map)) in entries.iter_mut().enumerate() {
+        if !map.contains_key("dialer-proxy") {
+            ready.push(i);
+            continue;
+        }
+        let Some(target) = dialer(map) else { continue };
+        if target == WARP_GROUP {
+            let Some(sub) = owner(node) else { continue };
+            let Some(pool) = members.get(sub) else { continue };
+            let name = group_names.entry(sub).or_insert_with(|| {
+                let mut name = WARP_GROUP.to_string();
+                while !taken.insert(name.clone()) {
+                    suffix += 1;
+                    name = format!("{WARP_GROUP} #{suffix}");
+                }
+                groups.push(select_group(&name, pool.clone(), None));
+                name
+            });
+            map.insert(str_yaml("dialer-proxy"), str_yaml(name));
+            ready.push(i);
+        } else if let Some(&parent) = names.get(&(owner(node), target)) {
+            dependents[parent].push(i);
+            map.insert(str_yaml("dialer-proxy"), str_yaml(&tags[parent]));
+        }
+    }
+    // Only paths ending at a real proxy or a nonempty WARP group survive.
+    // This also removes indirect orphans and cycles without recursive walks.
+    let mut valid = vec![false; entries.len()];
+    while let Some(i) = ready.pop() {
+        valid[i] = true;
+        ready.append(&mut dependents[i]);
+    }
+    let mut keep = valid.into_iter();
+    entries.retain(|(node, _)| {
+        let ok = keep.next().unwrap_or(false);
+        if !ok {
+            skipped.push(format!(
+                "{}: dialer-proxy 无可用的同订阅前置或引用成环，未直连",
+                node.name
+            ));
+        }
+        ok
+    });
+    groups
 }
 
 /// Convert nodes into a complete Clash YAML config document for mihomo.
@@ -96,40 +188,18 @@ pub fn build_mihomo_config(
             Err(e) => skipped.push(format!("{}: {e}", node.name)),
         }
     }
-    // Provider-authored `dialer-proxy` references another proxy BY ITS
-    // ORIGINAL NAME; emission renamed every entry into the tag space, so
-    // rewrite the reference to the target's tag. A reference we cannot
-    // resolve would make mihomo reject the whole config — drop that node.
-    let raw_name_to_tag: std::collections::HashMap<String, String> = entries
+    let reserved = opts
+        .mihomo_template_groups
         .iter()
-        .filter(|(n, _)| n.raw.is_some())
-        .map(|(n, _)| (n.name.clone(), outbound_tag(n)))
+        .flatten()
+        .map(|g| g.name.clone())
         .collect();
-    let mut proxies: Vec<Mapping> = Vec::new();
-    let mut emitted: Vec<ProxyNode> = Vec::new();
-    for (node, mut mapping) in entries {
-        let dialer = mapping
-            .get(str_yaml("dialer-proxy"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
-        if let Some(target) = dialer {
-            let own_tag = outbound_tag(node);
-            match raw_name_to_tag.get(&target) {
-                Some(tag) if tag != &own_tag => {
-                    mapping.insert(str_yaml("dialer-proxy"), str_yaml(tag));
-                }
-                _ => {
-                    skipped.push(format!(
-                        "{}: dialer-proxy 引用「{target}」不在本次生成中，已跳过该节点",
-                        node.name
-                    ));
-                    continue;
-                }
-            }
-        }
-        proxies.push(mapping);
-        emitted.push(node.clone());
-    }
+    let dialer_groups =
+        resolve_dialers(&mut entries, &opts.node_subscriptions, reserved, &mut skipped);
+    let (emitted, proxies): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .map(|(node, map)| (node.clone(), map))
+        .unzip();
     for reason in &skipped {
         crate::app_log::warn("mihomo_config", format!("跳过节点 — {reason}"));
     }
@@ -158,6 +228,8 @@ pub fn build_mihomo_config(
     } else {
         groups.push(select_group(MAIN_GROUP, tags.clone(), Some(&selected_tag)));
     }
+
+    groups.extend(dialer_groups);
 
     // Whole-set pools: Filter sets, explicit node-pool sets and subscription
     // pools route the whole set through a multi-node pool group (same shape
@@ -333,18 +405,22 @@ const SIDECAR_INBOUND_PREFIX: &str = "in-sc";
 /// MATCH,DIRECT safety net rule exists, which loads no geodata). A `dns`
 /// block appears only when a delegated node's server needs the resolvers
 /// its subscription declares — nothing else is ever resolved here.
-pub fn build_mihomo_sidecar_config(entries: &[(ProxyNode, u16)]) -> AppResult<BuiltMihomoConfig> {
+pub fn build_mihomo_sidecar_config(
+    entries: &[(ProxyNode, u16)],
+    ordinary: &[ProxyNode],
+    owners: &HashMap<String, String>,
+) -> AppResult<BuiltMihomoConfig> {
     if entries.is_empty() {
         return Err(AppError::Config(
             "mihomo sidecar plan is empty; nothing to delegate".into(),
         ));
     }
-    let mut proxies = Vec::new();
+    let mut mapped = Vec::new();
     let mut listeners = Vec::new();
     let mut tags = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
 
-    for (node, port) in entries {
+    for (node, _) in entries {
         // The plan already checked supports_node, but a stale store or a
         // hand-edited pin could still produce an unmappable node — skip it
         // with a reason rather than poisoning the whole sidecar config.
@@ -352,6 +428,37 @@ pub fn build_mihomo_sidecar_config(entries: &[(ProxyNode, u16)]) -> AppResult<Bu
             skipped.push(format!("{}: 协议组合 mihomo 不支持", node.name));
             continue;
         }
+        match mihomo_proxy_mapping(node) {
+            Ok(map) => mapped.push((node, map)),
+            Err(e) => skipped.push(format!("{}: {e}", node.name)),
+        }
+    }
+    // WireGuard never receives a sidecar port. Import WARP dependencies
+    // privately, including MASQUE even if only OpenVPN was delegated.
+    let needed: HashSet<_> = mapped
+        .iter()
+        .filter(|(_, m)| dialer(m) == Some(WARP_GROUP))
+        .filter_map(|(n, _)| owners.get(&n.id))
+        .collect();
+    if !needed.is_empty() {
+        let delegated: HashSet<_> = entries.iter().map(|(n, _)| &n.id).collect();
+        for n in ordinary {
+            if matches!(n.protocol, Protocol::WireGuard | Protocol::Masque)
+                && !delegated.contains(&n.id)
+                && owners.get(&n.id).is_some_and(|s| needed.contains(s))
+            {
+                if let Ok(map) = mihomo_proxy_mapping(n) {
+                    if warp_member(n, &map) {
+                        mapped.push((n, map));
+                    }
+                }
+            }
+        }
+    }
+    let has_dialer = mapped.iter().any(|(_, m)| m.contains_key("dialer-proxy"));
+    let groups = resolve_dialers(&mut mapped, owners, HashSet::new(), &mut skipped);
+    let emitted: HashSet<_> = mapped.iter().map(|(n, _)| &n.id).collect();
+    for (node, port) in entries {
         let tag = outbound_tag(node);
         let mut listener = Mapping::new();
         listener.insert(
@@ -364,21 +471,20 @@ pub fn build_mihomo_sidecar_config(entries: &[(ProxyNode, u16)]) -> AppResult<Bu
         listener.insert(str_yaml("udp"), Yaml::Bool(true));
         // Per-listener egress pin: everything sing-box hands to this port
         // egresses through exactly this node's proxy.
-        listener.insert(str_yaml("proxy"), str_yaml(&tag));
-        match mihomo_proxy_mapping(node) {
-            Ok(mapping) => proxies.push(Yaml::Mapping(mapping)),
-            Err(e) => {
-                skipped.push(format!("{}: {e}", node.name));
-                continue;
-            }
+        // Preserve every planned port, but never let an unusable dialer
+        // silently fall through to the sidecar's MATCH,DIRECT rule.
+        if emitted.contains(&node.id) {
+            listener.insert(str_yaml("proxy"), str_yaml(&tag));
+            tags.push(tag);
+        } else {
+            listener.insert(str_yaml("proxy"), str_yaml("REJECT"));
         }
         listeners.push(Yaml::Mapping(listener));
-        tags.push(tag);
     }
     for reason in &skipped {
         crate::app_log::warn("mihomo_sidecar", format!("skipped node: {reason}"));
     }
-    if tags.is_empty() {
+    if tags.is_empty() && !has_dialer {
         return Err(AppError::Config(format!(
             "failed to map any delegated node to a mihomo proxy: {}",
             skipped.join("; ")
@@ -388,11 +494,16 @@ pub fn build_mihomo_sidecar_config(entries: &[(ProxyNode, u16)]) -> AppResult<Bu
     let mut root = Mapping::new();
     root.insert(str_yaml("mode"), str_yaml("rule"));
     root.insert(str_yaml("log-level"), str_yaml("warning"));
+    let (server_hosts, server_policy) = server_dns_blocks(mapped.iter().map(|(n, _)| *n));
+    let proxies = mapped.into_iter().map(|(_, m)| Yaml::Mapping(m)).collect();
     root.insert(str_yaml("proxies"), Yaml::Sequence(proxies));
+    if !groups.is_empty() {
+        root.insert(
+            str_yaml("proxy-groups"),
+            Yaml::Sequence(groups.into_iter().map(Yaml::Mapping).collect()),
+        );
+    }
     root.insert(str_yaml("listeners"), Yaml::Sequence(listeners));
-    // The sidecar dials the delegated nodes' servers itself, so the
-    // subscription-declared resolvers for them travel along.
-    let (server_hosts, server_policy) = server_dns_blocks(entries.iter().map(|(node, _)| node));
     if !server_hosts.is_empty() {
         root.insert(str_yaml("hosts"), Yaml::Mapping(server_hosts));
     }
@@ -425,7 +536,7 @@ pub fn build_mihomo_sidecar_config(entries: &[(ProxyNode, u16)]) -> AppResult<Bu
     // No selector API on the sidecar — "selected" is informational only.
     Ok(BuiltMihomoConfig {
         yaml,
-        selected_tag: tags[0].clone(),
+        selected_tag: tags.first().cloned().unwrap_or_else(|| "REJECT".into()),
         outbound_tags: tags,
     })
 }
@@ -483,8 +594,10 @@ pub fn build_mihomo_chain_export(
         let mut mapping = mihomo_proxy_mapping(node)?;
         let tag = unique_name(&format!("{}/{}", idx + 1, node.name));
         mapping.insert(str_yaml("name"), str_yaml(&tag));
-        if idx == 0 {
-            mapping.remove(str_yaml("dialer-proxy"));
+        if mapping.contains_key("dialer-proxy") {
+            return Err(AppError::Config(format!(
+                "节点「{}」已有 dialer-proxy，不能用固定链覆盖其前置", node.name
+            )));
         }
         proxies.push(Yaml::Mapping(mapping));
         tags.push(tag);
@@ -492,7 +605,7 @@ pub fn build_mihomo_chain_export(
 
     // dialer-proxy rung: hop[i ≥ 1] dials through hop[i-1], so the chain
     // direction matches the app's detour wiring (entry is client-side).
-    // Raw entries may carry their own `dialer-proxy` — overwrite, not merge.
+    // Never overwrite a provider's preconfigured dialer.
     for (idx, mapping) in proxies.iter_mut().enumerate() {
         if idx == 0 {
             continue; // entry hop dials directly
@@ -2241,11 +2354,15 @@ dialer-proxy: 不存在的节点
         assert!(proxy["tls"].is_null());
     }
 
+    fn bare_sidecar(entries: &[(ProxyNode, u16)]) -> AppResult<BuiltMihomoConfig> {
+        build_mihomo_sidecar_config(entries, &[], &HashMap::new())
+    }
+
     #[test]
     fn masque_sidecar_config_shape() {
         let node = masque_node("mq");
         let tag = node_tag_of(&node);
-        let built = build_mihomo_sidecar_config(&[(node, 20890u16)]).expect("sidecar build");
+        let built = bare_sidecar(&[(node, 20890u16)]).expect("sidecar build");
         let doc = parse(&built);
         // Lean skeleton: no api / tun / dns keys at all.
         for absent in ["external-controller", "tun", "dns", "mixed-port"] {
@@ -2282,6 +2399,100 @@ dialer-proxy: 不存在的节点
         n
     }
 
+    const WARP_MOCK: &str = include_str!("../../tests/fixtures/warp_mock.yaml");
+
+    fn warp_nodes(sub: &str) -> Vec<ProxyNode> {
+        let imported = crate::services::import::import_from_text(
+            None, WARP_MOCK.into(), Some(sub.into()),
+        ).unwrap();
+        assert_eq!(imported.nodes.len(), 5);
+        assert_eq!(imported.skipped.len(), 2);
+        assert!(imported.skipped[0].reason.contains("协议不支持"));
+        assert!(imported.skipped[1].reason.contains("字段缺失或无效"));
+        assert!(imported.skipped[1].reason.contains("peers[0]"));
+        let wg = &imported.nodes[1];
+        assert_eq!((wg.server.as_str(), wg.port), ("edge.example.test", 2408));
+        assert!(matches!(&wg.config, ProtocolConfig::WireGuard {
+            peer_public_key, pre_shared_key: Some(psk), reserved, ..
+        } if peer_public_key == "mock-public" && psk == "mock-psk" && reserved == &[1, 2, 3]));
+        imported.nodes
+    }
+
+    fn assert_warp_group(doc: &Yaml, nodes: &[ProxyNode], name: &str) {
+        let group = pool_group(doc, name);
+        assert_eq!(group["type"], "select");
+        let members = group["proxies"].as_sequence().unwrap();
+        assert_eq!(members.len(), 2);
+        let original: Yaml = serde_yaml::from_str(WARP_MOCK).unwrap();
+        for (i, node) in nodes[..3].iter().enumerate() {
+            let tag = outbound_tag(node);
+            assert_eq!(members.contains(&str_yaml(&tag)), i != 0);
+            let proxies = doc["proxies"].as_sequence().unwrap();
+            let matching: Vec<_> = proxies.iter().filter(|p| p["name"] == tag).collect();
+            assert_eq!(matching.len(), 1);
+            let mut expected = original["proxies"][i].clone();
+            expected["name"] = str_yaml(&tag);
+            if i == 0 {
+                expected["dialer-proxy"] = str_yaml(name);
+            }
+            assert_eq!(matching[0], &expected);
+        }
+    }
+
+    #[test]
+    fn warp_mock_preserves_openvpn_and_isolates_main_and_sidecar_groups() {
+        let a = warp_nodes("sub-a");
+        let b = warp_nodes("sub-b");
+        let mut nodes = [a.clone(), b.clone()].concat();
+        let mut virtual_node = a[2].clone();
+        virtual_node.id = "chain:virtual".into();
+        nodes.push(virtual_node);
+        let mut opts = default_opts();
+        for (i, n) in nodes.iter().enumerate() {
+            let owner = if (a.len()..a.len() + b.len()).contains(&i) { "sub-b" } else { "sub-a" };
+            opts.node_subscriptions.insert(n.id.clone(), owner.into());
+        }
+        let main = parse(&build_mihomo_config(&nodes, &opts).unwrap());
+        assert_warp_group(&main, &a, WARP_GROUP);
+        assert_warp_group(&main, &b, "🚀 节点选择 #2");
+        let mut delegated = vec![(a[0].clone(), 20890)];
+        let side = parse(&build_mihomo_sidecar_config(
+            &delegated, &nodes, &opts.node_subscriptions,
+        ).unwrap());
+        assert_warp_group(&side, &a, WARP_GROUP);
+        assert_eq!(proxies_of(&side).len(), 3);
+        assert_eq!(side["listeners"].as_sequence().unwrap().len(), 1);
+        assert_eq!(side["listeners"][0]["proxy"], outbound_tag(&a[0]));
+        delegated.extend([(b[0].clone(), 20891), (b[2].clone(), 20892)]);
+        let side = parse(&build_mihomo_sidecar_config(
+            &delegated, &nodes, &opts.node_subscriptions,
+        ).unwrap());
+        assert_warp_group(&side, &a, WARP_GROUP);
+        assert_warp_group(&side, &b, "🚀 节点选择 #2");
+        assert_eq!(proxies_of(&side).len(), 6);
+    }
+
+    #[test]
+    fn warp_mock_missing_local_front_never_borrows_or_dials_direct() {
+        let mut a = warp_nodes("a");
+        let b = warp_nodes("b");
+        let exit = a.remove(0);
+        let other = b[2].clone();
+        let mut opts = default_opts();
+        opts.node_subscriptions = sub_map(&[(&exit, "a"), (&other, "b")]);
+        let ordinary = [exit.clone(), other.clone()];
+        let main = parse(&build_mihomo_config(&ordinary, &opts).unwrap());
+        assert_eq!(proxies_of(&main).len(), 1);
+        assert_eq!(main["proxies"][0]["name"], outbound_tag(&other));
+        let side = parse(&build_mihomo_sidecar_config(
+            &[(exit.clone(), 20890)], &ordinary, &opts.node_subscriptions,
+        ).unwrap());
+        assert!(proxies_of(&side).is_empty());
+        assert!(side.get("proxy-groups").is_none());
+        assert_eq!(side["listeners"][0]["proxy"], "REJECT");
+        assert!(exit.raw.unwrap().contains("dialer-proxy"));
+    }
+
     #[test]
     fn openvpn_unknown_raw_passthrough_shape() {
         let node = openvpn_node("ov");
@@ -2301,7 +2512,7 @@ dialer-proxy: 不存在的节点
             "ca block must ride along verbatim"
         );
         // Sidecar config: same entry + the loopback listener pinned to it.
-        let side = build_mihomo_sidecar_config(&[(node, 20890u16)]).expect("sidecar build");
+        let side = bare_sidecar(&[(node, 20890u16)]).expect("sidecar build");
         let sdoc = parse(&side);
         assert_eq!(sdoc["proxies"][0]["type"].as_str(), Some("openvpn"));
         assert_eq!(sdoc["listeners"][0]["proxy"].as_str(), Some(tag.as_str()));
@@ -2314,7 +2525,7 @@ dialer-proxy: 不存在的节点
         let bin = crate::core::find_bundled_core(None, CoreKind::Mihomo)
             .expect("bundled mihomo binary — run the fetch-bundled-mihomo script");
         let node = masque_node("live");
-        let built = build_mihomo_sidecar_config(&[(node, 20890u16)]).expect("sidecar build");
+        let built = bare_sidecar(&[(node, 20890u16)]).expect("sidecar build");
         let tmp = std::env::temp_dir().join(format!(
             "satelite-mihomo-sidecar-live-{}-{}.yaml",
             std::process::id(),
@@ -2379,7 +2590,7 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
                 .join("\n")
         ));
         let main = build_mihomo_config(&[node.clone()], &default_opts()).expect("main build");
-        let side = build_mihomo_sidecar_config(&[(node, 20890u16)]).expect("sidecar build");
+        let side = bare_sidecar(&[(node, 20890u16)]).expect("sidecar build");
         for (label, built) in [("main", &main), ("sidecar", &side)] {
             let tmp = std::env::temp_dir().join(format!(
                 "satelite-mihomo-openvpn-live-{label}-{}-{}.yaml",
@@ -2416,7 +2627,7 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
         .unwrap();
         for node in [original, edited] {
             let main = parse(&build_mihomo_config(&[node.clone()], &default_opts()).unwrap());
-            let side = parse(&build_mihomo_sidecar_config(&[(node.clone(), 20890)]).unwrap());
+            let side = parse(&bare_sidecar(&[(node.clone(), 20890)]).unwrap());
             for doc in [main, side] {
                 assert_eq!(doc["proxies"][0]["type"].as_str(), Some("sudoku"));
                 assert_eq!(
@@ -2444,7 +2655,7 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
         .unwrap();
         for (index, node) in [original, edited].into_iter().enumerate() {
             let main = build_mihomo_config(&[node.clone()], &default_opts()).unwrap();
-            let side = build_mihomo_sidecar_config(&[(node, 20890)]).unwrap();
+            let side = bare_sidecar(&[(node, 20890)]).unwrap();
             for (label, built) in [("main", main), ("side", side)] {
                 let tmp = std::env::temp_dir().join(format!(
                     "satelite-sudoku-{index}-{label}-{}.yaml",
@@ -3445,7 +3656,7 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
     fn sidecar_carries_server_resolvers_of_delegated_nodes() {
         use crate::domain::ServerDns;
         let plain = ss_node("n1");
-        let bare = parse(&build_mihomo_sidecar_config(&[(plain, 20890u16)]).unwrap());
+        let bare = parse(&bare_sidecar(&[(plain, 20890u16)]).unwrap());
         assert!(bare.get("dns").is_none(), "no hint → no DNS at all");
         assert!(bare.get("hosts").is_none());
 
@@ -3457,8 +3668,7 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
         pinned.server = "pinned.edge.node".into();
         pinned = pinned.with_computed_id();
         pinned.server_dns = ServerDns::new(Vec::new(), Some("192.0.2.11".into()));
-        let doc =
-            parse(&build_mihomo_sidecar_config(&[(hinted, 20890u16), (pinned, 20891u16)]).unwrap());
+        let doc = parse(&bare_sidecar(&[(hinted, 20890u16), (pinned, 20891u16)]).unwrap());
         assert_eq!(
             doc["dns"]["proxy-server-nameserver-policy"]["edge.node"],
             Yaml::from(vec!["tcp://192.0.2.10:39321"])
@@ -3517,7 +3727,7 @@ Dh8aZf9uMe34poL6mGQxVWTsiVWSiQbcgOzxHI8Bu6Vebx4=
         pinned.server_dns = ServerDns::new(Vec::new(), Some("192.0.2.11".into()));
         let main = build_mihomo_config(&[hinted.clone(), more, pinned.clone()], &default_opts())
             .expect("main build");
-        let side = build_mihomo_sidecar_config(&[(hinted, 20890u16), (pinned, 20891u16)])
+        let side = bare_sidecar(&[(hinted, 20890u16), (pinned, 20891u16)])
             .expect("sidecar build");
 
         let dir =
