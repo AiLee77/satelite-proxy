@@ -1,8 +1,13 @@
 # Satelite
 
-## 二开发布版 1.0.47
+## 版本与下载
 
-这是 Satelite 二开首发版，项目与后续更新均归属 [AiLee77/satelite-proxy](https://github.com/AiLee77/satelite-proxy)。Windows x64 便携版请从 [Releases](https://github.com/AiLee77/satelite-proxy/releases) 下载；本版更新说明见 [1.0.47 发布说明](docs/release-1.0.47.md)。
+- **[v1.0.48 · 原版界面](https://github.com/AiLee77/satelite-proxy/tree/feature-zn0wii-v1048#readme)**：基于 [zn0wii/satelite-proxy](https://github.com/zn0wii/satelite-proxy) v1.0.48 二次开发，默认保留原版顶部导航、布局和样式。正式发布后可从 [Releases](https://github.com/AiLee77/satelite-proxy/releases) 下载。
+- **[1.0.47 · FlClash 风格版](https://github.com/AiLee77/satelite-proxy/releases/tag/1.0.47)**：专业模式使用左侧导航，提供 Windows x64 便携包。详见 [1.0.47 发布说明](docs/release-1.0.47.md)。
+
+## 1.0.47 · FlClash 风格版
+
+以下功能、配置与构建说明对应 `main` 分支的 1.0.47。
 
 当前发布流程仅验证 Windows x64，默认内置 sing-box，其余内核按需下载；没有改成强制捆绑三内核。上游另有 Linux AppImage 与独立的 Android 项目 [Interstellar](https://github.com/zn0wii/interstellar)，它们不属于本分支的已验证发布包。本分支已接入 Linux DMA-BUF 兼容修复，但尚未补齐和验证 Linux 打包流程。
 
@@ -20,7 +25,7 @@
 
 ## 更新日志
 
-### v1.0.47 — 二开首发版
+### 1.0.47 — FlClash 风格版
 
 - 汇总并定版上述代理链、节点池、链虚拟节点、链路诊断与 FlClash 风格界面功能。
 - 项目地址、应用更新检查和 Release 下载源统一切换到 `AiLee77/satelite-proxy`；内核与规则内容源保持原有配置。
