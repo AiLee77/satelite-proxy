@@ -1,0 +1,181 @@
+name: Tests (feature-zn0wii-v1048)
+
+on:
+  push:
+    branches:
+      - feature-zn0wii-v1048
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11.19.0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Cache bundled Windows cores and rule sets
+        uses: actions/cache@v4
+        with:
+          path: |
+            src-tauri/resources/bin/windows-amd64
+            src-tauri/resources/rule-sets
+          key: bundled-cores-windows-amd64-${{ hashFiles('scripts/fetch-bundled-core-windows-amd64.ps1', 'scripts/fetch-bundled-xray-windows-amd64.ps1', 'scripts/fetch-bundled-mihomo-windows-amd64.ps1', 'scripts/fetch-bundled-rule-sets.sh') }}
+
+      - name: Fetch bundled Windows cores and rule sets
+        shell: bash
+        run: >
+          bash scripts/ci-fetch-with-retry.sh
+          scripts/fetch-bundled-core-windows-amd64.ps1
+          scripts/fetch-bundled-xray-windows-amd64.ps1
+          scripts/fetch-bundled-mihomo-windows-amd64.ps1
+          scripts/fetch-bundled-rule-sets.sh
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build frontend
+        if: ${{ !cancelled() }}
+        run: pnpm build
+
+      - name: Run frontend unit and browser mock tests
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          node --test scripts/test-confirm-action.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $uiDeps = Join-Path $env:RUNNER_TEMP 'satelite-ui-tests'
+          npm install --prefix $uiDeps --no-audit --no-fund playwright@1.55.0
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node (Join-Path $uiDeps 'node_modules/playwright/cli.js') install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PLAYWRIGHT_MODULE = Join-Path $uiDeps 'node_modules/playwright/index.mjs'
+          $server = Start-Process node -ArgumentList @('node_modules/vite/bin/vite.js', '--host', '127.0.0.1', '--port', '1440', '--strictPort') -WindowStyle Hidden -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              try { Invoke-WebRequest 'http://127.0.0.1:1440/scripts/ui-smoke/index.html' -UseBasicParsing | Out-Null; $ready = $true; break } catch { Start-Sleep -Seconds 1 }
+            }
+            if (-not $ready) { throw 'UI mock test server did not become ready' }
+            $uiTests = @(
+              'scripts/test-rules-sidebar.mjs',
+              'scripts/test-node-delete-browser.mjs',
+              'scripts/test-mihomo-groups-browser.mjs',
+              'scripts/test-xray-latency-browser.mjs',
+              'scripts/test-qr-import-browser.mjs',
+              'scripts/test-traffic-stats-browser.mjs',
+              'scripts/test-core-selection-browser.mjs',
+              'scripts/test-config-activation-browser.mjs',
+              'scripts/test-dashboard-browser.mjs',
+              'scripts/test-traffic-table-browser.mjs',
+              'scripts/test-chain-browser.mjs'
+            )
+            foreach ($test in $uiTests) {
+              node $test
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } finally {
+            Stop-Process -Id $server.Id -ErrorAction SilentlyContinue
+          }
+
+      - name: Run Rust library tests
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:TAURI_CONFIG = Get-Content src-tauri/tauri.singbox-windows.conf.json -Raw
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib
+
+      - name: Run subscription parser integration tests
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:TAURI_CONFIG = Get-Content src-tauri/tauri.singbox-windows.conf.json -Raw
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --test parse_subscription
+
+      - name: Live sing-box configuration validation
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:TAURI_CONFIG = Get-Content src-tauri/tauri.singbox-windows.conf.json -Raw
+          $tests = @(
+            'config::builder::tests::live_tls_fragment_config_validates',
+            'config::builder::tests::live_subscription_pool_config_validates',
+            'config::builder::tests::live_server_dns_config_starts'
+          )
+          foreach ($test in $tests) {
+            cargo test --manifest-path src-tauri/Cargo.toml --locked --lib $test -- --ignored
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Windows clipboard live test
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:TAURI_CONFIG = Get-Content src-tauri/tauri.singbox-windows.conf.json -Raw
+          cargo test --manifest-path src-tauri/Cargo.toml --locked --lib tray::clipboard_tests::clipboard_roundtrip_preserves_unicode -- --ignored
+
+      - name: Live Xray configuration and latency tests
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:TAURI_CONFIG = Get-Content src-tauri/tauri.singbox-windows.conf.json -Raw
+          $tests = @(
+            'config::xray::tests::live_config_validates',
+            'config::xray::tests::live_subscription_pool_config_validates',
+            'config::xray::tests::live_share_link_pipeline_validates',
+            'config::xray::tests::live_all_protocol_matrix_validates',
+            'config::xray::tests::live_sidecar_config_validates',
+            'config::xray::tests::live_server_dns_validates',
+            'services::xray_latency::tests::live_xray_http_probe_uses_node_and_cleans_up'
+          )
+          foreach ($test in $tests) {
+            cargo test --manifest-path src-tauri/Cargo.toml --locked --lib $test -- --ignored
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Live Mihomo configuration validation
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:TAURI_CONFIG = Get-Content src-tauri/tauri.singbox-windows.conf.json -Raw
+          $tests = @(
+            'config::mihomo::tests::live_mihomo_sidecar_config_validates',
+            'config::mihomo::tests::live_mihomo_openvpn_raw_validates',
+            'config::mihomo::tests::live_mihomo_sudoku_validates',
+            'config::mihomo::tests::live_config_validates',
+            'config::mihomo::tests::live_subscription_pool_config_validates',
+            'config::mihomo::tests::live_mihomo_server_dns_validates'
+          )
+          foreach ($test in $tests) {
+            cargo test --manifest-path src-tauri/Cargo.toml --locked --lib $test -- --ignored
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
