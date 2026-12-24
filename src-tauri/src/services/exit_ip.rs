@@ -1,5 +1,5 @@
 //! Exit-IP probe for the dashboard "network probe" card: races a handful of
-//! public IP-info endpoints and returns the first JSON answer (ip +
+//! public HTTPS IP-info endpoints and returns the first JSON answer (ip +
 //! country code), FlClash-style. When the core is running the requests go
 //! through its local mixed inbound, so the answer IS the current exit;
 //! otherwise they go direct and report the machine's own public IP.
@@ -41,11 +41,6 @@ const SOURCES: &[Source] = &[
         url: "https://ipwho.is/",
         ip_field: "ip",
         country_field: "country_code",
-    },
-    Source {
-        url: "http://ip-api.com/json",
-        ip_field: "query",
-        country_field: "countryCode",
     },
     Source {
         url: "https://api.myip.com",
@@ -163,17 +158,6 @@ mod tests {
         .unwrap();
         assert_eq!(ip, "1.2.3.4");
         assert_eq!(cc.as_deref(), Some("JP"));
-    }
-
-    #[test]
-    fn parses_ip_api_com() {
-        let (ip, cc) = parse_source(
-            &src("http://ip-api.com/json"),
-            r#"{"query":"5.6.7.8","countryCode":"DE","country":"Germany"}"#,
-        )
-        .unwrap();
-        assert_eq!(ip, "5.6.7.8");
-        assert_eq!(cc.as_deref(), Some("DE"));
     }
 
     #[test]
